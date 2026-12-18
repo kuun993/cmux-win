@@ -4,7 +4,7 @@
   "description": "Windows terminal workspace for coding agents with workspaces, splits, templates, notifications, built-in browser and file upload",
   "scripts": {},
   "author": "waani <kuun993@163.com>",
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-web-links": "^0.12.0",

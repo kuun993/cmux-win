@@ -168,6 +168,10 @@ cmux-win cli close <workspace_id>
 - A Windows client talking to a Linux remote app-server shows `failed to refresh skills: ... AbsolutePathBuf deserialized without a base path`; this is an upstream Codex remote cross-OS path decoding issue affecting the skills list only. Chat and command execution are unaffected.
 - The built-in browser preview requires the remote app/service to allow framing; if a site sends `X-Frame-Options` or a restrictive CSP, use the external-browser button.
 
+## License
+
+This project is licensed under **GPL-3.0-or-later**. Bundled third-party component: `xterm.js` and its addons in `static/vendor/` are MIT-licensed.
+
 ---
 
 ## 中文说明
@@ -231,3 +235,7 @@ python launch.py
 - 非 Codex 终端在服务重启后会重新拉起，暂时没有通用远端 PTY 守护进程。
 - Windows 客户端连 Linux 远端 app-server 时，Codex TUI 会提示 `failed to refresh skills: ... AbsolutePathBuf deserialized without a base path`，这是 Codex 跨 OS 路径解码的上游问题，只影响 skills 列表展示，不影响对话和命令执行。
 - 内置浏览器受远端页面的 `X-Frame-Options` / CSP 限制时，请改用外部浏览器打开。
+
+## 许可证
+
+本项目采用 **GPL-3.0-or-later** 授权。内置第三方组件 `static/vendor/` 下的 `xterm.js` 及其 addons 为 MIT 协议。
