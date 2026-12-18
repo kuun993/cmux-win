@@ -1,0 +1,14 @@
+{
+  "port": 18791,
+  "proxy_port": 18790,
+  "remote_host": "your.remote.host",
+  "remote_port": 8123,
+  "remote_ingress_host": "codex.example.com",
+  "token_file": "~/.cmux-win/ws-token",
+  "default_remote_cwd": "/workspace",
+  "shell": "powershell.exe",
+  "shell_profile": "powershell",
+  "files_host": "files.example.com",
+  "upload_dir": "/tmp/cmux-uploads",
+  "restore_sessions": true
+}

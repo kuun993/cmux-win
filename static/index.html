@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>cmux-win</title>
+  <link rel="stylesheet" href="/static/vendor/xterm.css?v=0.9.0" />
+  <link rel="stylesheet" href="/static/style.css?v=0.9.0" />
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-logo" viewBox="0 0 24 24"><path d="M4 17l6-5-6-5"/><path d="M12 19h8"/></symbol>
+      <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3"/><path d="M13 15h4"/></symbol>
+      <symbol id="i-code" viewBox="0 0 24 24"><path d="M8 8l-4 4 4 4"/><path d="M16 8l4 4-4 4"/><path d="M14 5l-4 14"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></symbol>
+      <symbol id="i-split-row" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></symbol>
+      <symbol id="i-split-col" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/></symbol>
+      <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 10-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></symbol>
+      <symbol id="i-palette" viewBox="0 0 24 24"><path d="M5 7h14"/><path d="M5 12h14"/><path d="M5 17h8"/><rect x="3" y="3" width="18" height="18" rx="3"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></symbol>
+      <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1011.2 0"/></symbol>
+      <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 019.5 4 8.5 8.5 0 1020 14.5z"/></symbol>
+      <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4l10-10-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></symbol>
+      <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></symbol>
+      <symbol id="i-win-min" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+      <symbol id="i-win-max" viewBox="0 0 24 24"><rect x="5.5" y="5.5" width="13" height="13" rx="2"/></symbol>
+      <symbol id="i-win-restore" viewBox="0 0 24 24"><rect x="4" y="8" width="12" height="12" rx="2"/><path d="M8 8V6a2 2 0 012-2h8a2 2 0 012 2v8a2 2 0 01-2 2h-2"/></symbol>
+      <symbol id="i-win-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></symbol>
+      <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 010 18"/><path d="M12 3a14 14 0 000 18"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 10-2.3 5.7"/><path d="M20 4v7h-7"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v4a2 2 0 01-2 2H6a2 2 0 01-2-2V8a2 2 0 012-2h4"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></symbol>
+    </defs>
+  </svg>
+
+  <div id="app">
+    <aside id="sidebar">
+      <div class="brand pywebview-drag-region">
+        <div class="brand-logo"><svg class="icon"><use href="#i-logo"/></svg></div>
+        <div class="brand-text">
+          <div class="brand-title">cmux-win <span id="app-version">v0.9.0</span></div>
+          <div class="brand-sub" id="remote-status"><span class="dot"></span><span class="status-text">连接中…</span></div>
+        </div>
+      </div>
+
+      <section class="new-session">
+        <div class="section-label">新建独立工作区</div>
+        <div class="input-wrap">
+          <svg class="icon input-icon"><use href="#i-folder"/></svg>
+          <input id="remote-cwd" value="/workspace" spellcheck="false" placeholder="远端目录" />
+        </div>
+        <div class="btn-grid">
+          <button id="btn-codex" class="btn primary span2" title="新建独立工作区：远程 Codex"><svg class="icon"><use href="#i-sparkles"/></svg><span>远程 Codex</span></button>
+          <button id="btn-shell" class="btn" title="新建独立工作区：本地终端"><svg class="icon"><use href="#i-terminal"/></svg><span id="shell-btn-label">PowerShell</span></button>
+          <button id="btn-custom" class="btn subtle" title="新建独立工作区并执行一条命令"><svg class="icon"><use href="#i-code"/></svg><span>自定义命令</span></button>
+        </div>
+      </section>
+
+      <section class="template-section hidden" id="template-section">
+        <div class="list-head">
+          <span>工作区模板</span>
+          <span id="template-count" class="count-pill">0</span>
+        </div>
+        <div id="template-list"></div>
+      </section>
+
+      <div class="list-head">
+        <span>工作区</span>
+        <span id="workspace-count" class="count-pill">0</span>
+      </div>
+      <div id="workspace-list"></div>
+
+      <div class="sidebar-foot">
+        <button id="btn-config" class="link-btn"><svg class="icon"><use href="#i-settings"/></svg><span>配置</span></button>
+        <button id="btn-shutdown" class="link-btn danger"><svg class="icon"><use href="#i-power"/></svg><span>停止服务</span></button>
+      </div>
+    </aside>
+
+    <main id="main">
+      <header id="topbar">
+        <div class="window-drag pywebview-drag-region"></div>
+        <div class="topbar-left">
+          <button id="btn-collapse" class="icon-btn ghost" title="折叠侧栏 (Ctrl+B)"><svg class="icon"><use href="#i-sidebar"/></svg></button>
+          <div class="active-info">
+            <span id="active-kind" class="kind-icon"></span>
+            <div class="active-text">
+              <div class="active-title-row">
+                <span id="active-title">未选择工作区</span>
+                <button id="btn-rename" class="icon-tiny hidden" title="重命名工作区"><svg class="icon"><use href="#i-edit"/></svg></button>
+                <span id="active-state" class="state-pill"></span>
+              </div>
+              <div id="active-subtitle" class="active-sub"></div>
+            </div>
+          </div>
+        </div>
+        <div class="top-actions">
+          <div class="action-group">
+            <button id="btn-add-codex" class="btn small icon-label" title="在当前面板新建远程 Codex 标签"><svg class="icon"><use href="#i-plus"/></svg><span>Codex</span></button>
+            <button id="btn-add-shell" class="btn small icon-label" title="在当前面板新建 PowerShell 标签"><svg class="icon"><use href="#i-terminal"/></svg><span>终端</span></button>
+            <button id="btn-upload" class="btn small icon-only" title="上传本地文件到远端"><svg class="icon"><use href="#i-upload"/></svg></button>
+            <button id="btn-browser" class="btn small icon-only" title="内置浏览器 / 远端端口预览"><svg class="icon"><use href="#i-globe"/></svg></button>
+          </div>
+          <div class="action-group">
+            <button id="btn-split-row" class="btn small icon-label" title="向右分屏"><svg class="icon"><use href="#i-split-row"/></svg><span>右分屏</span></button>
+            <button id="btn-split-col" class="btn small icon-label" title="向下分屏"><svg class="icon"><use href="#i-split-col"/></svg><span>下分屏</span></button>
+          </div>
+          <div class="action-group">
+            <button id="btn-notify" class="btn small icon-only bell" title="通知"><svg class="icon"><use href="#i-bell"/></svg><span id="notify-badge" class="bell-badge hidden">0</span></button>
+            <button id="btn-palette" class="btn small icon-only" title="命令面板 (Ctrl+K)"><svg class="icon"><use href="#i-palette"/></svg></button>
+            <button id="btn-theme" class="btn small icon-only" title="切换主题"><svg class="icon"><use href="#i-sun"/></svg></button>
+          </div>
+        </div>
+        <div id="win-controls" class="win-controls hidden">
+          <button id="win-min" class="win-btn" title="最小化"><svg class="icon"><use href="#i-win-min"/></svg></button>
+          <button id="win-max" class="win-btn" title="最大化 / 还原"><svg class="icon"><use href="#i-win-max"/></svg></button>
+          <button id="win-close" class="win-btn close" title="关闭窗口"><svg class="icon"><use href="#i-win-close"/></svg></button>
+        </div>
+      </header>
+
+      <div id="workspace-area">
+        <div id="layout-root"></div>
+        <aside id="browser-panel" class="browser-panel hidden">
+          <div class="browser-bar">
+            <button id="browser-refresh" class="btn small icon-only" title="刷新"><svg class="icon"><use href="#i-refresh"/></svg></button>
+            <input id="browser-url" class="browser-url" placeholder="localhost:3000 或 http://..." spellcheck="false" />
+            <button id="browser-go" class="btn small primary">打开</button>
+            <button id="browser-external" class="btn small icon-only" title="在外部浏览器打开"><svg class="icon"><use href="#i-external"/></svg></button>
+            <button id="browser-close" class="btn small icon-only" title="关闭浏览器"><svg class="icon"><use href="#i-close"/></svg></button>
+          </div>
+          <div class="browser-body">
+            <div id="browser-empty" class="browser-empty">输入远端主机的 localhost 端口，例如 localhost:3000</div>
+            <iframe id="browser-frame" class="browser-frame" referrerpolicy="no-referrer"></iframe>
+          </div>
+        </aside>
+        <div id="empty-hint">
+          <div class="empty-glow"></div>
+          <div class="empty-logo"><svg class="icon"><use href="#i-logo"/></svg></div>
+          <div class="empty-title" id="empty-title">cmux<span>win</span></div>
+          <div class="empty-text" id="empty-sub">Windows 本地终端工作台 · 连接远端 Codex</div>
+          <div class="empty-actions hidden" id="empty-actions">
+            <button id="empty-add-codex" class="btn primary"><svg class="icon"><use href="#i-sparkles"/></svg><span>在当前工作区添加远程 Codex</span></button>
+            <button id="empty-add-shell" class="btn"><svg class="icon"><use href="#i-terminal"/></svg><span>在当前工作区打开本地终端</span></button>
+          </div>
+          <div class="empty-tip" id="empty-tip">从左侧「新建独立工作区」开始 · Ctrl+K 打开命令面板</div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <aside id="notify-panel" class="notify-panel hidden">
+    <div class="notify-head">
+      <span><svg class="icon"><use href="#i-bell"/></svg> 通知</span>
+      <div>
+        <button id="btn-clear-notify" class="link-btn">清空</button>
+        <button id="btn-close-notify" class="link-btn">关闭</button>
+      </div>
+    </div>
+    <div id="notify-list" class="notify-list"></div>
+  </aside>
+
+  <div class="modal-backdrop hidden" id="modal-custom">
+    <div class="modal">
+      <div class="modal-title">自定义命令工作区</div>
+      <div class="modal-desc" id="custom-modal-desc">在当前用户目录下执行一条命令（使用左侧选择的本地终端类型）。</div>
+      <input id="custom-command" class="modal-input" placeholder="例如: git status" spellcheck="false" />
+      <div class="modal-actions">
+        <button class="btn subtle" data-close="modal-custom">取消</button>
+        <button class="btn primary" id="custom-submit">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-config">
+    <div class="modal wide">
+      <div class="modal-title">配置信息</div>
+      <div class="modal-desc">可直接在界面修改并保存到 <code>config.json</code>；端口类修改需重启服务后生效。</div>
+      <div id="config-form" class="config-form"></div>
+      <div id="config-msg" class="config-msg hidden"></div>
+      <div class="config-file" id="config-file-path"></div>
+      <div class="modal-actions">
+        <button class="btn subtle" data-close="modal-config">取消</button>
+        <button class="btn" id="config-save-restart">保存并重启服务</button>
+        <button class="btn primary" id="config-save">保存配置</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-dialog">
+    <div class="modal dialog">
+      <div class="modal-title" id="dialog-title"></div>
+      <div class="modal-desc" id="dialog-desc"></div>
+      <div id="dialog-fields" class="dialog-fields"></div>
+      <div class="modal-actions">
+        <button class="btn subtle" id="dialog-cancel">取消</button>
+        <button class="btn primary" id="dialog-confirm">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-palette">
+    <div class="modal palette">
+      <input id="palette-input" class="palette-input" placeholder="输入命令 / 搜索工作区或终端…" spellcheck="false" />
+      <div id="palette-list" class="palette-list"></div>
+    </div>
+  </div>
+
+  <input type="file" id="file-input" multiple class="hidden" />
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-box">
+      <svg class="icon"><use href="#i-upload"/></svg>
+      <div class="drop-title">松开上传到远端</div>
+      <div class="drop-sub">上传后自动把远端路径填入当前终端</div>
+    </div>
+  </div>
+  <div id="toast-container"></div>
+
+  <script src="/static/vendor/xterm.js?v=0.9.0"></script>
+  <script src="/static/vendor/addon-fit.js?v=0.9.0"></script>
+  <script src="/static/vendor/addon-web-links.js?v=0.9.0"></script>
+  <script src="/static/app.js?v=0.9.0"></script>
+</body>
+</html>

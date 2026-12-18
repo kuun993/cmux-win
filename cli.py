@@ -1,0 +1,142 @@
+import json
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent
+
+
+def base_url():
+    port = 18791
+    cfg = APP_DIR / "config.json"
+    if cfg.exists():
+        try:
+            port = int(json.loads(cfg.read_text(encoding="utf-8")).get("port", port))
+        except Exception:
+            pass
+    if os.environ.get("CMUX_WIN_PORT"):
+        port = int(os.environ["CMUX_WIN_PORT"])
+    return f"http://127.0.0.1:{port}"
+
+
+def req(method, path, body=None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    r = urllib.request.Request(
+        base_url() + path,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(r, timeout=15) as x:
+        return json.load(x)
+
+
+def usage():
+    print("""cmux-win cli <command>
+
+  status                         服务/远端状态
+  list                           列出工作区与终端
+  new codex [remote_cwd]         新建远程 Codex 工作区
+  new shell                      新建 PowerShell 工作区
+  new cmd <command>              新建自定义命令工作区
+  activate <workspace_id>        切换工作区
+  tab <workspace_id> <pane_id> <codex|shell> [remote_cwd]
+                                 在面板中添加标签
+  split <workspace_id> <pane_id> <row|col> [codex|shell]
+                                 分屏
+  notify <title> [message]       发送一条通知
+  send <terminal_id> <text>      向终端发送文本
+  read <terminal_id> [tail]      读取终端输出（默认 8192 字节，去 ANSI）
+  close <workspace_id>           关闭工作区
+""")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        usage()
+        return
+    cmd = args[0]
+    try:
+        if cmd == "status":
+            st = req("GET", "/api/status")
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+        elif cmd == "list":
+            st = req("GET", "/api/state")
+            print("active_workspace:", st.get("active_workspace"))
+            for ws in st.get("workspaces", []):
+                print(f"workspace {ws['id']}  {ws['name']}")
+                def walk(node, depth=0):
+                    if not node:
+                        return
+                    if node.get("type") == "leaf":
+                        active = node.get("active", 0)
+                        for i, tid in enumerate(node.get("tabs", [])):
+                            t = st["terminals"].get(tid, {})
+                            mark = "*" if i == active else " "
+                            print(f"  {'  '*depth}{mark} pane {node['id']}  tab {tid}  {t.get('title','?')}  [{t.get('state','?')}]")
+                    else:
+                        walk(node.get("a"), depth + 1)
+                        walk(node.get("b"), depth + 1)
+                walk(ws.get("layout"))
+        elif cmd == "new":
+            kind = args[1] if len(args) > 1 else "codex"
+            body = {"kind": kind}
+            if kind == "codex":
+                body["remote_cwd"] = args[2] if len(args) > 2 else None
+                if not body["remote_cwd"]:
+                    body.pop("remote_cwd")
+            elif kind == "cmd":
+                body = {"kind": "custom", "command": " ".join(args[2:])}
+            r = req("POST", "/api/workspaces", body)
+            print("workspace", r["workspace"]["id"], "terminal", r["terminal"]["id"])
+        elif cmd == "activate":
+            req("POST", f"/api/workspaces/{args[1]}/activate", {})
+            print("ok")
+        elif cmd == "tab":
+            wid, pid, kind = args[1], args[2], args[3]
+            body = {"pane_id": pid, "kind": kind}
+            if kind == "codex" and len(args) > 4:
+                body["remote_cwd"] = args[4]
+            r = req("POST", f"/api/workspaces/{wid}/terminals", body)
+            print("terminal", r["terminal"]["id"])
+        elif cmd == "split":
+            wid, pid, direction = args[1], args[2], args[3]
+            kind = args[4] if len(args) > 4 else "codex"
+            body = {"pane_id": pid, "dir": direction, "kind": kind}
+            r = req("POST", f"/api/workspaces/{wid}/split", body)
+            print("terminal", r["terminal"]["id"])
+        elif cmd == "notify":
+            title = args[1] if len(args) > 1 else "通知"
+            message = " ".join(args[2:])
+            r = req("POST", "/api/notify", {"title": title, "message": message})
+            print("ok", r.get("notification", {}).get("id", ""))
+        elif cmd == "send":
+            tid = args[1]
+            text = " ".join(args[2:])
+            if text.endswith("\\r"):
+                text = text[:-2] + "\r"
+            elif text.endswith("\\n"):
+                text = text[:-2] + "\n"
+            req("POST", f"/api/terminals/{tid}/input", {"data": text})
+            print("ok")
+        elif cmd == "read":
+            tid = args[1]
+            tail = args[2] if len(args) > 2 else "8192"
+            r = req("GET", f"/api/terminals/{tid}/output?tail={tail}&strip=1")
+            sys.stdout.write(r.get("text", ""))
+        elif cmd == "close":
+            req("DELETE", f"/api/workspaces/{args[1]}")
+            print("ok")
+        else:
+            print("unknown command:", cmd, file=sys.stderr)
+            usage()
+            sys.exit(2)
+    except Exception as e:
+        print("error:", e, file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

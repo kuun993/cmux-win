@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+node_modules/
+config.json
+state.json
+server.log
+launcher.log
+server.ready
+*.tmp
+.webview-data/

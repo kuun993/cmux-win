@@ -1,0 +1,36 @@
+{
+  "templates": [
+    {
+      "id": "codex-shell",
+      "name": "Codex + 终端",
+      "description": "左侧远程 Codex，右侧本地 PowerShell",
+      "icon": "zap",
+      "layout": {
+        "type": "split",
+        "dir": "row",
+        "ratio": 0.5,
+        "a": {
+          "type": "leaf",
+          "tabs": [
+            {
+              "kind": "codex",
+              "remote_cwd": "{remote_cwd}",
+              "title": "Codex · {remote_cwd}"
+            }
+          ],
+          "active": 0
+        },
+        "b": {
+          "type": "leaf",
+          "tabs": [
+            {
+              "kind": "shell",
+              "title": "PowerShell"
+            }
+          ],
+          "active": 0
+        }
+      }
+    }
+  ]
+}
