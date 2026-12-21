@@ -172,7 +172,32 @@ When `restore_sessions` is enabled, the local proxy correlates successful Codex 
 
 ## Tests
 
-With Python 3.11+ and `aiohttp` installed, run `python -m unittest discover -s tests -v`. Tests use a stand-in for the Windows PTY and local WebSocket connections. They need no Codex account.
+Run `python -m unittest discover -s tests -v` with Python 3.11+ and `aiohttp`. On Windows, also install `pywinpty`. No Codex account or remote service is needed.
+
+## Pull requests
+
+### Naming conventions
+
+Use the same type for the branch and PR title. Pick the main purpose of the change, such as `feat` for a feature, `fix` for a bug fix, `docs` for documentation, `test` for tests, `ci` for automation, `refactor` for internal restructuring or `chore` for maintenance.
+
+| Item | Format | Example |
+|---|---|---|
+| Branch | `<type>/<short-description>` using lowercase words and hyphens | `ci/required-pr-checks` |
+| PR title | `<type>: <action and outcome>` | `ci: check regressions and Windows PTY on pull requests` |
+| Commit subject | `<type>: <summary of this commit>` | `docs: explain pull request conventions` |
+
+These are contributor conventions. CI does not validate names. In the [PR description](.github/pull_request_template.md), explain the problem and the change, give verification steps and results, and flag risks or untested platforms.
+
+### Merge requirements
+
+Branch from the latest `main` and open a PR targeting `main`. The [branch ruleset](https://github.com/kuun993/cmux-win/rules/30098873) blocks direct pushes. Resolve all review conversations before merging. No approving review is required.
+
+If `main` advances, update the PR branch and wait for both [GitHub Actions checks](.github/workflows/pr-checks.yml) to pass on the latest revision. These checks also run on documentation-only changes.
+
+- **cmux-win regression** checks the merge diff, Python compilation, JavaScript syntax and JSON files, then runs the regression suite on Linux.
+- **cmux-win Windows PTY** starts CMD through the application's native terminal interface and verifies a command's output. This test is skipped outside Windows.
+
+Keep these job names in sync with the required checks in the `main` ruleset. A workflow alone does not prevent merging.
 
 ## Known limitations
 
