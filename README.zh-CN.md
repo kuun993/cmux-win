@@ -20,7 +20,11 @@
 - **持久化**：`state.json` 保存当前工作区、布局、通知和每个 Codex 标签的会话 ID，模板单独保存在 `templates.json`。
 - **自动化**：HTTP/WS API 与 `cmux-win cli`
 
-### 快速开始
+### Windows 安装包
+
+[Windows x64 安装、升级与发布指南](docs/delivery.zh-CN.md)介绍安装位置、源码迁移和回退方法。正式版发布后可从 [Releases](https://github.com/kuun993/cmux-win/releases) 下载安装包。安装后在新终端执行 `cmux-win --version` 和 `cmux status`。自动更新默认关闭，运行 `cmux-win update enable` 可启用签名校验后的升级。
+
+### 从源码运行
 
 ```bash
 git clone https://github.com/kuun993/cmux-win.git
@@ -125,6 +129,8 @@ python launch.py cli new codex /work --profile default
 - **cmux-win Windows PTY** 通过应用的原生终端接口启动 CMD，发送命令并验证输出。非 Windows 环境会跳过此测试。
 
 修改任务名称时需同步更新 `main` 规则集中的必需检查。仅添加工作流无法阻止合并。
+
+[Windows 安装包检查](.github/workflows/windows-delivery.yml)还会在干净的 Windows x64 运行器上安装预览包，验证启动、CLI、浏览器、服务重启和卸载后保留数据。只有推送受保护的版本标签才会进入签名发布流程。
 
 ### 已知限制
 

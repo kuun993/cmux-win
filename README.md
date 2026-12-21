@@ -20,7 +20,11 @@ A Windows terminal workspace for local and remote coding agents. Built with a Py
 - **Persistence**: restore the active workspace, layout, notifications and each Codex tab’s own session from `state.json`. Templates are stored separately in `templates.json`.
 - **Automation**: HTTP/WS API and `cmux-win cli` commands
 
-## Requirements
+## Windows installer
+
+See the [Windows x64 guide](docs/delivery.md) for installation, migration, updates and rollback. When a stable build is available, get the installer from [Releases](https://github.com/kuun993/cmux-win/releases). In a new terminal run `cmux-win --version` and `cmux status`. Signed updates are opt-in via `cmux-win update enable`.
+
+## Requirements for running from source
 
 - Windows 10/11
 - Python 3.11+ with:
@@ -229,6 +233,8 @@ If `main` advances, update the PR branch and wait for both [GitHub Actions check
 - **cmux-win Windows PTY** starts CMD through the application's native terminal interface and verifies a command's output. This test is skipped outside Windows.
 
 Keep these job names in sync with the required checks in the `main` ruleset. A workflow alone does not prevent merging.
+
+An additional [Windows installer check](.github/workflows/windows-delivery.yml) installs a preview package on a clean Windows x64 runner, exercises the CLI, browser and service restart, and checks data preservation after uninstall. Only protected version tags can trigger the separate signing and release job.
 
 ## Known limitations
 
