@@ -29,7 +29,7 @@ interface Elements {
 }
 
 interface Desktop {
-  pywebview?: {api?: {
+  cmuxDesktop?: {api?: {
     choose_directory(): Promise<string | null>;
     hotkey(enabled: boolean): Promise<boolean>;
     to_tray(): Promise<boolean>;
@@ -111,7 +111,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
     folder.showModal();
     get('studio-folder-error').textContent = '';
     get('studio-submit').disabled = true;
-    get('studio-pick').hidden = !desktop.pywebview?.api?.choose_directory;
+    get('studio-pick').hidden = !desktop.cmuxDesktop?.api?.choose_directory;
     path.value = '';
     shell.replaceChildren(new Option('正在读取环境…', ''));
     const result = await api('/api/doctor');
@@ -134,7 +134,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
     path.focus();
   }
   get('studio-pick').onclick = async () => {
-    const selected = await desktop.pywebview?.api?.choose_directory();
+    const selected = await desktop.cmuxDesktop?.api?.choose_directory();
     if (selected) path.value = selected;
   };
   get('studio-launch').onsubmit = async event => {
@@ -170,7 +170,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
     get('studio-message').textContent = '正在检查环境…';
     get('studio-checks').replaceChildren();
     get('studio-keep').disabled = true;
-    get('studio-native').hidden = !desktop.pywebview?.api?.to_tray;
+    get('studio-native').hidden = !desktop.cmuxDesktop?.api?.to_tray;
     const [result] = await Promise.all([api('/api/doctor'), stats()]);
     if (!doctor.open) return;
     get('studio-checks').replaceChildren(...result.checks.map(row => {
@@ -220,12 +220,12 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
     } finally { input.disabled = false; }
   };
   get('studio-tray').onclick = async () => {
-    if (await desktop.pywebview?.api?.to_tray()) doctor.close();
+    if (await desktop.cmuxDesktop?.api?.to_tray()) doctor.close();
     else get('studio-message').textContent = '当前桌面模式无法使用托盘';
   };
   get('studio-hotkey').onchange = async () => {
     const input = get('studio-hotkey');
-    if (!await desktop.pywebview?.api?.hotkey(input.checked)) {
+    if (!await desktop.cmuxDesktop?.api?.hotkey(input.checked)) {
       input.checked = false;
       get('studio-message').textContent = '快捷键被占用或不可用';
     }

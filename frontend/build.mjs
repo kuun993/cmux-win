@@ -15,3 +15,8 @@ const license = await Promise.all(['react', 'react-dom', 'scheduler'].map(async 
   return name + '\n' + await readFile('node_modules/' + name + '/LICENSE', 'utf8');
 }));
 await writeFile(target + '/licenses.txt', license.join('\n'));
+
+await build({
+  entryPoints: ['worker/index.ts'], bundle: true, platform: 'node', target: 'node24',
+  format: 'esm', outfile: 'dist/worker.mjs', external: ['playwright-core'], logLevel: 'info'
+});

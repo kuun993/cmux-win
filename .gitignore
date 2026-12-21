@@ -1,5 +1,3 @@
-__pycache__/
-*.pyc
 node_modules/
 config.json
 state.json
@@ -21,3 +19,7 @@ dist/
 /cmux-pty.exe
 /cmux-pty
 /state.history.sqlite3*
+/server.lock
+/update.lock
+/auto-update.enabled
+/update.log

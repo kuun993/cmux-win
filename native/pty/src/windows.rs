@@ -39,7 +39,7 @@ pub fn supervise(parent_pid: u32) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         // Keep the last job handle until process teardown, including when
-        // Python forcibly ends a helper blocked on a full ConPTY pipe.
+        // The service forcibly ends a helper blocked on a full ConPTY pipe.
         std::mem::forget(job);
 
         let parent = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);

@@ -1,0 +1,384 @@
+use super::*;
+use axum::{
+    body::Bytes,
+    extract::{
+        Query, WebSocketUpgrade,
+        ws::{CloseFrame, Message},
+    },
+    http::{HeaderMap, header},
+    routing::put,
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Error, Message as Frame, client::IntoClientRequest},
+};
+
+fn fixture(root: &Path, api_port: u16) -> Remote {
+    let token = root.join("fixture");
+    fs::write(&token, "test-only\n").unwrap();
+    let config = json!({
+        "profiles":[
+            {"id":"dev","name":"Dev","ssh_target":"user@devbox","ssh_port":2202,"tmux":true},
+            {"id":"api","name":"API","remote_host":"127.0.0.1","remote_port":api_port,
+             "remote_ingress_host":"app.test","files_host":"files.test",
+             "token_file":token,"tls":false,"default_remote_cwd":"/work","upload_dir":"/uploads"}
+        ],"active_profile":"dev"
+    });
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    Remote::load(root, "test").unwrap()
+}
+
+async fn serve(app: Router) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    port
+}
+
+#[test]
+fn reject_unsafe_or_inconsistent_profiles() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), 8123);
+    for (key, invalid) in [
+        ("ssh_target", json!("-oBadOption")),
+        ("ssh_target", json!("box\ncmd")),
+        ("ssh_target", json!("name@box@host")),
+        ("ssh_port", json!(70000)),
+        ("id", json!("default")),
+        ("id", json!("api")),
+        ("tmux", json!(1)),
+        ("unknown", json!(0)),
+    ] {
+        let mut cfg = remote.config();
+        cfg["profiles"][0][key] = invalid;
+        assert!(profile::profiles(&cfg).is_err());
+    }
+    for (key, invalid) in [
+        ("token_file", json!("")),
+        ("remote_host", json!("not/a/host")),
+        ("remote_ingress_host", json!("host:65536")),
+        ("tls", json!("false")),
+        ("upload_dir", json!("relative")),
+    ] {
+        let mut cfg = remote.config();
+        cfg["profiles"][1][key] = invalid;
+        assert!(profile::profiles(&cfg).is_err());
+    }
+    for (kind, id) in [("ssh", "api"), ("codex", "dev"), ("ssh", "missing")] {
+        assert!(remote.spec(&json!({"kind":kind,"profile_id":id})).is_err());
+    }
+    for delta in [
+        json!({"remote_port":0}),
+        json!({"proxy_port":remote.port()}),
+        json!({"shell_profile":"unknown"}),
+        json!({"active_profile":"missing"}),
+    ] {
+        assert!(remote.save(&delta, false).is_err());
+    }
+    assert_eq!(remote.config()["active_profile"], "dev");
+}
+
+#[test]
+fn binding_session_lifetime_and_persistent_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), 8123);
+    let body = json!({"kind":"ssh","remote_cwd":"/home/dev/a 'b' $HOME"});
+    let mut spec = remote.spec(&body).unwrap();
+    let argv = remote.argv(&spec).unwrap();
+    assert!(argv.contains(&"2202".into()));
+    assert_eq!(argv[argv.len() - 2], "user@devbox");
+    assert!(argv.last().unwrap().contains(field(&spec, "tmux_session")));
+    assert_ne!(
+        spec["tmux_session"],
+        remote.spec(&body).unwrap()["tmux_session"]
+    );
+    assert_eq!(spec["binding"], json!(["user@devbox", 2202, true]));
+    remote.register("tid", &spec).unwrap();
+    let _ = remote.save(&json!({"active_profile":"api"}), true).unwrap();
+    let restarted = Remote::load(root.path(), "test").unwrap();
+    assert_eq!(restarted.config()["active_profile"], "api");
+    assert_eq!(restarted.argv(&spec).unwrap(), argv);
+    assert_eq!(
+        restarted.spec(&json!({"kind":"codex"})).unwrap()["remote_cwd"],
+        "/work"
+    );
+    let mut cfg = remote.config();
+    cfg["profiles"][0]["ssh_target"] = json!("new-host");
+    assert_eq!(
+        remote.save(&cfg, false).unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    remote.unregister("tid");
+    let _ = remote.save(&cfg, false).unwrap();
+    assert!(remote.argv(&spec).is_err());
+    spec["tmux_session"] = json!("invalid");
+    assert!(restarted.argv(&spec).is_err());
+    assert!(
+        !fs::read_to_string(root.path().join("config.json"))
+            .unwrap()
+            .contains("test-only")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_helper_is_private_idempotent_and_respects_quoted_paths() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), 8123);
+    let cwd = root.path().join("a 'quoted' $HOME");
+    fs::create_dir(&cwd).unwrap();
+    let mut cfg = remote.config();
+    cfg["profiles"][0]["tmux"] = json!(false);
+    cfg["profiles"][0]["integration"] = json!(true);
+    let _ = remote.save(&cfg, false).unwrap();
+    let spec = remote
+        .spec(&json!({"kind":"ssh","remote_cwd":cwd}))
+        .unwrap();
+    assert_eq!(
+        spec["binding"],
+        json!(["user@devbox", 2202, false, "helper"])
+    );
+    let shell = root.path().join("fake-shell");
+    fs::write(
+        &shell,
+        "#!/bin/sh\npwd\ncmux browser open http://localhost:7821/test\ncmux notify 'build done'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+    for _ in 0..2 {
+        let argv = remote.argv(&spec).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(argv.last().unwrap())
+            .env_clear()
+            .env("HOME", root.path())
+            .env("SHELL", &shell)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success());
+        assert!(stdout.contains(cwd.to_str().unwrap()));
+        assert!(stdout.contains("localhost:7821/test"));
+        assert!(stdout.contains("build done"));
+    }
+    assert!(!root.path().join(".profile").exists());
+}
+
+#[tokio::test]
+async fn diagnostics_and_config_api() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), 8123);
+    remote.set_recovered("recovered");
+    let status = remote.status().await;
+    assert!(status["remote_ok"].is_null());
+    assert!(!status.to_string().contains("fixture"));
+    assert!(!remote.profiles().to_string().contains("token_file"));
+    let base = format!("http://127.0.0.1:{}", serve(remote.routes()).await);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let doctor = client
+        .get(format!("{base}/api/doctor"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(doctor["recovered"], "recovered");
+    assert!(
+        doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == "ssh")
+    );
+    assert!(doctor["wsl_distros"].is_array());
+    assert!(!doctor.to_string().contains("token_file"));
+    let mut events = remote.subscribe();
+    let new_port = (1..=3)
+        .find(|&n| n != remote.port() && n != remote.proxy_port())
+        .unwrap();
+    let result = client
+        .post(format!("{base}/api/config"))
+        .json(&json!({"port":new_port}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["running_port"], remote.port());
+    assert_eq!(result["restart_fields"], json!(["port"]));
+    assert_eq!(events.try_recv().unwrap()["type"], "config");
+}
+
+#[tokio::test]
+async fn websocket_binding_and_selection_survive_switch() {
+    const ID: &str = "019c7714-3b77-74d1-9866-e1f484aae2ab";
+    let upstream = Router::new().route(
+        "/",
+        get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+            assert_eq!(headers[header::HOST], "app.test");
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer test-only");
+            ws.on_upgrade(|mut sock| async move {
+                let request = sock.recv().await.unwrap().unwrap().into_text().unwrap();
+                assert!(request.contains("thread/resume"));
+                let reply = json!({"id":"req","result":{"thread":{"id":ID}}});
+                sock.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+                sock.send(Message::Close(Some(CloseFrame {
+                    code: 1011,
+                    reason: "disconnect".into(),
+                })))
+                .await
+                .unwrap();
+            })
+        }),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let mut remote = fixture(root.path(), serve(upstream).await);
+    remote.proxy_port = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    remote.start_proxy().await;
+    let spec = remote
+        .spec(&json!({"kind":"codex","profile_id":"api"}))
+        .unwrap();
+    let (_, old_route) = remote.register("t", &spec).unwrap();
+    let (_, route) = remote.register("t", &spec).unwrap();
+    assert_ne!(route, old_route);
+    let req = |token: &str| {
+        let mut r = format!("ws://127.0.0.1:{}/", remote.proxy_port())
+            .into_client_request()
+            .unwrap();
+        r.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        r
+    };
+    let mut forbidden = req(&route);
+    forbidden
+        .headers_mut()
+        .insert(header::ORIGIN, "http://localhost:3000".parse().unwrap());
+    for request in [req(&old_route), forbidden] {
+        assert!(matches!(connect_async(request).await,Err(Error::Http(r)) if r.status()==401));
+    }
+    let mut events = remote.subscribe();
+    let (mut socket, _) = connect_async(req(&route)).await.unwrap();
+    socket
+        .send(Frame::Text(
+            r#"{"id":"req","method":"thread/resume"}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(text.contains(ID));
+    assert_eq!(events.try_recv().unwrap()["type"], "session");
+    let _ = timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap();
+    let session = remote.session("t").unwrap();
+    assert_eq!(session["thread_id"], ID);
+    assert_eq!(session["thread_empty"], false);
+    assert_eq!(session["upstream_lost"], true);
+    remote.revoke("t");
+    assert!(matches!(connect_async(req(&route)).await,Err(Error::Http(r)) if r.status()==401));
+}
+
+#[tokio::test]
+async fn upload_uses_files_host_and_profile() {
+    let upstream=Router::new().route("/upload",put(|headers:HeaderMap,Query(q):Query<HashMap<String,String>>,bytes:Bytes|async move{
+        assert_eq!(headers[header::HOST],"files.test");
+        assert_eq!(headers[header::AUTHORIZATION],"Bearer test-only");
+        assert_eq!(bytes.as_ref(),b"test");
+        Json(json!({"path":q["path"]}))
+    }));
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), serve(upstream).await);
+    let url = format!(
+        "http://127.0.0.1:{}/api/upload",
+        serve(remote.routes()).await
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = || {
+        client
+            .post(&url)
+            .query(&[("name", r"C:\temp\a?:b.txt"), ("profile_id", "api")])
+    };
+    assert_eq!(request().send().await.unwrap().status(), 400);
+    let response = request().body("test").send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"ok":true,"path":"/uploads/a__b.txt","size":4})
+    );
+}
+
+#[tokio::test]
+async fn port_forward_reuse_and_tunnel_handshake() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), listener.local_addr().unwrap().port());
+    let web = format!(
+        "http://127.0.0.1:{}/api/port-forward",
+        serve(remote.routes()).await
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let forward = async |id: &str| {
+        let response = client
+            .post(&web)
+            .json(&json!({"profile_id":id,"port":8000}))
+            .send()
+            .await
+            .unwrap();
+        response.json::<Value>().await.unwrap()["local_port"]
+            .as_u64()
+            .unwrap() as u16
+    };
+    let port = forward("api").await;
+    assert_eq!(port, forward("api").await);
+    assert_ne!(port, forward("dev").await);
+    assert_eq!(remote.forward_count(), 2);
+    let server = tokio::spawn(async move {
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![];
+        while !bytes.ends_with(b"\r\n\r\n") {
+            bytes.push(upstream.read_u8().await.unwrap())
+        }
+        let text = String::from_utf8(bytes).unwrap().to_ascii_lowercase();
+        assert!(text.contains("get /tunnel?port=8000 http/1.1"));
+        assert!(text.contains("host: files.test"));
+        assert!(text.contains("authorization: bearer test-only"));
+        upstream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tunnel\r\n\r\n").await.unwrap();
+        let mut bytes = [0; 5];
+        upstream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"hello");
+        upstream.write_all(b"world").await.unwrap();
+    });
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    socket.write_all(b"hello").await.unwrap();
+    let mut bytes = [0; 5];
+    timeout(Duration::from_secs(4), socket.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes, b"world");
+    server.await.unwrap();
+    let _ = remote
+        .save(&json!({"profiles":[],"active_profile":"default"}), false)
+        .unwrap();
+    assert_eq!(remote.forward_count(), 0);
+}

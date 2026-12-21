@@ -771,8 +771,8 @@ function renderLayout() {
     els.root.querySelectorAll('.tab.active').forEach((tab) => tab.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
     fitAllViews();
     const target = focusedTerminalId && views.get(focusedTerminalId);
-    if (target && !document.querySelector('dialog[open], .modal-backdrop:not(.hidden)') &&
-        !document.activeElement.matches('input, select')) target.focus();
+    if (target && !document.querySelector('dialog[open], #workspace-tasks:not(.hidden), .modal-backdrop:not(.hidden)') &&
+        !document.activeElement.matches('input, textarea, select, [contenteditable=true]')) target.focus();
   });
 }
 
@@ -991,8 +991,8 @@ function renderNotifyPanel() {
 }
 
 function showBrowserNotification(n) {
-  if (window.pywebview?.api?.notify) {
-    window.pywebview.api.notify(n.workspace_name || 'cmux-win', n.title || '终端通知').catch(() => {});
+  if (window.cmuxDesktop?.api?.notify) {
+    window.cmuxDesktop.api.notify(n.workspace_name || 'cmux-win', n.title || '终端通知').catch(() => {});
   }
   if (!window.Notification || Notification.permission !== 'granted') return;
   const title = n.state === 'blocked'
@@ -1101,8 +1101,8 @@ function browserOpenExternal() {
   let url = browserCurrentUrl || (els.browserUrl.value || '').trim();
   if (!url) return;
   if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
-  if (window.pywebview && window.pywebview.api && window.pywebview.api.open_external) {
-    window.pywebview.api.open_external(url);
+  if (window.cmuxDesktop && window.cmuxDesktop.api && window.cmuxDesktop.api.open_external) {
+    window.cmuxDesktop.api.open_external(url);
   } else {
     window.open(url, '_blank');
   }
@@ -1793,7 +1793,7 @@ function setMaxIcon(maximized) {
 
 function callWinApi(name, cb) {
   try {
-    const api = window.pywebview && window.pywebview.api;
+    const api = window.cmuxDesktop && window.cmuxDesktop.api;
     if (!api || !api[name]) return;
     const res = api[name]();
     if (res && typeof res.then === 'function') {
@@ -1932,8 +1932,7 @@ function initWebviewChrome() {
 function boot() {
   initUpload();
   initBrowser();
-  if (window.pywebview) initWebviewChrome();
-  else window.addEventListener('pywebviewready', initWebviewChrome, { once: true });
+  if (window.cmuxDesktop) initWebviewChrome();
   loadSeenNotify();
   applyTheme(localStorage.getItem('cmux-win:theme') || 'dark');
   setSidebarCollapsed(localStorage.getItem('cmux-win:sidebar-collapsed') === '1');

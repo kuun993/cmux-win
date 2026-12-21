@@ -259,7 +259,7 @@
       const wsl = mode.value === 'wsl';
       distro.hidden = !wsl;
       distro.required = wsl;
-      browse.hidden = remote || !window.pywebview?.api?.choose_directory;
+      browse.hidden = remote || !window.cmuxDesktop?.api?.choose_directory;
       directory.placeholder = remote ? '~ 或绝对路径' : wsl ? '/home/user 或 WSL UNC' : '本机绝对路径';
       directory.value = remote ? statusInfo.profiles.find(p => 'ssh:' + p.id === mode.value)?.default_remote_cwd || '~' : '';
       if (wsl) environment().then(result => {
@@ -340,7 +340,7 @@
               link.download = file.name;
               link.click();
               setTimeout(() => URL.revokeObjectURL(link.href), 60000);
-              return window.pywebview ? '若未弹出下载框，可直接拖到本机目录' : '已发起下载 · ' + file.name;
+              return window.cmuxDesktop ? '若未弹出下载框，可直接拖到本机目录' : '已发起下载 · ' + file.name;
             })));
           }
         }
@@ -464,7 +464,7 @@
       bind(params);
     };
     browse.onclick = async () => {
-      const path = await window.pywebview.api.choose_directory();
+      const path = await window.cmuxDesktop.api.choose_directory();
       if (path) {
         directory.value = path;
         form.requestSubmit();
@@ -551,7 +551,7 @@
   window.workspaceFiles = {
     open(options = {}) {
       if (dialog.open) return;
-      dialog.querySelector('.wf-help').textContent = window.pywebview
+      dialog.querySelector('.wf-help').textContent = window.cmuxDesktop
         ? '拖到本机目录即可下载 · Ctrl+C / V 支持文件、图片和文本'
         : '拖到另一栏复制 · Ctrl+C / V 支持文件、图片和文本';
       dialog.showModal();

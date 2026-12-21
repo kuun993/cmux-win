@@ -61,7 +61,7 @@ export const desktop = window as typeof window & {
   workspaceBrowser: {
     open(options: { surface: string } | { url: string; workspace_id: string | null; task_id: string }): Promise<unknown>;
   };
-  pywebview?: { api?: { choose_directory?(): Promise<string | null> } };
+  cmuxDesktop?: { api?: { choose_directory?(): Promise<string | null> } };
 };
 
 const post = <T>(path: string, body: object = {}) => api<T>('/api/tasks' + path, { method: 'POST', body });

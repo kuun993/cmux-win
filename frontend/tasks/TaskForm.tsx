@@ -27,7 +27,7 @@ export function TaskForm({ snapshot, defaults, run, onCreated }: FormProps) {
   const [service, setService] = useState('');
   const [route, setRoute] = useState('/');
   const [auto, setAuto] = useState(false);
-  const picker = desktop.pywebview?.api;
+  const picker = desktop.cmuxDesktop?.api;
   const manualOnly = !agents.some(agent => agent.available && agent.name !== 'manual');
   const available = jobs.every(job => agents.some(agent => agent.name === job.agent && agent.available));
 

@@ -6,19 +6,14 @@
 
 ## 安装与启动
 
-先启动 cmux-win。Windows 安装包已包含 Playwright，优先调用已安装的 Microsoft Edge。如果 Edge 不可用，请用运行服务的 Windows 账号安装 Chromium。默认安装目录下的 PowerShell 命令如下。
+先启动 cmux-win。Windows 安装包随附 Node.js 24 和 `playwright-core`，自动化优先使用已安装的 Microsoft Edge。若需 Chromium，请使用运行服务的 Windows 账号安装。使用默认安装目录时，在 PowerShell 执行以下命令。
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\cmux-win\$(cmux-win --version)\python.exe" -m playwright install chromium
+$app = "$env:LOCALAPPDATA\Programs\cmux-win\$(cmux-win --version)"
+& "$app\node.exe" "$app\node_modules\playwright-core\cli.js" install chromium
 ```
 
-从源码运行时，先安装[项目基础依赖](../README.zh-CN.md)，再用启动服务的 Python 执行以下命令。后文示例中的 `cmux` 可替换为 `python cli.py` 或 `python launch.py cli`。
-
-```powershell
-python -m pip install playwright==1.66.1
-python -m playwright install chromium  # Windows 已装 Edge 时可省略
-python launch.py
-```
+从源码运行时按[源码构建说明](../README.zh-CN.md#从源码运行)启动。如果没有 Edge，可执行 `node node_modules/playwright-core/cli.js install chromium`。服务启动后，后文的 `cmux browser` 可替换为 `npm --silent start -- cli browser`。
 
 ## 观看与接管
 
@@ -70,4 +65,4 @@ cmux browser goto --profile demo http://localhost:5173/details
 
 CLI 通过 `/api/port-forward` 取得本机端口，保留路径、查询参数和片段。服务器需要可用的文件服务隧道或 SSH 转发配置。同源 HTTP 和 WebSocket 请求经过该端口。页面写死了其他端口的绝对地址时，需要单独处理转发。HTTPS 的证书也需要匹配改写后的主机名。返回的 `127.0.0.1` 地址仅供本机访问。
 
-在源码目录做真实浏览器回归时，可在 PowerShell 设置 `$env:CMUX_WIN_BROWSER_TEST = '1'` 后运行 `python -m unittest -v tests.test_browser`。测试使用临时本机页面和模拟的端口分配响应，覆盖跨进程命令、面板显示、接管、恢复和停止。真实 SSH 连接与 Windows WebView2 需要在目标机器另行验证。
+在源码目录构建前端和本机服务后，运行 `node node_modules/playwright-core/cli.js install --only-shell chromium`。在 PowerShell 设置 `$env:CMUX_BROWSER_TEST = '1'` 后运行 `npm run test:integration`。真实 SSH 连接与 Windows WebView2 需在目标机器另行验证。

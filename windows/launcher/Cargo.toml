@@ -1,0 +1,12 @@
+[package]
+name = "cmux-launcher"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3"
+
+[profile.release]
+strip = "symbols"

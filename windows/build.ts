@@ -1,0 +1,119 @@
+// Build a per-user Windows x64 installer from a clean checkout with Node.js 24.
+import {execFileSync} from 'node:child_process';
+import {generateKeyPairSync, hash} from 'node:crypto';
+import {copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {dirname, join, resolve} from 'node:path';
+import {parseArgs} from 'node:util';
+import {installerName, rawKey} from './release.ts';
+
+const root = resolve(import.meta.dirname, '..');
+const dist = join(root, 'dist');
+const target = join(dist, 'cargo');
+const inno = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe';
+const innoSha = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c';
+const binaries = ['cmux-win.exe', 'cmux-desktop-host.exe', 'cmux-pty.exe'];
+
+function run(command: string, ...args: string[]) {
+  execFileSync(command, args, {cwd: root, stdio: 'inherit'});
+}
+
+async function installCompiler(work: string) {
+  const response = await fetch(inno, {signal: AbortSignal.timeout(90_000)});
+  if (!response.ok) throw new Error(`Inno Setup download returned HTTP ${response.status}`);
+  const data = Buffer.from(await response.arrayBuffer());
+  if (hash('sha256', data) !== innoSha) throw new Error('Unexpected Inno Setup SHA-256');
+  const setup = join(work, 'inno.exe');
+  writeFileSync(setup, data, {flag: 'wx'});
+  run(setup, '/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-', '/NORESTART', '/CURRENTUSER', '/PORTABLE=1',
+    `/DIR=${join(work, 'inno')}`);
+  return join(work, 'inno', 'ISCC.exe');
+}
+
+function buildComponents() {
+  // npm.cmd needs cmd.exe. All shell arguments below are constants.
+  run('cmd.exe', '/d', '/c', 'npm.cmd', 'ci', '--ignore-scripts', '--no-fund', '--no-audit');
+  run('cmd.exe', '/d', '/c', 'npm.cmd', 'run', 'build');
+  for (const crate of ['native/desktop', 'native/pty', 'native/service', 'windows/launcher']) {
+    run('cargo', 'build', '--locked', '--release', '--manifest-path', `${crate}/Cargo.toml`, '--target-dir', target);
+  }
+}
+
+export function stampIndex(html: string, version: string) {
+  return html.replace(/(id="app-version">v)[^<]+/, (_, prefix) => prefix + version)
+    .replace(/(\/static\/[^"]+\?v=)[^"]+/g, (_, prefix) => prefix + version);
+}
+
+function stage(work: string) {
+  const app = join(work, 'app');
+  mkdirSync(join(app, 'static', 'build'), {recursive: true});
+  // Only package tracked application assets and freshly built components.
+  const files = execFileSync('git', ['ls-files', '-z', '--', 'static/', 'LICENSE', 'config.example.json',
+    'cmux-win.ico'], {cwd: root, encoding: 'utf8'});
+  for (const file of files.split('\0').filter(Boolean)) {
+    const dest = join(app, file);
+    mkdirSync(dirname(dest), {recursive: true});
+    copyFileSync(join(root, file), dest);
+  }
+  for (const name of ['runtime.js', 'panels.js', 'licenses.txt']) {
+    const file = join('static', 'build', name);
+    copyFileSync(join(root, file), join(app, file));
+  }
+  for (const name of binaries) copyFileSync(join(target, 'release', name), join(app, name));
+  for (const name of ['launcher.exe', 'desktop.exe']) copyFileSync(join(target, 'release', name), join(work, name));
+
+  copyFileSync(process.execPath, join(app, 'node.exe'));
+  copyFileSync(join(dirname(process.execPath), 'LICENSE'), join(app, 'node-LICENSE.txt'));
+  copyFileSync(join(dist, 'worker.mjs'), join(app, 'worker.mjs'));
+  const playwright = join('node_modules', 'playwright-core');
+  cpSync(join(root, playwright), join(app, playwright), {recursive: true});
+  return app;
+}
+
+export async function build(tag: string, preview: boolean, testUpgrade: boolean) {
+  if (!tag.startsWith('v')) throw new Error('Expected vX.Y.Z');
+  const version = tag.slice(1);
+  installerName(version);
+  if (testUpgrade && (!preview || version === '0.0.0')) {
+    throw new Error('--test-upgrade requires --preview and a newer version');
+  }
+  const publicKey = preview
+    ? Buffer.from(generateKeyPairSync('ed25519').publicKey.export({format: 'jwk'}).x!, 'base64url').toString('hex')
+    : rawKey(process.env.CMUX_UPDATE_PUBLIC_KEY).toString('hex');
+  if (process.platform !== 'win32' || process.arch !== 'x64' || !process.versions.node.startsWith('24.')) {
+    throw new Error('Build on Windows with Node.js 24 x64');
+  }
+
+  buildComponents();
+  const work = mkdtempSync(join(tmpdir(), 'cmux-build-'));
+  try {
+    const app = stage(work);
+    const index = join(app, 'static', 'index.html');
+    const html = readFileSync(index, 'utf8');
+    const compiler = await installCompiler(work);
+    const launcherHash = hash('sha256', readFileSync(join(work, 'launcher.exe')));
+    const desktopHash = hash('sha256', readFileSync(join(work, 'desktop.exe')));
+    function compile(release: string, folder: string) {
+      mkdirSync(folder, {recursive: true});
+      writeFileSync(index, stampIndex(html, release));
+      writeFileSync(join(work, 'current.txt'), release, 'ascii');
+      writeFileSync(join(app, 'installed.json'), JSON.stringify({version: release, public_key: publicKey}));
+      const filename = installerName(release);
+      run(compiler, '/Qp', `/DStage=${work}`, `/DVersion=${release}`, `/O${folder}`,
+        `/DLauncherHash=${launcherHash}`, `/DDesktopHash=${desktopHash}`, `/F${filename.slice(0, -4)}`, join(import.meta.dirname, 'installer.iss'));
+      console.log(join(folder, filename));
+    }
+    if (testUpgrade) compile('0.0.0', join(dist, 'previous'));
+    compile(version, dist);
+  } finally {
+    rmSync(work, {recursive: true, force: true, maxRetries: 3});
+  }
+}
+
+if (import.meta.main) {
+  const {positionals, values} = parseArgs({
+    allowPositionals: true, options: {preview: {type: 'boolean'}, 'test-upgrade': {type: 'boolean'}},
+  });
+  if (positionals.length !== 1) throw new Error('Expected vX.Y.Z [--preview] [--test-upgrade]');
+  await build(positionals[0], !!values.preview, !!values['test-upgrade']);
+}

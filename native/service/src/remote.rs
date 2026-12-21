@@ -1,0 +1,420 @@
+//! Remote configuration, launch bindings and loopback-only transport endpoints.
+mod profile;
+mod proxy;
+mod shell;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    routing::{get, post},
+};
+use profile::Profile;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{sync::broadcast, time::timeout};
+use uuid::Uuid;
+
+type ApiError = (StatusCode, Json<Value>);
+type Reply = Result<Json<Value>, ApiError>;
+
+fn bad(e: impl ToString) -> ApiError {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error":e.to_string()})),
+    )
+}
+fn gateway(e: impl ToString) -> ApiError {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error":e.to_string()})),
+    )
+}
+fn field<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
+}
+fn expand(path: &str) -> PathBuf {
+    if let Ok(relative) = Path::new(path).strip_prefix("~")
+        && let Some(home) = env::home_dir()
+    {
+        return home.join(relative);
+    }
+    PathBuf::from(path)
+}
+
+fn defaults() -> Value {
+    json!({"port":18791,"proxy_port":18790,"remote_host":"127.0.0.1","remote_port":8123,
+        "remote_ingress_host":"codex.example.com","token_file":"~/.cmux-win/ws-token",
+        "default_remote_cwd":"/workspace","shell":"powershell.exe","shell_profile":"powershell",
+        "files_host":"files.example.com","upload_dir":"/tmp/cmux-uploads","restore_sessions":true,
+        "restore_history":false,"tls":false,"active_profile":"default","profiles":[]})
+}
+
+fn update(cfg: &mut Value, delta: &Value) -> Result<()> {
+    let values = delta.as_object().context("请提供配置对象")?;
+    for (key, old) in cfg.as_object_mut().unwrap() {
+        if let Some(v) = values.get(key) {
+            *old = v.clone();
+        }
+    }
+    for k in ["port", "proxy_port", "remote_port"] {
+        let p = port(&cfg[k]).with_context(|| format!("{k} 必须在 1-65535"))?;
+        cfg[k] = json!(p);
+    }
+    ensure!(
+        cfg["port"] != cfg["proxy_port"],
+        "本地服务端口与 WS 代理端口不能相同"
+    );
+    for k in [
+        "remote_host",
+        "remote_ingress_host",
+        "token_file",
+        "default_remote_cwd",
+        "shell",
+        "shell_profile",
+        "files_host",
+        "upload_dir",
+    ] {
+        let s = field(cfg, k);
+        ensure!(
+            !s.trim().is_empty() && !s.chars().any(char::is_control),
+            "{k} 不能为空，且必须为单行文本"
+        );
+        cfg[k] = json!(s.trim());
+    }
+    ensure!(
+        shell::valid(field(cfg, "shell_profile")),
+        "shell_profile 必须是 powershell / cmd / gitbash / wsl"
+    );
+    ensure!(
+        cfg["restore_history"].is_boolean() && cfg["restore_sessions"].is_boolean(),
+        "终端恢复设置无效"
+    );
+    Ok(())
+}
+
+fn port(v: &Value) -> Result<u16> {
+    let p = if let Some(s) = v.as_str() {
+        s.trim().parse::<u16>().ok()
+    } else {
+        v.as_u64().and_then(|i| u16::try_from(i).ok())
+    };
+    p.filter(|&p| p > 0).context("端口范围 1-65535")
+}
+
+struct Forward {
+    port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Session {
+    profile_id: String,
+    binding: Value,
+    route: String,
+    retry: bool,
+    changes: Value,
+}
+
+struct StateData {
+    cfg: Value,
+    profiles: Vec<Profile>,
+    sessions: HashMap<String, Session>,
+    forwards: HashMap<(String, u16), Forward>,
+    proxy_error: Option<String>,
+    recovered: String,
+}
+impl StateData {
+    fn profile(&self, id: &Value) -> Result<&Profile> {
+        let id = if id.is_null() {
+            &self.cfg["active_profile"]
+        } else {
+            id
+        };
+        self.profiles
+            .iter()
+            .find(|p| id.as_str() == Some(p.id.as_str()))
+            .context("服务器不存在，请检查配置")
+    }
+    fn bound(&self, spec: &Value) -> Result<&Profile> {
+        let p = self.profile(spec.get("profile_id").unwrap_or(&json!("default")))?;
+        let binding = p.binding(field(spec, "kind"))?;
+        ensure!(
+            spec.get("binding").is_none_or(|b| b == &binding),
+            "原服务器地址或连接方式已变更，已停止恢复"
+        );
+        Ok(p)
+    }
+}
+
+#[derive(Clone)]
+pub struct Remote {
+    file: PathBuf,
+    version: String,
+    port: u16,
+    proxy_port: u16,
+    state: Arc<Mutex<StateData>>,
+    events: broadcast::Sender<Value>,
+}
+
+impl Remote {
+    pub fn load(data: &Path, version: &str) -> Result<Self> {
+        let file = data.join("config.json");
+        let mut cfg = defaults();
+        let mut saved = match fs::read_to_string(&file) {
+            Ok(text) => serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+                .context("config.json 解析失败")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(saved.is_object(), "config.json 必须为对象");
+        for k in [
+            "port",
+            "proxy_port",
+            "remote_host",
+            "remote_port",
+            "remote_ingress_host",
+            "token_file",
+            "default_remote_cwd",
+        ] {
+            if let Ok(s) = env::var(format!("CMUX_WIN_{}", k.to_ascii_uppercase()))
+                && !s.is_empty()
+            {
+                if k.ends_with("port") && s.parse::<u16>().is_err() {
+                    continue;
+                }
+                saved[k] = json!(s);
+            }
+        }
+        update(&mut cfg, &saved)?;
+        let profiles = profile::profiles(&cfg)?;
+        Ok(Self {
+            file,
+            version: version.into(),
+            port: port(&cfg["port"])?,
+            proxy_port: port(&cfg["proxy_port"])?,
+            state: Arc::new(Mutex::new(StateData {
+                cfg,
+                profiles,
+                sessions: HashMap::new(),
+                forwards: HashMap::new(),
+                proxy_error: None,
+                recovered: String::new(),
+            })),
+            events: broadcast::channel(128).0,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+    pub fn proxy_port(&self) -> u16 {
+        self.proxy_port
+    }
+    pub fn config(&self) -> Value {
+        self.state.lock().unwrap().cfg.clone()
+    }
+    pub fn profiles(&self) -> Value {
+        json!(self.state.lock().unwrap().profiles)
+    }
+    pub fn forward_count(&self) -> usize {
+        self.state.lock().unwrap().forwards.len()
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.events.subscribe()
+    }
+    pub fn set_recovered(&self, note: &str) {
+        self.state.lock().unwrap().recovered = note.into();
+    }
+
+    // A new route invalidates every pending callback from an older process,
+    // even when restoring the same terminal ID.
+    pub fn register(&self, tid: &str, spec: &Value) -> Result<(String, String)> {
+        let mut state = self.state.lock().unwrap();
+        let profile = state.bound(spec)?;
+        let kind = field(spec, "kind");
+        let binding = profile.binding(kind)?;
+        let (key, route) = if kind == "codex" {
+            (
+                proxy::ROUTE_ENV.to_string(),
+                Uuid::new_v4().simple().to_string(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        let session = Session {
+            profile_id: profile.id.clone(),
+            binding,
+            route: route.clone(),
+            retry: spec["_retry"] == true,
+            changes: json!({}),
+        };
+        state.sessions.insert(tid.into(), session);
+        Ok((key, route))
+    }
+    pub fn revoke(&self, tid: &str) {
+        if let Some(session) = self.state.lock().unwrap().sessions.get_mut(tid) {
+            session.route.clear();
+        }
+    }
+    pub fn unregister(&self, tid: &str) {
+        self.state.lock().unwrap().sessions.remove(tid);
+    }
+    pub fn session(&self, tid: &str) -> Option<Value> {
+        let state = self.state.lock().unwrap();
+        let s = state.sessions.get(tid)?;
+        let mut delta = s.changes.clone();
+        delta["binding"] = s.binding.clone();
+        delta["profile_id"] = json!(s.profile_id);
+        Some(delta)
+    }
+
+    fn payload(&self, cfg: &Value) -> Value {
+        let restart_fields: Vec<_> = [("port", self.port), ("proxy_port", self.proxy_port)]
+            .into_iter()
+            .filter_map(|(k, p)| (cfg[k] != p).then_some(k))
+            .collect();
+        json!({"config":cfg,"config_file":self.file,"running_port":self.port,"running_proxy_port":self.proxy_port,
+            "restart_required":!restart_fields.is_empty(),"restart_fields":restart_fields,
+            "token_exists":expand(field(cfg,"token_file")).is_file(),"shell_profiles":shell::shells()})
+    }
+
+    fn save(&self, delta: &Value, select: bool) -> Reply {
+        let mut state = self.state.lock().unwrap();
+        let mut cfg = state.cfg.clone();
+        update(&mut cfg, delta).map_err(bad)?;
+        if cfg["restore_history"] == true && !cfg!(windows) && !select {
+            return Err(bad("加密历史仅在 Windows 可用"));
+        }
+        let list = profile::profiles(&cfg).map_err(bad)?;
+        for s in state.sessions.values() {
+            let old = state
+                .profiles
+                .iter()
+                .find(|p| p.id == s.profile_id)
+                .unwrap();
+            if !list
+                .iter()
+                .any(|p| p.id == s.profile_id && p.same_connection(old))
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"请先关闭使用该服务器的标签，再修改连接或删除"})),
+                ));
+            }
+        }
+        let write = || -> Result<()> {
+            let mut tmp = tempfile::NamedTempFile::new_in(self.file.parent().unwrap())?;
+            serde_json::to_writer_pretty(&mut tmp, &cfg)?;
+            writeln!(tmp)?;
+            tmp.persist(&self.file)?;
+            Ok(())
+        };
+        write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":"配置文件写入失败"})),
+            )
+        })?;
+        let old = std::mem::take(&mut state.profiles);
+        state.forwards.retain(|(id, _), _| {
+            old.iter()
+                .find(|p| &p.id == id)
+                .is_some_and(|p| list.contains(p))
+        });
+        state.profiles = list;
+        let clear = state.cfg["restore_history"] == true && cfg["restore_history"] == false;
+        state.cfg = cfg.clone();
+        drop(state);
+        if clear {
+            let _ = self.events.send(json!({"type":"clear_history"}));
+        }
+        let mut result = self.payload(&cfg);
+        let _ = self.events.send(json!({"type":"config","config":result}));
+        if select {
+            return Ok(Json(json!({"active_profile":cfg["active_profile"]})));
+        }
+        result["ok"] = json!(true);
+        Ok(Json(result))
+    }
+
+    pub async fn status(&self) -> Value {
+        let (mut list, cfg, active) = {
+            let state = self.state.lock().unwrap();
+            (
+                json!(state.profiles),
+                state.cfg.clone(),
+                state.profile(&Value::Null).unwrap().clone(),
+            )
+        };
+        let local = matches!(field(&cfg, "remote_host"), "127.0.0.1" | "your.remote.host")
+            && cfg["remote_ingress_host"] == "codex.example.com"
+            && !expand(field(&cfg, "token_file")).is_file();
+        if local {
+            list[0]["name"] = json!("本机");
+            for key in ["remote_host", "files_host", "default_remote_cwd"] {
+                list[0][key] = json!("");
+            }
+        }
+        let remote_ok = if active.remote_host.is_empty() || (active.id == "default" && local) {
+            Value::Null
+        } else {
+            json!(matches!(
+                timeout(Duration::from_secs(2), transport::probe(&active)).await,
+                Ok(Ok(()))
+            ))
+        };
+        let remote = if active.remote_host.is_empty() {
+            active.ssh_target.clone()
+        } else {
+            active.authority()
+        };
+        json!({"ready":true,"version":self.version,"pty_backend":"rust","remote_ok":remote_ok,
+            "profiles":list,"active_profile":active.id,"remote":remote,"remote_host":active.remote_host,
+            "default_remote_cwd":active.default_remote_cwd,"proxy_port":self.proxy_port,"port":self.port,
+            "codex_argv":shell::codex_argv().unwrap_or_default(),"config_file":self.file,
+            "token_file":active.token_file,"files_host":active.files_host,"upload_dir":active.upload_dir,
+            "shell_profile":cfg["shell_profile"],"shell_profiles":shell::shells()})
+    }
+
+    pub fn routes(&self) -> Router {
+        Router::new()
+            .route("/api/config", get(config_get).post(config_post))
+            .route("/api/profiles/select", post(select_profile))
+            .route("/api/doctor", get(shell::doctor))
+            .route("/api/doctor/ssh", post(shell::ssh_check))
+            .route("/api/port-forward", post(transport::port_forward))
+            .route(
+                "/api/upload",
+                post(transport::upload).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+            )
+            .with_state(self.clone())
+    }
+}
+
+async fn config_get(State(remote): State<Remote>) -> Json<Value> {
+    Json(remote.payload(&remote.config()))
+}
+
+async fn config_post(State(remote): State<Remote>, Json(body): Json<Value>) -> Reply {
+    remote.save(&body, false)
+}
+
+async fn select_profile(State(remote): State<Remote>, Json(body): Json<Value>) -> Reply {
+    remote.save(&json!({"active_profile": body["profile_id"]}), true)
+}

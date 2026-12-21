@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "erasableSyntaxOnly": true
+  },
+  "include": ["worker/**/*.ts", "windows/*.ts", "tests/*.ts", "remote/*.ts"]
+}
