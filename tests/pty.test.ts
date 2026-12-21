@@ -124,3 +124,20 @@ test('native terminal process and all its children stop on workspace removal', a
   await delay(50);
   assert.equal((await api('resources')).total, 0);
 });
+
+test('capturing launcher output returns while the detached service stays ready', async (t) => {
+  const { stop, call, cli, data } = await start(t);
+  await stop();
+  try {
+    // execFileSync captures both pipes and times out if the daemon inherits either.
+    call();
+    const ready = join(data, 'server.ready');
+    const pid = readFileSync(ready, 'utf8');
+    assert.equal(JSON.parse(cli('status')).ready, true);
+    call();
+    assert.equal(readFileSync(ready, 'utf8'), pid);
+  } finally {
+    call('stop');
+    await waitFor(() => !existsSync(join(data, 'server.ready')));
+  }
+});

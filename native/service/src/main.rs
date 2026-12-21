@@ -158,13 +158,58 @@ impl Paths {
     fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
+    #[cfg(windows)]
+    fn detach(&self, arg: &str) -> Result<()> {
+        use std::{os::windows::ffi::OsStrExt, ptr::null};
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{
+                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION,
+                STARTUPINFOW,
+            },
+        };
+
+        // Redirecting stdio alone can keep the caller's original pipes open. Spawn
+        // with bInheritHandles=FALSE so a script capturing CLI output gets EOF.
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let exe = wide(&env::current_exe()?);
+        let dir = wide(&self.root);
+        ensure!(
+            matches!(arg, "serve" | "restart-service" | "auto-update"),
+            "invalid background command"
+        );
+        let mut line: Vec<_> = format!("cmux-win.exe {arg}\0").encode_utf16().collect();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: All path buffers are NUL-terminated, line is writable and the
+        // two returned handles belong to this process only on success.
+        unsafe {
+            if CreateProcessW(
+                exe.as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+                null(),
+                dir.as_ptr(),
+                &startup,
+                &mut info,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
     fn detach(&self, arg: &str) -> Result<()> {
         let mut cmd = Command::new(env::current_exe()?);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000200);
-        }
         cmd.arg(arg)
             .current_dir(&self.root)
             .stdin(Stdio::null())
