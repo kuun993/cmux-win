@@ -36,7 +36,7 @@ Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\cmux-win"; Valu
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\cmux-win\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\cmux-desktop.exe"" --folder ""%V\."""
 
 [Icons]
-Name: "{userprograms}\cmux-win"; Filename: "{app}\bin\cmux-desktop.exe"; WorkingDir: "{app}\bin"; IconFilename: "{app}\{#Version}\cmux-win.ico"
+Name: "{userprograms}\cmux-win"; AppUserModelID: "com.cmuxwin.desktop"; Filename: "{app}\bin\cmux-desktop.exe"; WorkingDir: "{app}\bin"; IconFilename: "{app}\{#Version}\cmux-win.ico"
 
 [Run]
 Filename: "{app}\bin\cmux-desktop.exe"; Description: "Launch cmux-win"; Flags: postinstall nowait skipifsilent
@@ -49,7 +49,10 @@ var
   OldVersion: AnsiString;
 begin
   Dir := ExpandConstant('{app}\{#Version}');
-  if not Exec(Dir + '\python.exe', '-B -c "import aiohttp, winpty, webview, clr, playwright.async_api, updates, workspace_tasks, workspace_files, workbench, browser_automation; from cryptography.hazmat.primitives.asymmetric import ed25519"', Dir, SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  if not FileExists(Dir + '\cmux-pty.exe') or not FileExists(Dir + '\cmux-desktop-host.exe') or
+      not FileExists(Dir + '\static\build\runtime.js') or not FileExists(Dir + '\static\build\panels.js') then
+    RaiseException('The Windows components are missing.');
+  if not Exec(Dir + '\python.exe', '-B -c "import aiohttp, sqlite3, history_store, winpty, pty_backend, terminal_io, webview, clr, playwright.async_api, updates, workspace_tasks, workspace_files, workbench, browser_automation; from cryptography.hazmat.primitives.asymmetric import ed25519"', Dir, SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     RaiseException('The bundled Windows runtime failed to start.');
   Current := ExpandConstant('{app}\bin\current.txt');
   if LoadStringFromFile(Current, OldVersion) and (Trim(String(OldVersion)) <> '{#Version}') then

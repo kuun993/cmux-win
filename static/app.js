@@ -1,3 +1,6 @@
+const {
+  TerminalView, api, connectState, iterLeaves, findLeaf, findLeafByTerminal, allWorkspaceTerminals, summarize
+} = CmuxRuntime;
 const state = {
   workspaces: [],
   terminals: {},
@@ -9,7 +12,6 @@ let activeWorkspaceId = null;
 let focusedPaneId = null;
 let focusedTerminalId = null;
 let pendingFocusTerminalId = null;
-let stateWs = null;
 let statusInfo = {};
 let statusRequest = 0;
 let switchingProfile = false;
@@ -93,8 +95,6 @@ const STATE_LABEL = {
   reconnecting: '重连中',
   exited: '已退出',
 };
-
-const STATE_PRIORITY = ['failed', 'reconnecting', 'blocked', 'paused', 'working', 'done', 'idle', 'exited'];
 
 const els = {
   wsList: document.getElementById('workspace-list'),
@@ -232,103 +232,6 @@ function saveSeenNotify() {
 }
 
 
-class TerminalView {
-  constructor(tid, host) {
-    this.tid = tid;
-    this.el = document.createElement('div');
-    this.el.className = 'term-view';
-    host.appendChild(this.el);
-    this.term = new Terminal({
-      cursorBlink: true,
-      cursorStyle: 'bar',
-      fontSize: 13,
-      fontFamily: '"Cascadia Mono", Consolas, "Courier New", monospace',
-      scrollback: 8000,
-      convertEol: false,
-      allowProposedApi: true,
-      theme: themeFor(),
-    });
-    this.fitAddon = new FitAddon.FitAddon();
-    this.term.loadAddon(this.fitAddon);
-    this.term.loadAddon(new WebLinksAddon.WebLinksAddon());
-    this.term.open(this.el);
-    this.term.onData((data) => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'input', data }));
-      }
-    });
-    this.term.onResize(({ cols, rows }) => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
-      }
-    });
-    this.term.attachCustomKeyEventHandler((ev) => {
-      if (ev.ctrlKey && (ev.key === '=' || ev.key === '+') && ev.type === 'keydown') {
-        this.term.options.fontSize = Math.min(24, this.term.options.fontSize + 1);
-        this.fit();
-        return false;
-      }
-      if (ev.ctrlKey && ev.key === '-' && ev.type === 'keydown') {
-        this.term.options.fontSize = Math.max(10, this.term.options.fontSize - 1);
-        this.fit();
-        return false;
-      }
-      return true;
-    });
-    this.connect();
-  }
-
-  connect() {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const sock = new WebSocket(`${proto}//${location.host}/ws/terminal/${this.tid}`);
-    sock.binaryType = 'arraybuffer';
-    this.ws = sock;
-    sock.onopen = () => {
-      if (this.connectedBefore) this.term.reset();
-      this.connectedBefore = true;
-      if (this.el && this.el.isConnected) this.fit();
-    };
-    sock.onmessage = (ev) => {
-      if (typeof ev.data === 'string') {
-        try {
-          const msg = JSON.parse(ev.data);
-          if (msg.type === 'init') {
-            if (state.terminals[this.tid]?.state !== msg.terminal.state) applyTerminalUpdate(msg.terminal);
-          }
-        } catch (e) {}
-      } else {
-        this.term.write(new Uint8Array(ev.data));
-      }
-    };
-    sock.onclose = () => {
-      if (this.disposed) return;
-      setTimeout(() => {
-        if (!this.disposed && views.get(this.tid) === this) this.connect();
-      }, 1500);
-    };
-  }
-
-  fit() {
-    try {
-      this.fitAddon.fit();
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'resize', cols: this.term.cols, rows: this.term.rows }));
-      }
-    } catch (e) {}
-  }
-
-  focus() {
-    try { this.term.focus(); } catch (e) {}
-  }
-
-  dispose() {
-    this.disposed = true;
-    try { this.ws && this.ws.close(); } catch (e) {}
-    try { this.term.dispose(); } catch (e) {}
-    try { this.el.remove(); } catch (e) {}
-  }
-}
-
 function fitAllViews() {
   for (const v of views.values()) v.fit();
 }
@@ -338,48 +241,9 @@ function activeWorkspace() {
   return state.workspaces.find((w) => w.id === activeWorkspaceId) || null;
 }
 
-function iterLeaves(node, out = []) {
-  if (!node) return out;
-  if (node.type === 'leaf') {
-    out.push(node);
-    return out;
-  }
-  iterLeaves(node.a, out);
-  iterLeaves(node.b, out);
-  return out;
-}
-
-function findLeaf(node, paneId) {
-  for (const lf of iterLeaves(node)) {
-    if (lf.id === paneId) return lf;
-  }
-  return null;
-}
-
-function findLeafByTerminal(ws, tid) {
-  for (const lf of iterLeaves(ws && ws.layout)) {
-    if (lf.tabs.includes(tid)) return lf;
-  }
-  return null;
-}
-
-function allWorkspaceTerminals(ws) {
-  const out = [];
-  for (const lf of iterLeaves(ws && ws.layout)) {
-    for (const tid of lf.tabs) out.push(tid);
-  }
-  return out;
-}
-
 function summaryOfWorkspace(ws) {
-  const tids = allWorkspaceTerminals(ws);
-  const states = tids.map((tid) => (state.terminals[tid] || {}).state || 'idle');
-  let agg = 'idle';
-  for (const st of STATE_PRIORITY) {
-    if (states.includes(st)) { agg = st; break; }
-  }
-  if (!tids.length) agg = 'idle';
-  return { count: tids.length, state: agg, label: tids.length ? stateLabel(agg) : '空' };
+  const result = summarize(ws, state.terminals);
+  return { ...result, label: result.count ? stateLabel(result.state) : '空' };
 }
 
 function unseenWorkspaceNotifications(wid) {
@@ -402,19 +266,6 @@ function ensureActivePane() {
   return activeLf;
 }
 
-
-async function api(url, opts = {}) {
-  const init = {
-    method: opts.method || 'GET',
-    headers: { 'Content-Type': 'application/json' },
-  };
-  if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
-  const res = await fetch(url, init);
-  let data = {};
-  try { data = await res.json(); } catch (e) {}
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
-  return data;
-}
 
 async function refreshState() {
   try {
@@ -866,7 +717,9 @@ function disposeView(tid) {
 function ensureView(tid, host) {
   let v = views.get(tid);
   if (!v) {
-    v = new TerminalView(tid, host);
+    v = new TerminalView(tid, host, themeFor(), term => {
+      if (state.terminals[tid]?.state !== term.state) applyTerminalUpdate(term);
+    });
     views.set(tid, v);
   } else {
     host.appendChild(v.el);
@@ -1765,12 +1618,7 @@ function toggleNotifyPanel(force) {
 
 
 function connectStateWs() {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const sock = new WebSocket(`${proto}//${location.host}/ws/state`);
-  stateWs = sock;
-  sock.onmessage = (ev) => {
-    let msg;
-    try { msg = JSON.parse(ev.data); } catch (e) { return; }
+  connectState(msg => {
     if (msg.type === 'wake') {
       refreshStatus();
       refreshState();
@@ -1813,11 +1661,7 @@ function connectStateWs() {
         renderLayout();
       }
     }
-  };
-  sock.onclose = () => {
-    if (stateWs === sock) stateWs = null;
-    setTimeout(connectStateWs, 1500);
-  };
+  });
 }
 
 
@@ -1977,8 +1821,7 @@ function insertRemotePaths(paths, tid) {
   if (!paths || !paths.length) return;
   const text = paths.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(' ') + ' ';
   const view = tid && focusedTerminalId === tid ? views.get(tid) : null;
-  if (view && view.ws && view.ws.readyState === WebSocket.OPEN) {
-    view.ws.send(JSON.stringify({ type: 'input', data: text }));
+  if (view?.input(text)) {
     view.focus();
     showToast('已填入当前终端', 'ok', 1800);
   } else if (navigator.clipboard) {

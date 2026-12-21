@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop"
+description = "Use the desktop bridge of the active workbench."
+commands.allow = ["desktop"]

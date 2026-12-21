@@ -14,3 +14,10 @@ dist/
 /state.backup
 /state.invalid-*.json
 /installed.json
+/static/build/
+/native/*/target/
+/native/desktop/gen/
+/cmux-desktop-host.exe
+/cmux-pty.exe
+/cmux-pty
+/state.history.sqlite3*

@@ -1,0 +1,12 @@
+{
+  "productName": "cmux-win",
+  "identifier": "com.cmuxwin.desktop",
+  "app": {
+    "windows": [],
+    "withGlobalTauri": false
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../../cmux-win.ico"]
+  }
+}

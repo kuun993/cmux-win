@@ -1,7 +1,8 @@
-"""Check independent CMD sessions on an empty, disposable cmux-win instance."""
+"""Check independent PTY sessions on an empty, disposable cmux-win instance."""
 import argparse
 import json
 import math
+import os
 import subprocess
 import tempfile
 import time
@@ -33,6 +34,7 @@ def run_tasks(api, repo, count, seconds):
     sessions = []
     start = time.monotonic()
     rounds = 0
+    reply = "%CMUX_WIN%_%PORT%" if os.name == "nt" else "${CMUX_WIN}_$PORT"
     try:
         for offset in range(0, count, 8):
             jobs = [{"agent": "manual", "prompt": f"Fixture {i}"} for i in range(offset, min(count, offset + 8))]
@@ -51,7 +53,7 @@ def run_tasks(api, repo, count, seconds):
                 before = time.monotonic()
                 assert api(f"workspaces/{wid}/activate", {})["ok"]
                 samples.append(1000 * (time.monotonic() - before))
-                assert api(f"terminals/{tid}/input", {"data": f"echo CMUX_R{rounds}_T{i}_%CMUX_WIN%_%PORT%\r"})["ok"]
+                assert api(f"terminals/{tid}/input", {"data": f"echo CMUX_R{rounds}_T{i}_{reply}\r"})["ok"]
             deadline = time.monotonic() + 30
             for i, task in enumerate(sessions):
                 tid = task["terminal_id"]
@@ -60,7 +62,7 @@ def run_tasks(api, repo, count, seconds):
                     if f"CMUX_R{rounds}_T{i}_1_{task['port']}" in output:
                         break
                     if time.monotonic() > deadline:
-                        raise RuntimeError(f"No CMD reply in workspace {i} round {rounds}")
+                        raise RuntimeError(f"No shell reply in workspace {i} round {rounds}")
                     time.sleep(.1)
                 assert all(f"CMUX_R{rounds}_T{j}_1" not in output for j in range(count) if j != i)
             metrics = api("resources")
@@ -68,7 +70,7 @@ def run_tasks(api, repo, count, seconds):
             elapsed = time.monotonic() - start
             metrics.update(seconds=round(elapsed, 1), rounds=rounds,
                            activate_p95_ms=round(sorted(samples)[math.ceil(.95 * count) - 1], 1))
-            print("CMD soak", json.dumps(metrics), flush=True)
+            print("PTY soak", json.dumps(metrics), flush=True)
             if elapsed >= seconds:
                 return metrics
             time.sleep(min(60, seconds - elapsed))

@@ -66,11 +66,15 @@ def main():
     assert (data / "state.json").read_text() == '{"workspaces":[]}'
     assert (data / "templates.json").read_text() == '{"templates":[]}'
     assert (app / "pythonw.exe").exists()
+    for item in ("cmux-desktop-host.exe", "cmux-pty.exe", "static/build/runtime.js",
+                 "static/build/panels.js", "static/build/licenses.txt"):
+        assert (app / item).is_file(), item
     assert (app / "packages/playwright/driver/node.exe").exists()
     assert (app / "packages/playwright/driver/package/cli.js").exists()
     assert not (app / "config.json").exists()
     assert not (app / "state.json").exists()
     os.environ["CMUX_WIN_NO_OPEN"] = "1"
+    os.environ["CMUX_WIN_PTY"] = "rust"
 
     def call(name, *args):
         return subprocess.check_output([bin_dir / (name + ".exe"), *args], cwd=local,
@@ -90,6 +94,7 @@ def main():
         pid = ready.read_text()
         status = json.loads(call("cmux", "status"))
         assert status["ready"] and status["version"] == version and status["port"] == port
+        assert status["pty_backend"] == "rust"
         assert Path(status["config_file"]) == data / "config.json"
         assert json.loads(call("cmux-win", "cli", "status"))["version"] == version
         assert "cmux browser" in call("cmux", "browser", "--help")
@@ -98,6 +103,11 @@ def main():
         assert json.loads(call("cmux", "resources"))["alive"] == 0
         subprocess.run([app / "python.exe", "-B", "-X", "utf8", Path("windows/native_smoke.py").resolve(),
                         endpoint], cwd=app, check=True, timeout=60)
+        subprocess.run([app / "cmux-desktop-host.exe", "--smoke", f"{endpoint}/?v={version}"],
+                       cwd=app, check=True, timeout=60)
+        assert ready.read_text() == pid
+        assert json.loads(call("cmux", "status"))["ready"]
+        print("Tauri rendered the workbench and closed without stopping the service", flush=True)
         metrics = exercise(port)
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as log:

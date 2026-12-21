@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A Windows terminal workspace for local and remote coding agents. Built with a Python backend (`aiohttp` + ConPTY via `pywinpty`) and a WebView2/Edge frontend (`xterm.js`), with a custom frameless desktop window.
+A Windows workspace for local, WSL and SSH terminals, Git worktrees and coding agents. The installer pairs Tauri 2 and WebView2 with a Rust ConPTY helper. Closing the window leaves the Python workspace service and its terminals running.
 
 ## Work on Windows
 
@@ -11,6 +11,18 @@ Open a folder from Explorer, choose a WSL distribution, connect to an SSH host o
 - The [file panel](docs/workspace-files.md) transfers individual files up to 32 MiB across local, WSL and SSH roots. Drop files, paste screenshots, or view and edit text.
 - [Parallel tasks](docs/workspace-tasks.md) use separate local Git worktrees, branches, terminals and ports, up to eight per batch. Inspect diffs, query PRs with gh, return review notes to the selected agent, or opt into starting a trusted service and verifying its page.
 - Explicit loopback addresses in terminal output become preview buttons. The [browser panel](docs/browser.md) shows the same page as the agent, with manual takeover and resume. Verify actual behavior after the page loads.
+
+## Runtime
+
+| Component | Implementation | Compatibility |
+|---|---|---|
+| Desktop | Tauri 2 with native frame, notifications, tray and global shortcut | Set `CMUX_WIN_WINDOW=webview` for pywebview or `edge` for Edge |
+| Terminal | Rust ConPTY helper per terminal with TypeScript and xterm.js | Set `CMUX_WIN_PTY=winpty` to use pywinpty |
+| UI | TypeScript workspace layout, transport, onboarding and diagnostics. React task panel | File, browser and some workspace controls still use JavaScript |
+| Service | Python for HTTP, WebSocket, SSH forwarding, tasks and Playwright | Existing CLI and service endpoints remain available |
+| Storage | JSON workspaces and tasks, optional encrypted scrollback in SQLite | Reads legacy inline history. Back up the data directory before downgrading |
+
+See the [runtime guide](docs/runtime.md) for build, testing and rollback instructions.
 
 ## Features
 
@@ -34,7 +46,7 @@ See the [Windows x64 guide](docs/delivery.md) for installation, migration, updat
 
 ## Requirements for running from source
 
-- Windows 10/11
+- Windows 10/11 and Node.js 24 to build the UI
 - Python 3.11+ with:
   ```bash
   python -m pip install aiohttp pywinpty pywebview
@@ -48,12 +60,14 @@ See the [Windows x64 guide](docs/delivery.md) for installation, migration, updat
 
 ## Quick start
 
+A source checkout uses the compatibility window and PTY until you build the two Rust executables. Remote configuration is optional for local work.
+
 ```bash
 git clone https://github.com/kuun993/cmux-win.git
 cd cmux-win
 python -m pip install aiohttp pywinpty pywebview
-copy config.example.json config.json
-# edit config.json for your remote host/token
+npm ci --ignore-scripts
+npm run build
 python launch.py
 ```
 
@@ -242,7 +256,7 @@ Branch from the latest `main` and open a PR targeting `main`. The [branch rulese
 If `main` advances, update the PR branch and wait for both [GitHub Actions checks](.github/workflows/pr-checks.yml) to pass on the latest revision. These checks also run on documentation-only changes.
 
 - **cmux-win regression** checks the merge diff, Python compilation, JavaScript syntax and JSON files, then runs the regression suite on Linux, including real Chromium browser actions.
-- **cmux-win Windows PTY** starts CMD through the application's native terminal interface and verifies a command's output. This test is skipped outside Windows.
+- **cmux-win Windows PTY** checks CMD with both Rust ConPTY and pywinpty, as well as Windows DPAPI. This test is skipped outside Windows.
 
 Keep these job names in sync with the required checks in the `main` ruleset. A workflow alone does not prevent merging.
 

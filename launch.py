@@ -82,12 +82,26 @@ def open_edge():
 def open_window():
     if os.environ.get("CMUX_WIN_NO_OPEN"):
         return
-    mode = os.environ.get("CMUX_WIN_WINDOW", "webview").lower()
+    mode = os.environ.get("CMUX_WIN_WINDOW", "auto").lower()
+    host = APP_DIR / "cmux-desktop-host.exe"
+    url = f"{BASE}/?v={VERSION}"
+    if mode in ("auto", "tauri") and (host.is_file() or mode == "tauri"):
+        try:
+            # The service owns the PTYs. Closing either shell only exits the UI.
+            subprocess.run([str(host), url], cwd=APP_DIR, check=True)
+            return
+        except (OSError, subprocess.CalledProcessError) as exc:
+            if mode == "tauri":
+                raise
+            try:
+                (DATA_DIR / "launcher.log").write_text(f"Tauri startup failed: {exc!r}", encoding="utf-8")
+            except OSError:
+                pass
     if mode != "edge":
         try:
             sys.path.insert(0, str(APP_DIR))
             import desktop
-            desktop.run(f"{BASE}/?v={VERSION}")
+            desktop.run(url)
             return
         except Exception as e:
             try:

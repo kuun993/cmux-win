@@ -1,10 +1,63 @@
+import {api, type Workspace, type TerminalInfo, type Profile, type Snapshot} from './runtime/protocol.ts';
+
+// Only the parts of the existing workspace controller used by the launch panel.
+declare const statusInfo: {profiles?: Profile[]; active_profile: string};
+declare const state: Snapshot;
+declare const focusedTerminalId: string | null;
+declare let pendingFocusTerminalId: string | null;
+declare function activeWorkspace(): Workspace | null;
+declare function profileById(id: string): Profile | undefined;
+declare function iconSvg(id: string): string;
+declare function currentShellProfile(): string;
+declare function refreshState(): Promise<void>;
+declare function openProfiles(): Promise<void>;
+declare function openConfigModal(): Promise<void>;
+declare function openPalette(): void;
+declare function showToast(message: string, kind: string, ms: number): void;
+
+interface Elements {
+  'studio-folder': HTMLDialogElement;
+  'studio-doctor': HTMLDialogElement;
+  'studio-path': HTMLInputElement;
+  'studio-shell': HTMLSelectElement;
+  'studio-distro': HTMLSelectElement;
+  'studio-target': HTMLSelectElement;
+  'studio-keep': HTMLInputElement;
+  'studio-hotkey': HTMLInputElement;
+  'studio-check': HTMLButtonElement;
+  'studio-submit': HTMLButtonElement;
+}
+
+interface Desktop {
+  pywebview?: {api?: {
+    choose_directory(): Promise<string | null>;
+    hotkey(enabled: boolean): Promise<boolean>;
+    to_tray(): Promise<boolean>;
+  }};
+  workspaceTasks: {open(args: {id?: string; create?: boolean}): Promise<void>};
+  workspaceFiles: {open(): Promise<void>};
+  workspaceBrowser: {open(args?: {url: string; profile_id?: string; workspace_id?: string; task_id?: string}): Promise<void>};
+  studio: {
+    update(workspace: Workspace | null, terminal?: TerminalInfo): void;
+    actions: {label: string; hint: string; run(): unknown}[];
+  };
+}
+const desktop = window as Window & Partial<Desktop> as Window & Desktop;
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
 /* Desktop tools share the active terminal, never the server selector of a different tab. */
 (() => {
   'use strict';
-  const get = id => document.getElementById(id);
+  function get<K extends keyof Elements>(id: K): Elements[K];
+  function get(id: string): HTMLElement;
+  function get(id: string) {
+    const element = document.getElementById(id);
+    if (!element) throw new Error('缺少工作台元素 ' + id);
+    return element;
+  }
   const home = get('first-run');
   const ports = get('studio-ports');
-  const tool = (id, label, icon, note) => `<button type="button" data-tool="${id}">
+  const tool = (id: string, label: string, icon: string, note: string) => `<button type="button" data-tool="${id}">
     ${iconSvg(icon)}<span><strong>${label}</strong><small>${note}</small></span><b aria-hidden="true">›</b></button>`;
   home.innerHTML = `
     <header>${iconSvg('logo')} cmux<span>win</span></header>
@@ -53,22 +106,22 @@
   const shell = get('studio-shell');
   const distro = get('studio-distro');
   const path = get('studio-path');
-  let poll;
+  let poll: number | undefined;
   async function directory(wsl = false) {
     folder.showModal();
     get('studio-folder-error').textContent = '';
     get('studio-submit').disabled = true;
-    get('studio-pick').hidden = !window.pywebview?.api?.choose_directory;
+    get('studio-pick').hidden = !desktop.pywebview?.api?.choose_directory;
     path.value = '';
     shell.replaceChildren(new Option('正在读取环境…', ''));
     const result = await api('/api/doctor');
     if (!folder.open) return;
-    shell.replaceChildren(...(result.shell_profiles || shellProfiles).map(p =>
+    shell.replaceChildren(...result.shell_profiles.map(p =>
       new Option(p.label + (p.available ? '' : '（未安装）'), p.id)));
     shell.value = wsl ? 'wsl' : currentShellProfile();
     if (!shell.value) shell.selectedIndex = 0;
     distro.replaceChildren(...result.wsl_distros.map(p => new Option(p, p)));
-    shell.onchange = () => {
+    const updateShell = () => {
       const linux = shell.value === 'wsl';
       get('studio-distro-row').hidden = !linux;
       get('studio-submit').disabled = linux && !distro.options.length;
@@ -76,11 +129,12 @@
         ? (distro.options.length ? '可填写 Linux 路径或 Windows 盘符路径，后者将转换为 /mnt 下的路径。' : '未发现发行版。请在 Windows 终端运行 wsl --install，安装完成后重新打开。')
         : '可以直接粘贴项目的完整目录路径。';
     };
-    shell.onchange();
+    shell.onchange = updateShell;
+    updateShell();
     path.focus();
   }
   get('studio-pick').onclick = async () => {
-    const selected = await window.pywebview.api.choose_directory();
+    const selected = await desktop.pywebview?.api?.choose_directory();
     if (selected) path.value = selected;
   };
   get('studio-launch').onsubmit = async event => {
@@ -97,7 +151,7 @@
       folder.close();
       await refreshState();
     } catch (error) {
-      get('studio-folder-error').textContent = error.message;
+      get('studio-folder-error').textContent = errorText(error);
     } finally {
       get('studio-submit').disabled = false;
     }
@@ -116,7 +170,7 @@
     get('studio-message').textContent = '正在检查环境…';
     get('studio-checks').replaceChildren();
     get('studio-keep').disabled = true;
-    get('studio-native').hidden = !window.pywebview?.api?.to_tray;
+    get('studio-native').hidden = !desktop.pywebview?.api?.to_tray;
     const [result] = await Promise.all([api('/api/doctor'), stats()]);
     if (!doctor.open) return;
     get('studio-checks').replaceChildren(...result.checks.map(row => {
@@ -140,69 +194,70 @@
     poll = setInterval(() => stats().catch(() => clearInterval(poll)), 4000);
   }
   doctor.onclose = () => clearInterval(poll);
-  get('studio-check').onclick = async event => {
+  get('studio-check').onclick = async () => {
     const id = get('studio-target').value;
     const box = get('studio-result');
-    event.currentTarget.disabled = true;
+    get('studio-check').disabled = true;
     box.textContent = '正在检查登录与远端组件…';
     try {
       const result = await api('/api/doctor/ssh',{method:'POST',body:{profile_id:id}});
       if (get('studio-target').value === id) {
         box.textContent = '已连接　' + Object.entries(result).map(([name, ok]) => name + (ok ? ' ✓' : ' 未安装')).join('　');
       }
-    } catch (error) { box.textContent = error.message; }
+    } catch (error) { box.textContent = errorText(error); }
     finally { get('studio-check').disabled = false; }
   };
   get('studio-target').onchange = () => { get('studio-result').textContent = ''; };
-  get('studio-keep').onchange = async event => {
-    const input = event.target;
+  get('studio-keep').onchange = async () => {
+    const input = get('studio-keep');
     input.disabled = true;
     try {
       await api('/api/config', {method:'POST',body:{restore_history:input.checked}});
       get('studio-message').textContent = input.checked ? '已启用加密历史' : '已关闭并清除已保存的历史';
     } catch (error) {
       input.checked = !input.checked;
-      get('studio-message').textContent = error.message;
+      get('studio-message').textContent = errorText(error);
     } finally { input.disabled = false; }
   };
   get('studio-tray').onclick = async () => {
-    if (await window.pywebview.api.to_tray()) doctor.close();
+    if (await desktop.pywebview?.api?.to_tray()) doctor.close();
     else get('studio-message').textContent = '当前桌面模式无法使用托盘';
   };
-  get('studio-hotkey').onchange = async event => {
-    const input = event.target;
-    if (!await window.pywebview.api.hotkey(input.checked)) {
+  get('studio-hotkey').onchange = async () => {
+    const input = get('studio-hotkey');
+    if (!await desktop.pywebview?.api?.hotkey(input.checked)) {
       input.checked = false;
       get('studio-message').textContent = '快捷键被占用或不可用';
     }
   };
 
-  const commands = {
+  const commands: Record<string, () => unknown> = {
     project: () => directory(), wsl: () => directory(true),
     ssh: () => openProfiles(), settings: () => openConfigModal(),
-    tasks: () => window.workspaceTasks.open({id:activeWorkspace()?.task_id}),
-    create: () => window.workspaceTasks.open({create:true}),
-    files: () => window.workspaceFiles.open(),
-    browser: () => window.workspaceBrowser.open(),
+    tasks: () => desktop.workspaceTasks.open({id:activeWorkspace()?.task_id}),
+    create: () => desktop.workspaceTasks.open({create:true}),
+    files: () => desktop.workspaceFiles.open(),
+    browser: () => desktop.workspaceBrowser.open(),
     doctor: diagnostics, palette: () => openPalette(),
   };
-  function report(error) {
+  function report(error: unknown) {
     const target = folder.open ? 'studio-folder-error' : doctor.open ? 'studio-message' : '';
-    if (target) get(target).textContent = error.message;
-    else showToast(error.message, 'error', 5000);
+    if (target) get(target).textContent = errorText(error);
+    else showToast(errorText(error), 'error', 5000);
   }
-  function run(id) {
+  function run(id: string) {
+    if (!Object.hasOwn(commands, id)) return;
     if (doctor.open) doctor.close();
     return Promise.resolve().then(commands[id]).catch(report);
   }
-  document.querySelectorAll('[data-tool]').forEach(button => {
-    button.addEventListener('click', () => run(button.dataset.tool));
+  document.querySelectorAll<HTMLElement>('[data-tool]').forEach(button => {
+    button.addEventListener('click', () => run(button.dataset.tool || ''));
   });
-  document.querySelectorAll('.studio-dialog [data-dismiss]').forEach(button => {
-    button.onclick = () => button.closest('dialog').close();
+  document.querySelectorAll<HTMLElement>('.studio-dialog [data-dismiss]').forEach(button => {
+    button.onclick = () => button.closest('dialog')?.close();
   });
   get('studio-recheck').onclick = () => diagnostics().catch(report);
-  function update(ws, term) {
+  function update(ws: Workspace | null, term?: TerminalInfo) {
     home.hidden = !!ws;
     const urls = term?.alive ? term.preview_urls || [] : [];
     const profile_id = term?.spec?.profile_id;
@@ -215,7 +270,7 @@
     if (task_id) {
       const review = document.createElement('button');
       review.textContent = '查看任务与变更';
-      review.onclick = () => window.workspaceTasks.open({id: task_id});
+      review.onclick = () => desktop.workspaceTasks.open({id: task_id});
       ports.append(review);
     }
     if (urls.length) ports.append(profile_id ? '远端预览' : '本机预览');
@@ -223,11 +278,11 @@
       const open = document.createElement('button');
       open.textContent = url.split('//')[1];
       open.title = (profile_id ? profileById(profile_id)?.name + ' · ' : '') + url;
-      open.onclick = () => window.workspaceBrowser.open({url, profile_id, workspace_id:ws.id, task_id}).catch(report);
+      open.onclick = () => desktop.workspaceBrowser.open({url, profile_id, workspace_id:ws?.id, task_id}).catch(report);
       ports.append(open);
     }
   }
   const labels = {project:'打开本机目录…', wsl:'进入 WSL 发行版…', files:'文件管理与传输', tasks:'开发任务与代码审阅', create:'新建并行开发任务', browser:'打开自动化浏览器', doctor:'环境诊断与恢复设置'};
-  window.studio = { update, actions: Object.entries(labels).map(([id,label]) => ({label,hint:'工作台',run:() => run(id)})) };
-  update(activeWorkspace(), state.terminals[focusedTerminalId]);
+  desktop.studio = { update, actions: Object.entries(labels).map(([id,label]) => ({label,hint:'工作台',run:() => run(id)})) };
+  update(activeWorkspace(), focusedTerminalId ? state.terminals[focusedTerminalId] : undefined);
 })();
