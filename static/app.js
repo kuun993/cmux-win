@@ -11,12 +11,15 @@ let focusedTerminalId = null;
 let pendingFocusTerminalId = null;
 let stateWs = null;
 let statusInfo = {};
+let statusRequest = 0;
+let switchingProfile = false;
 let seenNotifyIds = new Set();
 let paletteActions = [];
 let paletteIndex = 0;
 const views = new Map();
 
 const KIND_META = {
+  ssh: { icon: 'server', cls: 'ssh', label: 'SSH' },
   codex: { icon: 'sparkles', cls: 'codex', label: 'Codex' },
   shell: { icon: 'terminal', cls: 'shell', label: 'PowerShell' },
   custom: { icon: 'code', cls: 'custom', label: '自定义' },
@@ -86,10 +89,11 @@ const STATE_LABEL = {
   notify: '通知',
   paused: '待确认',
   failed: '启动失败',
+  reconnecting: '重连中',
   exited: '已退出',
 };
 
-const STATE_PRIORITY = ['failed', 'blocked', 'paused', 'working', 'done', 'idle', 'exited'];
+const STATE_PRIORITY = ['failed', 'reconnecting', 'blocked', 'paused', 'working', 'done', 'idle', 'exited'];
 
 const els = {
   wsList: document.getElementById('workspace-list'),
@@ -103,6 +107,13 @@ const els = {
   renameBtn: document.getElementById('btn-rename'),
   remoteStatus: document.getElementById('remote-status'),
   remoteCwd: document.getElementById('remote-cwd'),
+  profileSelect: document.getElementById('profile-select'),
+  splitKind: document.getElementById('split-kind'),
+  modalProfiles: document.getElementById('modal-profiles'),
+  profileForm: document.getElementById('profile-form'),
+  profileEdit: document.getElementById('profile-edit'),
+  profileError: document.getElementById('profile-error'),
+  profileDelete: document.getElementById('profile-delete'),
   version: document.getElementById('app-version'),
   notifyBtn: document.getElementById('btn-notify'),
   notifyBadge: document.getElementById('notify-badge'),
@@ -150,6 +161,7 @@ const CONFIG_FIELDS = [
   { key: 'remote_host', label: '远端主机', type: 'text', hint: '远端主机地址' },
   { key: 'remote_port', label: '远端端口', type: 'number', hint: 'k3d Traefik 入口端口' },
   { key: 'remote_ingress_host', label: '远端 Ingress Host', type: 'text', hint: 'HTTP Host / WebSocket Host 头' },
+  { key: 'tls', label: '使用 TLS', type: 'checkbox', hint: '默认服务器的远程服务连接' },
   { key: 'token_file', label: '令牌文件', type: 'text', hint: '本机 Bearer token 文件路径' },
   { key: 'shell_profile', label: '默认本地终端', type: 'select', hint: '本地终端与自定义命令使用' },
   { key: 'files_host', label: '文件上传 Host', type: 'text', hint: '远端文件服务 Ingress Host' },
@@ -263,9 +275,6 @@ class TerminalView {
       return true;
     });
     this.connect();
-    if (focusedTerminalId === tid) {
-      setTimeout(() => { try { this.term.focus(); } catch (e) {} }, 30);
-    }
   }
 
   connect() {
@@ -281,13 +290,7 @@ class TerminalView {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'init') {
-            const before = state.terminals[this.tid];
-            if (!before || before.state !== msg.terminal.state) {
-              state.terminals[this.tid] = msg.terminal;
-              renderSidebar();
-              renderTopbar();
-              updateTabIndicators();
-            }
+            if (state.terminals[this.tid]?.state !== msg.terminal.state) applyTerminalUpdate(msg.terminal);
           }
         } catch (e) {}
       } else {
@@ -389,15 +392,10 @@ function ensureActivePane() {
   if (!ws) return null;
   const leaves = iterLeaves(ws.layout);
   if (!leaves.length) return null;
-  if (focusedPaneId) {
-    const lf = findLeaf(ws.layout, focusedPaneId);
-    if (lf) return lf;
-  }
-  const activeLf = leaves.find((lf) => lf.tabs.includes(focusedTerminalId)) || leaves[0];
+  const activeLf = leaves.find((lf) => lf.id === focusedPaneId)
+    || leaves.find((lf) => lf.tabs.includes(focusedTerminalId)) || leaves[0];
   focusedPaneId = activeLf.id;
-  if (!activeLf.tabs.includes(focusedTerminalId)) {
-    focusedTerminalId = activeLf.tabs[activeLf.active] || activeLf.tabs[0] || null;
-  }
+  focusedTerminalId = activeLf.tabs[activeLf.active] || activeLf.tabs[0] || null;
   return activeLf;
 }
 
@@ -422,35 +420,166 @@ async function refreshState() {
   } catch (e) {}
 }
 
-async function refreshStatus() {
+function profileById(id) {
+  return statusInfo.profiles?.find((p) => p.id === id);
+}
+
+function selectedProfile() {
+  return profileById(statusInfo.active_profile);
+}
+
+function focusedProfileId() {
+  const term = state.terminals[focusedTerminalId];
+  return term?.spec?.profile_id || (switchingProfile ? null : statusInfo.active_profile);
+}
+
+function remoteCwdKey(id) {
+  return 'cmux-win:remote-cwd' + (id === 'default' ? '' : ':' + id);
+}
+
+function currentRemoteCwd() {
+  return els.remoteCwd.value.trim();
+}
+
+function remoteOptions() {
+  const profile = selectedProfile();
+  if (!profile || switchingProfile) {
+    showToast('请等待服务器配置加载完成', 'info');
+    return null;
+  }
+  return { profile_id: profile.id, remote_cwd: currentRemoteCwd() };
+}
+
+function terminalPayload(kind) {
+  if (kind === 'shell') return { kind, shell_profile: currentShellProfile() };
+  const options = remoteOptions();
+  return options && { kind, ...options };
+}
+
+function preferredKind(term) {
+  const profile = selectedProfile();
+  return profile?.ssh_target && (!profile.remote_host || term?.kind === 'ssh') ? 'ssh' : 'codex';
+}
+
+function renderRemoteActions() {
+  const profile = selectedProfile();
+  const codex = !!profile?.remote_host;
+  const ssh = !!profile?.ssh_target;
+  els.profileSelect.disabled = els.remoteCwd.disabled = !profile || switchingProfile;
+  for (const kind of ['codex', 'ssh']) {
+    const enabled = kind === 'ssh' ? ssh : codex;
+    const launch = document.getElementById('btn-' + kind);
+    launch.classList.toggle('span2', !(ssh && codex));
+    for (const id of ['btn-', 'btn-add-', 'empty-add-']) {
+      const button = document.getElementById(id + kind);
+      button.classList.toggle('hidden', !enabled);
+      button.disabled = switchingProfile;
+      button.title = (id === 'btn-' ? '新建工作区' : '新建标签') + ' · ' + kindOf(kind).label + ' · ' + (profile?.name || '');
+    }
+  }
+  els.splitKind.classList.toggle('hidden', !(ssh && codex));
+  const key = profile?.id + '/' + focusedTerminalId;
+  if (els.splitKind.dataset.focus !== key || !ssh || !codex) {
+    els.splitKind.dataset.focus = key;
+    els.splitKind.value = preferredKind(state.terminals[focusedTerminalId]);
+  }
+  for (const dir of ['row', 'col']) {
+    const button = document.getElementById('btn-split-' + dir);
+    button.disabled = !profile || switchingProfile;
+    button.title = (dir === 'row' ? '向右分屏' : '向下分屏') + ' · ' + kindOf(els.splitKind.value).label + ' · ' + (profile?.name || '');
+  }
+  const target = profileById(focusedProfileId());
+  const upload = document.getElementById('btn-upload');
+  upload.title = target?.files_host ? '上传文件到 ' + target.name : '请为当前服务器配置文件服务 Host';
+  upload.disabled = !target?.files_host;
+  document.getElementById('btn-browser').title = '预览远端端口 · ' + (target?.name || '未配置');
+  document.querySelectorAll('.tab-add').forEach((btn) => {
+    const kind = preferredKind(state.terminals[btn.dataset.tid]);
+    btn.title = '新建 ' + kindOf(kind).label + ' 标签 · ' + (profile?.name || '');
+  });
+}
+
+function setProfiles(data) {
+  const before = selectedProfile();
+  const profiles = data.profiles?.length ? data.profiles : [{
+    id: 'default', name: '默认服务器', remote_host: data.remote_host,
+    files_host: data.files_host, default_remote_cwd: data.default_remote_cwd || '/workspace',
+  }];
+  const changed = JSON.stringify(profiles) !== JSON.stringify(statusInfo.profiles);
+  statusInfo = { ...data, profiles, active_profile: data.active_profile || 'default' };
+  const profile = selectedProfile();
+  if (changed) {
+    renderSidebar();
+    document.querySelectorAll('.tab[data-tid]').forEach((tab) => {
+      const term = state.terminals[tab.dataset.tid];
+      if (term) setTabTitle(tab.querySelector('.tab-title'), term);
+    });
+    els.profileSelect.replaceChildren();
+    for (const p of profiles) {
+      const kinds = [p.ssh_target && 'SSH', p.remote_host && 'Codex'].filter(Boolean);
+      els.profileSelect.add(new Option(p.name + ' · ' + kinds.join(' / '), p.id));
+    }
+  }
+  els.profileSelect.value = statusInfo.active_profile;
+  if (profile && (profile.id !== before?.id || profile.default_remote_cwd !== before?.default_remote_cwd)) {
+    els.remoteCwd.value = localStorage.getItem(remoteCwdKey(profile.id)) ?? profile.default_remote_cwd ?? '';
+    els.remoteCwd.placeholder = profile.default_remote_cwd || (profile.ssh_target ? 'SSH 主目录' : '远端目录');
+  }
+  const sshOnly = !profile?.remote_host;
+  const host = sshOnly ? profile?.ssh_target : profile.remote_host;
+  const label = sshOnly ? 'SSH · ' + host : host + (data.remote_ok == null ? ' · 检测中…' : data.remote_ok ? ' 在线' : ' 不可达');
+  els.remoteStatus.querySelector('.dot').className = 'dot ' + (sshOnly || data.remote_ok == null ? '' : data.remote_ok ? 'ok' : 'bad');
+  els.remoteStatus.querySelector('.status-text').textContent = label;
+  els.remoteStatus.title = label;
+  renderTopbar();
+}
+
+async function selectProfile(id) {
+  ++statusRequest;
+  switchingProfile = true;
+  renderRemoteActions();
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 4000);
+    const res = await api('/api/profiles/select', { method: 'POST', body: { profile_id: id } });
+    setProfiles({ ...statusInfo, active_profile: res.active_profile, remote_ok: null });
+  } catch (e) {
+    els.profileSelect.value = statusInfo.active_profile;
+    showToast('切换服务器失败：' + e.message, 'error', 5000);
+  } finally {
+    switchingProfile = false;
+    renderRemoteActions();
+    refreshStatus();
+  }
+}
+
+async function refreshStatus() {
+  if (switchingProfile) return;
+  const request = ++statusRequest;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
+  try {
     const res = await fetch('/api/status', { signal: ctrl.signal });
-    clearTimeout(timer);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
-    statusInfo = data;
+    if (request !== statusRequest) return;
+    setProfiles(data);
     if (Array.isArray(data.shell_profiles) && data.shell_profiles.length) {
       shellProfiles = data.shell_profiles;
     }
     if (data.shell_profile) shellProfileId = data.shell_profile;
     renderShellSelect();
     if (data.version) els.version.textContent = 'v' + data.version;
-    const remoteLabel = data.remote_host || '远端';
-    if (data.remote_ok) {
-      els.remoteStatus.innerHTML = '<span class="dot ok"></span><span class="status-text">' + remoteLabel + ' 在线</span>';
-    } else {
-      els.remoteStatus.innerHTML = '<span class="dot bad"></span><span class="status-text">' + remoteLabel + ' 不可达</span>';
-    }
-    if (data.default_remote_cwd && !els.remoteCwd.dataset.touched) {
-      if (!localStorage.getItem('cmux-win:remote-cwd')) els.remoteCwd.value = data.default_remote_cwd;
-    }
   } catch (e) {
-    els.remoteStatus.innerHTML = '<span class="dot warn"></span><span class="status-text">服务未连接</span>';
+    if (request !== statusRequest) return;
+    els.remoteStatus.querySelector('.dot').className = 'dot warn';
+    els.remoteStatus.querySelector('.status-text').textContent = '服务未连接';
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-async function createWorkspace(payload) {
+async function createWorkspace(kind, command) {
+  const payload = kind === 'custom' ? { kind, command, shell_profile: currentShellProfile() } : terminalPayload(kind);
+  if (!payload) return;
   if (window.Notification && Notification.permission === 'default') {
     try { Notification.requestPermission(); } catch (e) {}
   }
@@ -466,6 +595,7 @@ async function createWorkspace(payload) {
 async function wsAction(wid, action, body = {}) {
   try {
     const data = await api(`/api/workspaces/${wid}/${action}`, { method: 'POST', body });
+    if (data.terminal && (action === 'terminals' || action === 'split')) pendingFocusTerminalId = data.terminal.id;
     await refreshState();
     return data;
   } catch (e) {
@@ -494,45 +624,18 @@ async function activateWorkspace(wid) {
   } catch (e) {}
 }
 
-function currentRemoteCwd() {
-  const v = (els.remoteCwd.value || '').trim();
-  if (v) localStorage.setItem('cmux-win:remote-cwd', v);
-  return v || '/workspace';
+function addTerminalToWorkspace(kind, dir = null) {
+  const ws = activeWorkspace();
+  if (!ws) return createWorkspace(kind);
+  const payload = terminalPayload(kind);
+  if (!payload) return;
+  payload.pane_id = ensureActivePane()?.id || null;
+  if (dir) payload.dir = dir;
+  return wsAction(ws.id, dir ? 'split' : 'terminals', payload);
 }
 
-function addTerminalToWorkspace(kind, opts = {}) {
-  const ws = activeWorkspace();
-  if (!ws) {
-    if (kind === 'custom') {
-      createWorkspace({ kind, command: opts.command, shell_profile: opts.shell_profile || currentShellProfile() });
-    } else if (kind === 'shell') {
-      createWorkspace({ kind, shell_profile: opts.shell_profile || currentShellProfile() });
-    } else {
-      createWorkspace({ kind, remote_cwd: currentRemoteCwd() });
-    }
-    return;
-  }
-  const pane = ensureActivePane();
-  const payload = { pane_id: pane ? pane.id : null, kind };
-  if (kind === 'codex') payload.remote_cwd = opts.remote_cwd || currentRemoteCwd();
-  if (kind === 'custom') payload.command = opts.command;
-  if (kind === 'shell' || kind === 'custom') payload.shell_profile = opts.shell_profile || currentShellProfile();
-  wsAction(ws.id, 'terminals', payload);
-}
-
-function splitActive(dir, kind = 'codex') {
-  const ws = activeWorkspace();
-  if (!ws) {
-    createWorkspace({ kind, remote_cwd: currentRemoteCwd() });
-    return;
-  }
-  const pane = ensureActivePane();
-  wsAction(ws.id, 'split', {
-    pane_id: pane ? pane.id : null,
-    dir,
-    kind,
-    remote_cwd: currentRemoteCwd(),
-  });
+function splitActive(dir, kind = els.splitKind.value) {
+  return addTerminalToWorkspace(kind, dir);
 }
 
 function closeTab(ws, pane, tid) {
@@ -606,7 +709,10 @@ function renderSidebar() {
     const stDot = document.createElement('span');
     stDot.className = 'state-dot ' + sum.state;
     const stText = document.createElement('span');
-    stText.textContent = sum.count > 1 ? `${sum.label} · ${sum.count}` : sum.label;
+    const servers = new Set(tids.map((tid) => state.terminals[tid]?.spec?.profile_id).filter(Boolean));
+    const server = servers.size > 1 ? '多台服务器' : profileById([...servers][0])?.name;
+    stText.textContent = [sum.label, sum.count > 1 && sum.count, server].filter(Boolean).join(' · ');
+    stText.title = stText.textContent;
     sub.appendChild(stDot);
     sub.appendChild(stText);
     info.appendChild(title);
@@ -640,6 +746,11 @@ function renderSidebar() {
 
 function renderTopbar() {
   const ws = activeWorkspace();
+  if (!ensureActivePane()) {
+    focusedPaneId = null;
+    focusedTerminalId = null;
+  }
+  renderRemoteActions();
   els.renameBtn.classList.toggle('hidden', !ws);
   if (!ws) {
     els.activeKind.className = 'kind-icon';
@@ -652,13 +763,18 @@ function renderTopbar() {
     return;
   }
   const tids = allWorkspaceTerminals(ws);
-  const firstKind = tids.length ? ((state.terminals[tids[0]] || {}).kind || 'codex') : 'codex';
-  const meta = kindOf(firstKind);
+  const term = state.terminals[focusedTerminalId];
+  const meta = kindOf(term?.kind || 'codex');
   els.activeKind.className = 'kind-icon ' + meta.cls;
   els.activeKind.innerHTML = iconSvg(meta.icon);
   els.activeTitle.textContent = ws.name;
   const sum = summaryOfWorkspace(ws);
-  els.activeSubtitle.textContent = `${tids.length} 个终端 · ${sum.count ? sum.label : '空工作区'}`;
+  const profileId = term?.spec?.profile_id;
+  const profileName = profileId && (profileById(profileId)?.name || profileId);
+  els.activeSubtitle.textContent = profileName
+    ? `${meta.label} · ${profileName} · ${tids.length} 个终端`
+    : `${tids.length} 个终端 · ${sum.count ? sum.label : '空工作区'}`;
+  els.activeSubtitle.title = els.activeSubtitle.textContent;
   els.activeState.className = 'state-pill ' + (sum.count ? sum.state : 'idle');
   els.activeState.textContent = sum.count ? stateLabel(sum.state) : '空';
   const unread = state.notifications.filter((n) => !seenNotifyIds.has(n.id)).length;
@@ -671,15 +787,55 @@ function renderTopbar() {
   document.title = ws.name + ' · cmux-win';
 }
 
-function updateTabIndicators() {
-  document.querySelectorAll('.tab[data-tid]').forEach((tabEl) => {
-    const tid = tabEl.dataset.tid;
-    const meta = state.terminals[tid];
-    const dot = tabEl.querySelector('.state-dot');
-    if (dot) {
-      dot.className = 'state-dot ' + (meta?.state || 'exited');
-    }
-  });
+function pendingTerminal(term) {
+  return term && !term.alive && ['paused', 'failed'].includes(term.state);
+}
+
+function applyTerminalUpdate(term) {
+  const before = state.terminals[term.id];
+  state.terminals[term.id] = term;
+  renderSidebar();
+  renderTopbar();
+  const tab = document.querySelector(`.tab[data-tid="${CSS.escape(term.id)}"]`);
+  if (!tab) return;
+  tab.querySelector('.state-dot').className = 'state-dot ' + term.state;
+  if (!tab.classList.contains('active')) return;
+  if (pendingTerminal(term) || pendingTerminal(before)) {
+    renderLayout();
+  } else if (['reconnecting', 'exited'].includes(before?.state) || ['reconnecting', 'exited'].includes(term.state)) {
+    renderConnectionStatus(tab.closest('.pane'), term);
+    requestAnimationFrame(fitAllViews);
+  }
+}
+
+function renderConnectionStatus(pane, term) {
+  pane.querySelector('.connection-status')?.remove();
+  if (!['ssh', 'codex'].includes(term?.kind) || !['reconnecting', 'exited'].includes(term.state)) return;
+  const bar = document.createElement('div');
+  bar.className = 'connection-status';
+  bar.setAttribute('role', 'status');
+  const text = document.createElement('span');
+  const retrying = term.state === 'reconnecting';
+  text.textContent = (retrying ? '正在自动重连…' : '连接已退出') + (term.state_detail ? ' · ' + term.state_detail : '');
+  text.title = text.textContent;
+  bar.appendChild(text);
+  if (!retrying) {
+    const restart = document.createElement('button');
+    restart.className = 'btn small';
+    restart.innerHTML = iconSvg('refresh') + '重新连接';
+    restart.addEventListener('click', async () => {
+      restart.disabled = true;
+      try {
+        await api('/api/terminals/' + term.id + '/restart', { method: 'POST' });
+        await refreshState();
+      } catch (e) {
+        showToast('重连失败：' + e.message, 'error', 5000);
+        restart.disabled = false;
+      }
+    });
+    bar.appendChild(restart);
+  }
+  pane.appendChild(bar);
 }
 
 function disposeView(tid) {
@@ -711,7 +867,7 @@ function setEmptyState(mode) {
     els.emptyTip.textContent = '左侧「新建独立工作区」会创建新的工作区';
   } else {
     els.emptyTitle.innerHTML = 'cmux<span>win</span>';
-    els.emptySub.textContent = 'Windows 本地终端工作台 · 连接远端 Codex';
+    els.emptySub.textContent = 'Windows 本地终端、SSH 和远程 Codex';
     els.emptyActions.classList.add('hidden');
     els.emptyTip.textContent = '从左侧「新建独立工作区」开始 · Ctrl+K 打开命令面板';
   }
@@ -742,9 +898,11 @@ function renderLayout() {
     if (!visible.has(tid)) disposeView(tid);
   }
   requestAnimationFrame(() => {
+    els.root.querySelectorAll('.tab.active').forEach((tab) => tab.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
     fitAllViews();
     const target = focusedTerminalId && views.get(focusedTerminalId);
-    if (target) target.focus();
+    if (target && !document.querySelector('.modal-backdrop:not(.hidden)') &&
+        !document.activeElement.matches('input, select')) target.focus();
   });
 }
 
@@ -826,13 +984,17 @@ function renderPendingTerminal(host, term) {
   host.appendChild(panel);
 }
 
+function setTabTitle(title, term) {
+  const id = term.spec?.profile_id;
+  const server = profileById(id)?.name;
+  title.textContent = server && id !== 'default' ? server + ' · ' + term.title : term.title;
+  title.title = [server, term.title, term.subtitle].filter(Boolean).join(' · ');
+}
+
 function renderLeaf(ws, leaf, visible) {
   const pane = document.createElement('div');
   pane.className = 'pane';
   pane.dataset.pane = leaf.id;
-  if (focusedPaneId === leaf.id || leaf.tabs.includes(focusedTerminalId)) {
-    // keep visual consistent
-  }
   const activeTid = leaf.tabs[leaf.active] !== undefined ? leaf.tabs[leaf.active] : leaf.tabs[0];
   const tabbar = document.createElement('div');
   tabbar.className = 'tabbar';
@@ -847,8 +1009,7 @@ function renderLeaf(ws, leaf, visible) {
     icon.innerHTML = iconSvg(meta.icon);
     const title = document.createElement('span');
     title.className = 'tab-title';
-    title.textContent = t.title;
-    title.title = t.title;
+    setTabTitle(title, t);
     const dot = document.createElement('span');
     dot.className = 'state-dot ' + (t.state || 'exited');
     const closeBtn = document.createElement('button');
@@ -869,8 +1030,8 @@ function renderLeaf(ws, leaf, visible) {
       if (tid !== activeTid) {
         wsAction(ws.id, 'active_tab', { pane_id: leaf.id, terminal_id: tid });
       } else {
-        const v = views.get(tid);
-        if (v) v.focus();
+        renderTopbar();
+        views.get(tid)?.focus();
       }
     });
     tabbar.appendChild(tabEl);
@@ -878,26 +1039,27 @@ function renderLeaf(ws, leaf, visible) {
   const addBtn = document.createElement('button');
   addBtn.className = 'tab-add';
   addBtn.textContent = '+';
-  addBtn.title = '新建远程 Codex 标签';
+  addBtn.dataset.tid = activeTid || '';
+  addBtn.title = '新建 ' + kindOf(preferredKind(state.terminals[activeTid])).label + ' 标签 · ' + (selectedProfile()?.name || '');
   addBtn.addEventListener('click', () => {
     focusedPaneId = leaf.id;
-    wsAction(ws.id, 'terminals', {
-      pane_id: leaf.id,
-      kind: 'codex',
-      remote_cwd: currentRemoteCwd(),
-    });
+    addTerminalToWorkspace(preferredKind(state.terminals[activeTid]));
   });
   tabbar.appendChild(addBtn);
   pane.appendChild(tabbar);
 
   const host = document.createElement('div');
   host.className = 'term-host';
-  host.addEventListener('mousedown', () => {
+  const focusPane = () => {
+    if (focusedPaneId === leaf.id) return;
     focusedPaneId = leaf.id;
-    if (activeTid) focusedTerminalId = activeTid;
-  });
+    focusedTerminalId = activeTid;
+    renderTopbar();
+  };
+  host.addEventListener('mousedown', focusPane);
+  host.addEventListener('focusin', focusPane);
   const active = state.terminals[activeTid];
-  if (active && !active.alive && ['paused', 'failed'].includes(active.state)) {
+  if (pendingTerminal(active)) {
     renderPendingTerminal(host, active);
   } else if (activeTid) {
     visible.add(activeTid);
@@ -909,6 +1071,7 @@ function renderLeaf(ws, leaf, visible) {
     host.appendChild(empty);
   }
   pane.appendChild(host);
+  renderConnectionStatus(pane, active);
   return pane;
 }
 
@@ -1036,11 +1199,15 @@ async function browserNavigate(rawInput) {
   try {
     let target;
     if (port) {
-      const data = await api('/api/port-forward', { method: 'POST', body: { port } });
+      const profile_id = focusedProfileId();
+      if (!profile_id) throw new Error('请等待服务器配置加载完成');
+      const data = await api('/api/port-forward', { method: 'POST', body: { port, profile_id } });
       target = `http://127.0.0.1:${data.local_port}${path}`;
+      document.getElementById('browser-target').textContent = '正在预览 ' + (profileById(profile_id)?.name || profile_id) + ' · localhost:' + port;
     } else {
       target = /^https?:\/\//i.test(raw) ? raw : 'http://' + raw;
     }
+    document.getElementById('browser-target').classList.toggle('hidden', !port);
     browserCurrentUrl = target;
     els.browserEmpty.classList.add('hidden');
     els.browserFrame.src = target;
@@ -1113,6 +1280,7 @@ function showDialog(opts) {
       const input = document.createElement('input');
       input.className = 'modal-input';
       input.dataset.field = f.name || 'value';
+      if (f.optional) input.dataset.optional = '1';
       input.value = f.value || '';
       input.placeholder = f.placeholder || '';
       input.addEventListener('input', () => input.classList.remove('invalid'));
@@ -1167,6 +1335,104 @@ function openModal(el) {
 
 function closeModal(el) {
   el.classList.add('hidden');
+}
+
+let editableProfiles = [];
+
+function fillProfile(id) {
+  const p = editableProfiles.find((item) => item.id === id);
+  els.profileDelete.classList.toggle('hidden', !p);
+  els.profileError.classList.add('hidden');
+  els.profileForm.reset();
+  els.profileEdit.value = p?.id || '';
+  if (p) {
+    for (const input of els.profileForm.querySelectorAll('input')) {
+      const value = p[input.name];
+      if (value == null || (input.name === 'ssh_port' && !value)) continue;
+      if (input.type === 'checkbox') input.checked = value;
+      else input.value = value;
+    }
+  }
+  document.getElementById('profile-advanced').open = !!(p?.remote_host || p?.files_host);
+  els.profileForm.querySelector('.profile-fields').scrollTop = 0;
+  els.profileForm.elements.name.focus();
+}
+
+async function openProfiles() {
+  try {
+    const data = await api('/api/config');
+    editableProfiles = data.config.profiles || [];
+    els.profileEdit.replaceChildren();
+    for (const p of editableProfiles) els.profileEdit.add(new Option(p.name, p.id));
+    els.profileEdit.add(new Option('新服务器', ''));
+    openModal(els.modalProfiles);
+    fillProfile(data.config.active_profile);
+  } catch (e) {
+    showToast('读取服务器失败：' + e.message, 'error');
+  }
+}
+
+async function saveProfile(remove = false) {
+  const form = els.profileForm;
+  const id = els.profileEdit.value;
+  const old = editableProfiles.find((p) => p.id === id);
+  let profiles;
+  let active_profile;
+  els.profileError.classList.add('hidden');
+  try {
+    if (remove) {
+      if (!old || !await confirmDialog('删除服务器', `确定要删除「${old.name}」的连接设置？`, '删除服务器')) return;
+      profiles = editableProfiles.filter((p) => p.id !== id);
+      active_profile = statusInfo.active_profile === id ? 'default' : statusInfo.active_profile;
+    } else {
+      const advanced = document.getElementById('profile-advanced');
+      if (advanced.querySelector(':invalid')) advanced.open = true;
+      if (!form.reportValidity()) return;
+      const p = Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, v.trim()]));
+      if (!p.name) throw new Error('请输入服务器名称');
+      if (!p.ssh_target && !p.remote_host) throw new Error('请输入 SSH 目标或 Codex 主机');
+      if (p.remote_host && !p.token_file) {
+        advanced.open = true;
+        form.elements.token_file.focus();
+        throw new Error('请填写本机令牌文件路径');
+      }
+      p.ssh_port = Number(p.ssh_port || 0);
+      p.tmux = form.elements.tmux.checked;
+      p.remote_port = Number(p.remote_port || 443);
+      p.remote_ingress_host ||= p.remote_host;
+      p.upload_dir ||= '/tmp/cmux-uploads';
+      p.tls = form.elements.tls.checked;
+      p.id = id || 'srv-' + crypto.getRandomValues(new Uint32Array(2)).join('-');
+      profiles = old ? editableProfiles.map((item) => item.id === id ? p : item) : [...editableProfiles, p];
+      active_profile = p.id;
+    }
+    form.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+    await api('/api/config', { method: 'POST', body: { profiles, active_profile } });
+    if (remove || (old && old.default_remote_cwd !== form.elements.default_remote_cwd.value.trim())) {
+      localStorage.removeItem(remoteCwdKey(id));
+    }
+    await refreshStatus();
+    closeModal(els.modalProfiles);
+    showToast(remove ? '已删除服务器' : '已保存并选用服务器', 'ok');
+  } catch (e) {
+    els.profileError.textContent = e.message;
+    els.profileError.classList.remove('hidden');
+  } finally {
+    form.querySelectorAll('button').forEach((button) => { button.disabled = false; });
+  }
+}
+
+function initProfiles() {
+  els.profileSelect.addEventListener('change', () => selectProfile(els.profileSelect.value));
+  els.splitKind.addEventListener('change', renderRemoteActions);
+  document.getElementById('btn-profiles').addEventListener('click', openProfiles);
+  document.getElementById('profile-new').addEventListener('click', () => fillProfile(''));
+  els.profileEdit.addEventListener('change', () => fillProfile(els.profileEdit.value));
+  els.profileDelete.addEventListener('click', () => saveProfile(true));
+  els.profileForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    saveProfile();
+  });
 }
 
 async function openConfigModal() {
@@ -1277,6 +1543,9 @@ async function saveConfigForm(restart) {
   }
   try {
     const res = await api('/api/config', { method: 'POST', body });
+    if (configPayloadData.config.default_remote_cwd !== res.config.default_remote_cwd) {
+      localStorage.removeItem(remoteCwdKey('default'));
+    }
     configPayloadData = res;
     if (res.shell_profiles) shellProfiles = res.shell_profiles;
     if (res.config && res.config.shell_profile) {
@@ -1286,9 +1555,6 @@ async function saveConfigForm(restart) {
     renderShellSelect();
     renderConfigForm(res);
     await refreshStatus();
-    if (!els.remoteCwd.dataset.touched && !localStorage.getItem('cmux-win:remote-cwd')) {
-      els.remoteCwd.value = res.config.default_remote_cwd || '/workspace';
-    }
     if (res.restart_required) {
       showConfigMsg(`已保存。${res.restart_fields.join('、')} 需重启服务后生效。`, 'warn');
     } else {
@@ -1309,14 +1575,24 @@ async function saveConfigForm(restart) {
 }
 
 function buildPaletteActions() {
-  const actions = [
-    { label: '新建远程 Codex 工作区', hint: 'Ctrl+Shift+T', run: () => createWorkspace({ kind: 'codex', remote_cwd: currentRemoteCwd() }) },
-    { label: '新建本地终端工作区', hint: shellLabel(currentShellProfile()), run: () => createWorkspace({ kind: 'shell', shell_profile: currentShellProfile() }) },
-    { label: '新建自定义命令工作区', hint: 'PowerShell', run: () => { openModal(els.modalCustom); } },
-    { label: '在当前面板新建远程 Codex 标签', hint: '＋ Codex', run: () => addTerminalToWorkspace('codex') },
+  const profile = selectedProfile();
+  const actions = [];
+  for (const kind of ['codex', 'ssh']) {
+    if (kind === 'ssh' ? !profile?.ssh_target : !profile?.remote_host) continue;
+    const label = kind === 'ssh' ? 'SSH' : '远程 Codex';
+    const shortcut = (key) => els.splitKind.value === kind ? 'Ctrl+Shift+' + key : profile.name;
+    actions.push(
+      { label: `新建${label} 工作区`, hint: shortcut('T'), run: () => createWorkspace(kind) },
+      { label: `在当前面板新建${label} 标签`, hint: profile.name, run: () => addTerminalToWorkspace(kind) },
+      { label: `向右分屏（${label}）`, hint: shortcut('D'), run: () => splitActive('row', kind) },
+      { label: `向下分屏（${label}）`, hint: shortcut('E'), run: () => splitActive('col', kind) },
+    );
+  }
+  actions.push(
+    { label: '管理服务器', hint: 'SSH / Codex', run: openProfiles },
+    { label: '新建本地终端工作区', hint: shellLabel(currentShellProfile()), run: () => createWorkspace('shell') },
+    { label: '新建自定义命令工作区', hint: shellLabel(currentShellProfile()), run: () => { openModal(els.modalCustom); } },
     { label: '在当前面板新建本地终端标签', hint: shellLabel(currentShellProfile()), run: () => addTerminalToWorkspace('shell') },
-    { label: '向右分屏（远程 Codex）', hint: 'Ctrl+Shift+D', run: () => splitActive('row', 'codex') },
-    { label: '向下分屏（远程 Codex）', hint: 'Ctrl+Shift+E', run: () => splitActive('col', 'codex') },
     {
       label: '关闭当前标签',
       hint: '当前终端',
@@ -1361,7 +1637,7 @@ function buildPaletteActions() {
     { label: '配置信息', hint: '⚙', run: () => openConfigModal() },
     { label: '切换主题（深色 / 浅色）', hint: '外观', run: () => toggleTheme() },
     { label: '折叠 / 展开侧栏', hint: 'Ctrl+Shift+B', run: () => toggleSidebar() },
-  ];
+  );
   for (const tpl of templatesCache) {
     actions.push({
       label: `模板：${tpl.name || tpl.id}`,
@@ -1470,12 +1746,7 @@ function connectStateWs() {
       return;
     }
     if (msg.type === 'terminal') {
-      const t = msg.terminal;
-      if (!t) return;
-      state.terminals[t.id] = t;
-      renderSidebar();
-      renderTopbar();
-      updateTabIndicators();
+      if (msg.terminal) applyTerminalUpdate(msg.terminal);
       return;
     }
     if (msg.type === 'notify') {
@@ -1559,10 +1830,12 @@ function renderTemplateList() {
 }
 
 async function useTemplate(id) {
+  const options = remoteOptions();
+  if (!options) return;
   try {
     const data = await api('/api/workspaces/from-template', {
       method: 'POST',
-      body: { id, remote_cwd: currentRemoteCwd() },
+      body: { id, ...options },
     });
     pendingFocusTerminalId = data.terminal_id || null;
     await refreshState();
@@ -1661,14 +1934,10 @@ function showToast(msg, kind, duration) {
   }, duration || 3500);
 }
 
-function insertRemotePaths(paths) {
+function insertRemotePaths(paths, tid) {
   if (!paths || !paths.length) return;
   const text = paths.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(' ') + ' ';
-  const ws = activeWorkspace();
-  const pane = ws ? ensureActivePane() : null;
-  let tid = focusedTerminalId;
-  if (!pane || !pane.tabs.includes(tid)) tid = pane ? pane.tabs[pane.active] : null;
-  const view = tid ? views.get(tid) : null;
+  const view = tid && focusedTerminalId === tid ? views.get(tid) : null;
   if (view && view.ws && view.ws.readyState === WebSocket.OPEN) {
     view.ws.send(JSON.stringify({ type: 'input', data: text }));
     view.focus();
@@ -1681,11 +1950,18 @@ function insertRemotePaths(paths) {
 async function uploadFiles(fileList) {
   const files = [...(fileList || [])];
   if (!files.length) return;
+  const tid = focusedTerminalId;
+  const profile = profileById(focusedProfileId());
+  if (!profile?.files_host) {
+    showToast('请先为当前服务器配置文件服务 Host', 'error');
+    return;
+  }
   const paths = [];
   for (const f of files) {
-    showToast('上传中：' + f.name, 'info', 1600);
+    showToast('正在上传到 ' + profile.name + ' · ' + f.name, 'info', 1600);
     try {
-      const res = await fetch('/api/upload?name=' + encodeURIComponent(f.name), {
+      const query = new URLSearchParams({ name: f.name, profile_id: profile.id });
+      const res = await fetch('/api/upload?' + query, {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream' },
         body: f,
@@ -1698,7 +1974,7 @@ async function uploadFiles(fileList) {
       showToast('上传失败 ' + f.name + '：' + e.message, 'error', 6500);
     }
   }
-  if (paths.length) insertRemotePaths(paths);
+  if (paths.length) insertRemotePaths(paths, tid);
 }
 
 function initUpload() {
@@ -1775,9 +2051,13 @@ function boot() {
   loadSeenNotify();
   applyTheme(localStorage.getItem('cmux-win:theme') || 'dark');
   setSidebarCollapsed(localStorage.getItem('cmux-win:sidebar-collapsed') === '1');
-  const savedCwd = localStorage.getItem('cmux-win:remote-cwd');
-  if (savedCwd) els.remoteCwd.value = savedCwd;
-  els.remoteCwd.addEventListener('input', () => { els.remoteCwd.dataset.touched = '1'; });
+  initProfiles();
+  els.remoteCwd.addEventListener('input', () => {
+    const profile = selectedProfile();
+    if (!profile) return;
+    if (currentRemoteCwd()) localStorage.setItem(remoteCwdKey(profile.id), currentRemoteCwd());
+    else localStorage.removeItem(remoteCwdKey(profile.id));
+  });
 
   connectStateWs();
   refreshState();
@@ -1785,15 +2065,14 @@ function boot() {
   refreshTemplates();
   setInterval(refreshStatus, 10000);
 
-  document.getElementById('btn-codex').addEventListener('click', () => createWorkspace({ kind: 'codex', remote_cwd: currentRemoteCwd() }));
-  document.getElementById('btn-shell').addEventListener('click', () => createWorkspace({ kind: 'shell', shell_profile: currentShellProfile() }));
+  for (const kind of ['codex', 'ssh', 'shell']) {
+    document.getElementById('btn-' + kind).addEventListener('click', () => createWorkspace(kind));
+    document.getElementById('empty-add-' + kind).addEventListener('click', () => addTerminalToWorkspace(kind));
+    document.getElementById('btn-add-' + kind).addEventListener('click', () => addTerminalToWorkspace(kind));
+  }
   document.getElementById('btn-custom').addEventListener('click', () => openModal(els.modalCustom));
-  document.getElementById('empty-add-codex').addEventListener('click', () => addTerminalToWorkspace('codex'));
-  document.getElementById('empty-add-shell').addEventListener('click', () => addTerminalToWorkspace('shell'));
-  document.getElementById('btn-add-codex').addEventListener('click', () => addTerminalToWorkspace('codex'));
-  document.getElementById('btn-add-shell').addEventListener('click', () => addTerminalToWorkspace('shell'));
-  document.getElementById('btn-split-row').addEventListener('click', () => splitActive('row', 'codex'));
-  document.getElementById('btn-split-col').addEventListener('click', () => splitActive('col', 'codex'));
+  document.getElementById('btn-split-row').addEventListener('click', () => splitActive('row'));
+  document.getElementById('btn-split-col').addEventListener('click', () => splitActive('col'));
   document.getElementById('btn-palette').addEventListener('click', openPalette);
   els.btnTheme.addEventListener('click', toggleTheme);
   els.btnCollapse.addEventListener('click', toggleSidebar);
@@ -1818,7 +2097,7 @@ function boot() {
     if (!cmd) return;
     closeModal(els.modalCustom);
     els.customCommand.value = '';
-    createWorkspace({ kind: 'custom', command: cmd, shell_profile: currentShellProfile() });
+    createWorkspace('custom', cmd);
   });
   els.customCommand.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') {
@@ -1865,11 +2144,14 @@ function boot() {
   }
   document.addEventListener('keydown', (ev) => {
     const el = document.activeElement;
-    const typing = el && (el.tagName === 'INPUT' || (el.tagName === 'TEXTAREA' && !el.classList.contains('xterm-helper-textarea')));
-    if (typing) {
-      if (ev.key === 'Escape') {
-        document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach(closeModal);
-      }
+    if (!els.modalDialog.classList.contains('hidden')) {
+      if (ev.key === 'Escape') closeDialog(null);
+      return;
+    }
+    const typing = el && (el.tagName === 'INPUT' || el.tagName === 'SELECT' ||
+      (el.tagName === 'TEXTAREA' && !el.classList.contains('xterm-helper-textarea')));
+    if ((typing && el !== els.paletteInput) || !els.modalProfiles.classList.contains('hidden')) {
+      if (ev.key === 'Escape') document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach(closeModal);
       return;
     }
     if (ev.ctrlKey && (ev.key === 'k' || ev.key === 'K')) {
@@ -1880,17 +2162,17 @@ function boot() {
     }
     if (ev.ctrlKey && ev.shiftKey && (ev.key === 'T' || ev.key === 't')) {
       ev.preventDefault();
-      createWorkspace({ kind: 'codex', remote_cwd: currentRemoteCwd() });
+      createWorkspace(els.splitKind.value);
       return;
     }
     if (ev.ctrlKey && ev.shiftKey && (ev.key === 'D' || ev.key === 'd')) {
       ev.preventDefault();
-      splitActive('row', 'codex');
+      splitActive('row');
       return;
     }
     if (ev.ctrlKey && ev.shiftKey && (ev.key === 'E' || ev.key === 'e')) {
       ev.preventDefault();
-      splitActive('col', 'codex');
+      splitActive('col');
       return;
     }
     if (ev.ctrlKey && ev.shiftKey && (ev.key === 'W' || ev.key === 'w')) {
@@ -1914,7 +2196,6 @@ function boot() {
       return;
     }
     if (ev.key === 'Escape') {
-      if (els.modalDialog && !els.modalDialog.classList.contains('hidden')) { closeDialog(null); return; }
       if (!els.modalPalette.classList.contains('hidden')) { closeModal(els.modalPalette); return; }
       document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach(closeModal);
       if (!els.notifyPanel.classList.contains('hidden')) toggleNotifyPanel(false);

@@ -10,5 +10,8 @@
   "shell_profile": "powershell",
   "files_host": "files.example.com",
   "upload_dir": "/tmp/cmux-uploads",
-  "restore_sessions": true
+  "restore_sessions": true,
+  "tls": false,
+  "active_profile": "default",
+  "profiles": []
 }

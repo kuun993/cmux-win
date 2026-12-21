@@ -86,6 +86,8 @@ async def relay(client, upstream, remember):
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
+        # Only an upstream disconnect can trigger a resume. A CLI quit is final.
+        return tasks[1] in done and tasks[0] not in done and upstream.close_code not in (1000, 1001)
     finally:
         for task in tasks:
             task.cancel()
