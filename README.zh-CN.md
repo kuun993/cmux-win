@@ -70,7 +70,25 @@ python launch.py
 
 使用 Python 3.11+ 和 `aiohttp`，在 Windows 上还需安装 `pywinpty`。运行 `python -m unittest discover -s tests -v`，无需 Codex 账号或远程服务。
 
-所有目标为 `main` 的 PR 都会运行以下两项检查，包括仅修改文档的 PR。
+### PR 规范
+
+#### 命名约定
+
+分支和 PR 标题使用相同的类型，按改动的主要目的选择。常用类型有 `feat`（新功能）、`fix`（修复）、`docs`（文档）、`test`（测试）、`ci`（自动化检查）、`refactor`（重构）和 `chore`（维护）。
+
+| 对象 | 格式 | 示例 |
+|---|---|---|
+| 分支 | `<类型>/<简短描述>`，描述用小写英文，单词之间用连字符 | `ci/required-pr-checks` |
+| PR 标题 | `<类型>: <动作和结果>` | `ci: check regressions and Windows PTY on pull requests` |
+| 提交标题 | `<类型>: <本次提交的改动>` | `docs: explain pull request conventions` |
+
+以上是协作约定，CI 不校验命名。按 [PR 模板](.github/pull_request_template.md) 说明要解决的问题、改动内容、验证步骤和结果，列出风险及尚未验证的平台。
+
+#### 合并门禁
+
+从最新 `main` 创建分支，提交目标为 `main` 的 PR。[分支规则](https://github.com/kuun993/cmux-win/rules/30098873) 禁止直接推送到 `main`。合并前需解决全部评审对话，当前不强制要求他人批准。
+
+如果 `main` 有新提交，先将最新变更同步到 PR 分支，再等待最新版本通过以下两项 [GitHub Actions 检查](.github/workflows/pr-checks.yml)。仅修改文档的 PR 也要通过这两项检查。
 
 - **cmux-win regression** 在 Linux 上检查合并差异、Python 编译、JavaScript 语法和 JSON 文件，再运行回归测试。
 - **cmux-win Windows PTY** 通过应用的原生终端接口启动 CMD，发送命令并验证输出。非 Windows 环境会跳过此测试。
