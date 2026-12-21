@@ -30,12 +30,14 @@ jobs:
         run: python -m unittest discover -s tests -p test_delivery.py -v
       - name: Build preview using a disposable update key
         if: github.event_name != 'push'
-        run: python -m windows.build v0.0.0 --preview
+        run: python -m windows.build v0.0.1 --preview --test-upgrade
       - name: Build tagged version with the release public key
         if: github.event_name == 'push'
         env:
           CMUX_UPDATE_PUBLIC_KEY: ${{ vars.CMUX_UPDATE_PUBLIC_KEY }}
         run: python -m windows.build "$env:GITHUB_REF_NAME"
+      - name: Parse the Windows signing script
+        run: '[void][scriptblock]::Create((Get-Content -Raw windows/authenticode.ps1))'
       - name: Install silently and exercise the bundled runtime
         run: python windows/smoke.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -69,6 +71,11 @@ jobs:
           path: dist
       - name: Install pinned signing dependencies
         run: python -m pip install --require-hashes --only-binary=":all:" -r windows/sign-requirements.txt
+      - name: Sign and verify the Windows installer
+        env:
+          CMUX_AUTHENTICODE_PFX: ${{ secrets.CMUX_AUTHENTICODE_PFX }}
+          CMUX_AUTHENTICODE_PASSWORD: ${{ secrets.CMUX_AUTHENTICODE_PASSWORD }}
+        run: ./windows/authenticode.ps1
       - name: Sign the tested installer checksum
         env:
           CMUX_UPDATE_PRIVATE_KEY: ${{ secrets.CMUX_UPDATE_PRIVATE_KEY }}

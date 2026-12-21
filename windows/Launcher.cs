@@ -17,12 +17,15 @@ static class Launcher
             var dir = Path.GetFullPath(Path.Combine(bin, "..", version));
             var cli = String.Equals(Path.GetFileName(typeof(Launcher).Assembly.Location), "cmux.exe",
                                     StringComparison.OrdinalIgnoreCase);
+            var desktop = String.Equals(Path.GetFileName(typeof(Launcher).Assembly.Location), "cmux-desktop.exe",
+                                        StringComparison.OrdinalIgnoreCase);
             var script = Path.Combine(dir, cli ? "cli.py" : "launch.py");
             var arguments = Regex.Replace(Environment.CommandLine, @"^(?:""[^""]*""|\S+)\s*", "");
-            var start = new ProcessStartInfo(Path.Combine(dir, "python.exe"),
+            var start = new ProcessStartInfo(Path.Combine(dir, desktop ? "pythonw.exe" : "python.exe"),
                 "-B -X utf8 \"" + script + "\" " + arguments) { UseShellExecute = false };
             using (var child = Process.Start(start))
             {
+                if (desktop) return 0;
                 child.WaitForExit();
                 return child.ExitCode;
             }

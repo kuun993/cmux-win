@@ -24,23 +24,37 @@ SolidCompression=yes
 Source: "{#Stage}\app\*"; DestDir: "{app}\{#Version}"; Flags: recursesubdirs ignoreversion
 Source: "{#Stage}\launcher.exe"; DestDir: "{app}\bin"; DestName: "cmux-win.exe"; Flags: onlyifdoesntexist
 Source: "{#Stage}\launcher.exe"; DestDir: "{app}\bin"; DestName: "cmux.exe"; Flags: onlyifdoesntexist
+Source: "{#Stage}\desktop.exe"; DestDir: "{app}\bin"; DestName: "cmux-desktop.exe"; Flags: onlyifdoesntexist
 Source: "{#Stage}\current.txt"; DestDir: "{app}\bin"; Flags: ignoreversion; BeforeInstall: VerifyRuntime
 
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\cmux-win"; ValueType: string; ValueName: ""; ValueData: "Open in cmux-win"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\cmux-win"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\bin\cmux-desktop.exe"
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\cmux-win\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\cmux-desktop.exe"" --folder ""%1\."""
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\cmux-win"; ValueType: string; ValueName: ""; ValueData: "Open in cmux-win"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\cmux-win"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\bin\cmux-desktop.exe"
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\cmux-win\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\cmux-desktop.exe"" --folder ""%V\."""
+
 [Icons]
-Name: "{userprograms}\cmux-win"; Filename: "{app}\{#Version}\pythonw.exe"; Parameters: "-B ""{app}\{#Version}\launch.py"""; WorkingDir: "{app}\{#Version}"; IconFilename: "{app}\{#Version}\cmux-win.ico"
+Name: "{userprograms}\cmux-win"; Filename: "{app}\bin\cmux-desktop.exe"; WorkingDir: "{app}\bin"; IconFilename: "{app}\{#Version}\cmux-win.ico"
 
 [Run]
-Filename: "{app}\{#Version}\pythonw.exe"; Parameters: "-B ""{app}\{#Version}\launch.py"""; Description: "Launch cmux-win"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\bin\cmux-desktop.exe"; Description: "Launch cmux-win"; Flags: postinstall nowait skipifsilent
 
 [Code]
 procedure VerifyRuntime;
 var
   ResultCode: Integer;
-  Dir: String;
+  Dir, Current: String;
+  OldVersion: AnsiString;
 begin
   Dir := ExpandConstant('{app}\{#Version}');
-  if not Exec(Dir + '\python.exe', '-B -c "import aiohttp, winpty, webview, clr, playwright.async_api, updates; from cryptography.hazmat.primitives.asymmetric import ed25519"', Dir, SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  if not Exec(Dir + '\python.exe', '-B -c "import aiohttp, winpty, webview, clr, playwright.async_api, updates, workspace_tasks, workspace_files, workbench, browser_automation; from cryptography.hazmat.primitives.asymmetric import ed25519"', Dir, SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     RaiseException('The bundled Windows runtime failed to start.');
+  Current := ExpandConstant('{app}\bin\current.txt');
+  if LoadStringFromFile(Current, OldVersion) and (Trim(String(OldVersion)) <> '{#Version}') then
+    if not SaveStringToFile(ExpandConstant('{app}\bin\previous.txt'), OldVersion, False) then
+      RaiseException('Cannot save the previous installation version.');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
