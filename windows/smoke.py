@@ -40,7 +40,13 @@ def main():
     (data / "templates.json").write_text('{"templates":[]}')
     (data / "state.json").write_text('{"workspaces":[]}')
     options = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART"]
-    subprocess.run([installer.resolve(), *options], check=True, timeout=180)
+    setup_log = installer.with_suffix(".log").resolve()
+    try:
+        subprocess.run([installer.resolve(), *options, f"/LOG={setup_log}"], check=True, timeout=180)
+    except subprocess.SubprocessError:
+        if setup_log.exists():
+            print(setup_log.read_text(encoding="utf-8", errors="replace")[-3000:])
+        raise
     app = install / version
     bin_dir = install / "bin"
     assert str(bin_dir).lower() in user_path()
@@ -71,10 +77,16 @@ def main():
         assert status["ready"] and status["version"] == version and status["port"] == port
         assert Path(status["config_file"]) == data / "config.json"
         assert json.loads(call("cmux-win", "cli", "status"))["version"] == version
-        if "browser" in call("cmux", "--help"):
-            assert "cmux browser" in call("cmux", "browser", "--help")
+        assert "cmux browser" in call("cmux", "browser", "--help")
+        assert "default" in call("cmux", "profiles")
+        page = json.loads(call("cmux", "browser", "open", endpoint))
+        assert page["http_status"] == 200
+        snapshot = json.loads(call("cmux", "browser", "snapshot", "--surface", page["surface"]))
+        assert snapshot["ready_state"] == "complete" and "cmux-win" in snapshot["title"]
+        assert "cmux-win" in snapshot["snapshot"]
+        assert json.loads(call("cmux", "browser", "close", "--surface", page["surface"]))["closed"]
         with urllib.request.urlopen(endpoint + "/", timeout=10) as index:
-            assert b"/static/app.js" in index.read()
+            assert f"/static/app.js?v={version}".encode() in index.read()
         with urllib.request.urlopen(endpoint + "/static/vendor/xterm.js", timeout=10) as vendor:
             assert len(vendor.read()) > 10000
         with urllib.request.urlopen(endpoint + "/api/restart", data=b"{}", timeout=10) as response:

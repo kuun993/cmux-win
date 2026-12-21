@@ -49,7 +49,7 @@ python -m unittest discover -s tests -p test_delivery.py -v
 python -m windows.build v0.0.0 --preview
 ```
 
-The builder downloads hash-pinned CPython and portable Inno Setup and verifies dependency hashes. Output goes to `dist`. The [Windows workflow](../.github/workflows/windows-delivery.yml) builds on PRs and merge groups, installs silently on a fresh runner and tests startup without a visible window, both CLI entry points, static files, service restart, uninstall and data preservation. Preview packages cannot authenticate production updates.
+The builder downloads hash-pinned CPython and portable Inno Setup and verifies dependency hashes. Output goes to `dist`. The [Windows workflow](../.github/workflows/windows-delivery.yml) builds on PRs and merge groups, installs silently on a fresh runner and tests startup without a visible window, both CLI entry points, browser navigation and snapshot, static files, service restart, uninstall and data preservation. Preview packages cannot authenticate production updates.
 
 Before the first authorized release, maintainers must configure the following.
 

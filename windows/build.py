@@ -50,7 +50,8 @@ def stage(app, version, public):
             (app / file).parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT / file, app / file)
     index = app / "static" / "index.html"
-    index.write_bytes(index.read_bytes().replace(b"0.9.0", version.encode()))
+    html = index.read_bytes().replace(b"0.9.0", version.encode())
+    index.write_bytes(re.sub(rb'(/static/[^"]+\?v=)[^"]+', rb'\g<1>' + version.encode(), html))
     (app / "installed.json").write_text(json.dumps({"version": version, "public_key": public}), encoding="ascii")
 
 

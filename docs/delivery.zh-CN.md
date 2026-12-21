@@ -49,7 +49,7 @@ python -m unittest discover -s tests -p test_delivery.py -v
 python -m windows.build v0.0.0 --preview
 ```
 
-构建脚本下载固定版本的嵌入式 CPython 与便携式 Inno Setup，并校验它们和依赖包的哈希。产物位于 `dist`。[Windows 工作流](../.github/workflows/windows-delivery.yml) 在 PR 和合并队列中构建，在干净的 Windows 运行器上静默安装，验证无窗口启动、两个 CLI 入口、静态文件、服务重启、卸载及数据保留。测试包无法验签正式版更新。
+构建脚本下载固定版本的嵌入式 CPython 与便携式 Inno Setup，并校验它们和依赖包的哈希。产物位于 `dist`。[Windows 工作流](../.github/workflows/windows-delivery.yml) 在 PR 和合并队列中构建，在干净的 Windows 运行器上静默安装，验证无窗口启动、两个 CLI 入口、浏览器打开与快照、静态文件、服务重启、卸载及数据保留。测试包无法验签正式版更新。
 
 首次获准发布前，维护者需完成以下准备。
 
