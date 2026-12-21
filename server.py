@@ -13,8 +13,10 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-from aiohttp import WSMsgType, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, WSServerHandshakeError, web
 from winpty import PtyProcess
+
+from codex_session import ROUTE_ENV, relay, valid_thread_id
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
@@ -71,6 +73,7 @@ PORT = int(CFG["port"])
 PROXY_PORT = int(CFG["proxy_port"])
 RUNNING_PORT = PORT
 RUNNING_PROXY_PORT = PROXY_PORT
+PROXY_BIND_ERROR = None
 CONFIG_FILE = APP_DIR / "config.json"
 CONFIG_KEYS = [
     "port", "proxy_port", "remote_host", "remote_port",
@@ -203,7 +206,7 @@ def resolve_placeholders(val, remote_cwd):
     return val.replace("{remote_cwd}", remote_cwd or DEFAULT_REMOTE_CWD)
 
 
-def instantiate_tab(tab, ws_id, remote_cwd, loop):
+def instantiate_tab(tab, ws_id, remote_cwd, pending):
     kind = tab.get("kind", "codex")
     title = resolve_placeholders(tab.get("title"), remote_cwd) or None
     shell_pid = tab.get("shell_profile")
@@ -220,17 +223,16 @@ def instantiate_tab(tab, ws_id, remote_cwd, loop):
     if title:
         spec["title"] = title
     t = Terminal(spec, ws_id)
-    TERMINALS[t.id] = t
-    t.start(loop)
+    pending[t.id] = t
     return t.id
 
 
-def instantiate_layout(node, ws_id, remote_cwd, loop):
+def instantiate_layout(node, ws_id, remote_cwd, pending):
     if not isinstance(node, dict):
         return None
     if node.get("type") == "split":
-        a = instantiate_layout(node.get("a"), ws_id, remote_cwd, loop)
-        b = instantiate_layout(node.get("b"), ws_id, remote_cwd, loop)
+        a = instantiate_layout(node.get("a"), ws_id, remote_cwd, pending)
+        b = instantiate_layout(node.get("b"), ws_id, remote_cwd, pending)
         if a is None:
             return b
         if b is None:
@@ -248,7 +250,7 @@ def instantiate_layout(node, ws_id, remote_cwd, loop):
     for tab in node.get("tabs", []) or []:
         if not isinstance(tab, dict):
             continue
-        tabs.append(instantiate_tab(tab, ws_id, remote_cwd, loop))
+        tabs.append(instantiate_tab(tab, ws_id, remote_cwd, pending))
     if not tabs:
         return None
     active = node.get("active", 0)
@@ -264,7 +266,8 @@ def create_workspace_from_template(tpl, remote_cwd, loop):
     if not spec:
         raise ValueError("模板缺少 layout")
     wid = new_id("w-")
-    layout = instantiate_layout(spec, wid, remote_cwd, loop)
+    pending = {}
+    layout = instantiate_layout(spec, wid, remote_cwd, pending)
     if layout is None:
         raise ValueError("模板没有可用终端")
     ws = {
@@ -273,6 +276,16 @@ def create_workspace_from_template(tpl, remote_cwd, loop):
         "created_at": time.time(),
         "layout": layout,
     }
+    # Validate the entire layout before starting any commands. Publish it only
+    # once every PTY is ready, so a partial failure cannot orphan siblings.
+    try:
+        for term in pending.values():
+            term.start(loop)
+    except Exception:
+        for term in pending.values():
+            term.close()
+        raise
+    TERMINALS.update(pending)
     WORKSPACES.append(ws)
     first_tid = None
     for lf in iter_leaves(layout):
@@ -439,11 +452,19 @@ def terminal_spec(kind, remote_cwd=None, command=None, title=None, shell_profile
 def argv_from_spec(spec):
     kind = spec["kind"]
     if kind == "codex":
+        if PROXY_BIND_ERROR:
+            raise RuntimeError(PROXY_BIND_ERROR)
         base = find_codex_argv()
         cwd = spec.get("remote_cwd") or DEFAULT_REMOTE_CWD
-        if spec.get("_resume"):
-            return base + ["resume", "--remote", f"ws://127.0.0.1:{PROXY_PORT}", "--last", "-C", cwd]
-        return base + ["--remote", f"ws://127.0.0.1:{PROXY_PORT}", "-C", cwd]
+        args = ["--remote", f"ws://127.0.0.1:{PROXY_PORT}", "--remote-auth-token-env", ROUTE_ENV, "-C", cwd]
+        thread_id = spec.get("thread_id")
+        if spec.get("thread_empty"):
+            return base + args
+        if valid_thread_id(thread_id):
+            return base + ["resume", thread_id] + args
+        # Older state files have no identity. Let the user pick instead of
+        # attaching every tab in a directory to the most recently used one.
+        return base + (["resume"] if spec.get("_resume") else []) + args
     if kind == "shell":
         pid = resolve_shell_profile(spec.get("shell_profile"))
         prof = SHELL_PROFILES[pid]
@@ -464,7 +485,8 @@ class Terminal:
         self.subtitle = spec.get("subtitle", "")
         self.workspace_id = workspace_id
         self.created_at = created_at or time.time()
-        self.alive = True
+        self.alive = False
+        self.route = None
         self.state = "idle"
         self.state_detail = ""
         self.buffer = bytearray()
@@ -495,6 +517,8 @@ class Terminal:
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["CMUX_WIN"] = "1"
+        if self.kind == "codex":
+            env[ROUTE_ENV] = uuid.uuid4().hex
         path_parts = env.get("PATH", "").split(os.pathsep)
         for extra in (r"D:\sdk\nodejs",):
             if extra.lower() not in [p.lower() for p in path_parts]:
@@ -506,17 +530,24 @@ class Terminal:
             env=env,
             dimensions=(35, 130),
         )
+        if self.kind == "codex":
+            self.route = env[ROUTE_ENV]
         self.alive = True
         self.state = "idle"
+        self.state_detail = ""
         self.queue = asyncio.Queue()
-        loop.create_task(self._pump())
-        threading.Thread(target=self._reader, args=(loop,), daemon=True).start()
+        try:
+            threading.Thread(target=self._reader, args=(loop, self.pty, self.queue), daemon=True).start()
+            loop.create_task(self._pump(self.queue))
+        except Exception:
+            self.close()
+            raise
 
-    def _reader(self, loop):
+    def _reader(self, loop, pty, queue):
         try:
             while True:
                 try:
-                    data = self.pty.read(4096)
+                    data = pty.read(4096)
                 except EOFError:
                     break
                 except Exception:
@@ -525,16 +556,18 @@ class Terminal:
                     break
                 if isinstance(data, str):
                     data = data.encode("utf-8", errors="replace")
-                loop.call_soon_threadsafe(self.queue.put_nowait, data)
+                loop.call_soon_threadsafe(queue.put_nowait, data)
         finally:
             try:
-                loop.call_soon_threadsafe(self.queue.put_nowait, None)
+                loop.call_soon_threadsafe(queue.put_nowait, None)
             except Exception:
                 pass
 
-    async def _pump(self):
+    async def _pump(self, queue):
         while True:
-            chunk = await self.queue.get()
+            chunk = await queue.get()
+            if queue is not self.queue:
+                return
             if chunk is None:
                 break
             self.buffer.extend(chunk)
@@ -558,6 +591,7 @@ class Terminal:
             for item in pending:
                 await push_notification(item.get("title"), item.get("message"), t=self, state="notify")
         self.alive = False
+        self.route = None
         self.state = "exited"
         await broadcast_terminal(self, notify=False)
 
@@ -614,11 +648,14 @@ class Terminal:
 
     def close(self):
         self.alive = False
+        self.route = None
+        self.queue = None
         if self.pty:
             try:
                 self.pty.terminate(force=True)
             except Exception:
                 pass
+            self.pty = None
 
 
 def leaf(tid, pane_id=None):
@@ -697,8 +734,8 @@ def create_workspace(kind, remote_cwd=None, command=None, title=None, loop=None,
     spec = terminal_spec(kind, remote_cwd, command, title, shell_profile)
     wid = new_id("w-")
     t = Terminal(spec, wid)
-    TERMINALS[t.id] = t
     t.start(loop)
+    TERMINALS[t.id] = t
     ws = {
         "id": wid,
         "name": spec["title"],
@@ -712,8 +749,8 @@ def create_workspace(kind, remote_cwd=None, command=None, title=None, loop=None,
 def add_terminal_to_workspace(ws, pane_id, kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None):
     spec = terminal_spec(kind, remote_cwd, command, title, shell_profile)
     t = Terminal(spec, ws["id"])
-    TERMINALS[t.id] = t
     t.start(loop)
+    TERMINALS[t.id] = t
     layout = ws.get("layout")
     target = find_leaf(layout, pane_id) if pane_id else None
     if target is None:
@@ -735,12 +772,11 @@ def split_pane(ws, pane_id, direction, kind, remote_cwd=None, command=None, titl
         leaves = list(iter_leaves(layout))
         target = leaves[0] if leaves else None
     if target is None:
-        ws["layout"] = leaf(new_id("p-"))
         return add_terminal_to_workspace(ws, None, kind, remote_cwd, command, title, loop, shell_profile)
     spec = terminal_spec(kind, remote_cwd, command, title, shell_profile)
     t = Terminal(spec, ws["id"])
-    TERMINALS[t.id] = t
     t.start(loop)
+    TERMINALS[t.id] = t
     new_leaf = leaf(t.id)
     split = {
         "type": "split",
@@ -799,6 +835,7 @@ def close_workspace(wid):
 
 def save_state():
     data = {
+        "active_workspace": ACTIVE_WORKSPACE,
         "workspaces": WORKSPACES,
         "terminals": {tid: {
             "spec": {k: v for k, v in t.spec.items() if not k.startswith("_")},
@@ -830,7 +867,7 @@ def load_state(loop):
     saved_terms = data.get("terminals", {}) or {}
     for ws in WORKSPACES:
         for lf in iter_leaves(ws.get("layout")):
-            alive_tabs = []
+            restored_tabs = []
             for tid in lf.get("tabs", []):
                 rec = saved_terms.get(tid)
                 if not rec:
@@ -843,18 +880,27 @@ def load_state(loop):
                     spec["_resume"] = True
                 try:
                     t = Terminal(spec, ws["id"], tid=tid, created_at=rec.get("created_at"))
-                    TERMINALS[tid] = t
-                    t.start(loop)
-                    alive_tabs.append(tid)
-                except Exception as e:
-                    log.warning("restore terminal %s failed: %s", tid, e)
-            lf["tabs"] = alive_tabs
-            if alive_tabs:
-                lf["active"] = min(lf.get("active", 0), len(alive_tabs) - 1)
+                except (KeyError, TypeError) as e:
+                    log.warning("invalid saved terminal %s: %s", tid, e)
+                    continue
+                if t.kind == "custom":
+                    t.state = "paused"
+                else:
+                    try:
+                        t.start(loop)
+                    except Exception as e:
+                        t.state = "failed"
+                        t.state_detail = str(e)
+                        log.warning("restore terminal %s failed: %s", tid, e)
+                TERMINALS[tid] = t
+                restored_tabs.append(tid)
+            lf["tabs"] = restored_tabs
+            if restored_tabs:
+                lf["active"] = min(lf.get("active", 0), len(restored_tabs) - 1)
         pruned = prune_empty(ws.get("layout"))
         ws["layout"] = pruned
-    if WORKSPACES:
-        ACTIVE_WORKSPACE = WORKSPACES[0]["id"]
+    active = workspace_by_id(data.get("active_workspace"))
+    ACTIVE_WORKSPACE = active["id"] if active else (WORKSPACES[0]["id"] if WORKSPACES else None)
 
 
 def prune_empty(node):
@@ -1354,6 +1400,7 @@ async def api_workspace_action(request):
         if action == "activate":
             global ACTIVE_WORKSPACE
             ACTIVE_WORKSPACE = wid
+            save_state()
             await broadcast_event({"type": "active_workspace", "id": wid})
             return web.json_response({"ok": True})
         if action == "clear_notifications":
@@ -1430,6 +1477,8 @@ async def api_terminal_action(request):
     if not t:
         return web.json_response({"error": "终端不存在"}, status=404)
     if action == "input":
+        if not t.alive:
+            return web.json_response({"error": "终端未运行"}, status=409)
         data = await request.json()
         t.write(data.get("data", ""))
         return web.json_response({"ok": True})
@@ -1439,14 +1488,23 @@ async def api_terminal_action(request):
         if request.query.get("strip") == "1":
             text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
         return web.json_response({"text": text, "state": t.state})
-    if action == "restart":
-        try:
+    if action in ("start", "restart"):
+        if request.method != "POST":
+            raise web.HTTPMethodNotAllowed(request.method, ["POST"])
+        waiting = not t.alive and t.state in ("paused", "failed")
+        if waiting != (action == "start"):
+            return web.json_response({"error": "终端状态已改变，请刷新后重试"}, status=409)
+        if not waiting:
             t.close()
+        try:
             t.start(asyncio.get_running_loop())
-            await broadcast_terminal(t, notify=False)
-            return web.json_response({"terminal": t.meta()})
         except Exception as e:
+            t.state = "failed"
+            t.state_detail = str(e)
+            await broadcast_state()
             return web.json_response({"error": str(e)}, status=500)
+        await broadcast_state()
+        return web.json_response({"terminal": t.meta()})
     return web.json_response({"error": "未知操作"}, status=400)
 
 
@@ -1512,7 +1570,7 @@ class ProxyServer:
     def __init__(self):
         self.token = ""
         self.reload_token()
-        self.server = None
+        self.runner = None
 
     def reload_token(self):
         if TOKEN_FILE.exists():
@@ -1521,60 +1579,58 @@ class ProxyServer:
             self.token = ""
 
     async def start(self):
+        global PROXY_BIND_ERROR
+        PROXY_BIND_ERROR = None
         if not self.token:
             log.warning("ws token missing: %s", TOKEN_FILE)
+        app = web.Application()
+        app.router.add_get("/", self.handle)
+        self.runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
+        await self.runner.setup()
         try:
-            self.server = await asyncio.start_server(self.handle, "127.0.0.1", PROXY_PORT)
-            log.info("codex ws proxy listening 127.0.0.1:%s -> %s:%s", PROXY_PORT, REMOTE_HOST, REMOTE_PORT)
-        except OSError as e:
-            log.warning("proxy port %s unavailable: %s", PROXY_PORT, e)
+            await web.TCPSite(self.runner, "127.0.0.1", PROXY_PORT).start()
+        except OSError as exc:
+            await self.close()
+            PROXY_BIND_ERROR = f"Codex 代理端口 {PROXY_PORT} 不可用，请更换端口并重启服务"
+            log.warning("proxy port %s unavailable: %s", PROXY_PORT, exc)
 
-    async def handle(self, reader, writer):
-        try:
-            head = await reader.readuntil(b"\r\n\r\n")
-        except Exception:
-            writer.close()
-            return
-        lines = head.split(b"\r\n")
-        out = [lines[0]]
-        for line in lines[1:]:
-            low = line.lower()
-            if low.startswith(b"host:"):
-                out.append(("Host: " + REMOTE_INGRESS_HOST).encode())
-            elif low.startswith((b"authorization:", b"origin:")):
-                continue
-            elif line:
-                out.append(line)
-        out.append(("Authorization: Bearer " + self.token).encode())
-        request = b"\r\n".join(out) + b"\r\n\r\n"
-        try:
-            up_reader, up_writer = await asyncio.open_connection(REMOTE_HOST, REMOTE_PORT)
-        except Exception as e:
-            log.warning("proxy upstream connect failed: %s", e)
-            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-            await writer.drain()
-            writer.close()
-            return
-        up_writer.write(request)
-        await up_writer.drain()
+    async def close(self):
+        if self.runner:
+            await self.runner.cleanup()
+            self.runner = None
 
-        async def pipe(r, w):
+    async def handle(self, request):
+        client = web.WebSocketResponse(max_msg_size=0)
+        if not client.can_prepare(request).ok:
+            raise web.HTTPBadRequest(text="WebSocket required")
+        # The CLI only accepts host:port. Its local bearer value identifies
+        # the launching PTY and is never sent to the remote app-server.
+        auth = request.headers.get("Authorization", "")
+        term = next((t for t in TERMINALS.values() if t.route and auth == "Bearer " + t.route), None)
+
+        def remember(thread_id, empty):
+            if not term.route or auth != "Bearer " + term.route or TERMINALS.get(term.id) is not term:
+                return
+            if term.spec.get("thread_id") != thread_id or term.spec.get("thread_empty") != empty:
+                term.spec.update(thread_id=thread_id, thread_empty=empty)
+                save_state()
+
+        headers = {"Host": REMOTE_INGRESS_HOST, "Authorization": "Bearer " + self.token}
+        url = f"ws://{REMOTE_HOST}:{REMOTE_PORT}/"
+        async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=10)) as session:
             try:
-                while True:
-                    data = await r.read(65536)
-                    if not data:
-                        break
-                    w.write(data)
-                    await w.drain()
-            except Exception:
-                pass
-            finally:
-                try:
-                    w.close()
-                except Exception:
-                    pass
-
-        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer), return_exceptions=True)
+                async with asyncio.timeout(15):
+                    upstream = await session.ws_connect(url, headers=headers, max_msg_size=0)
+            except WSServerHandshakeError as exc:
+                status = exc.status if 400 <= exc.status <= 599 else 502
+                return web.Response(status=status, text="Codex handshake failed")
+            except (ClientError, OSError, asyncio.TimeoutError) as exc:
+                log.warning("proxy upstream connection failed: %s", type(exc).__name__)
+                raise web.HTTPBadGateway(text="Codex connection failed") from exc
+            async with upstream:
+                await client.prepare(request)
+                await relay(client, upstream, remember if term else None)
+        return client
 
 
 async def mark_ready():
@@ -1600,6 +1656,7 @@ async def on_cleanup(app):
     save_state()
     for t in list(TERMINALS.values()):
         t.close()
+    await app["proxy"].close()
 
 
 def main():
