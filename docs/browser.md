@@ -2,7 +2,7 @@
 
 [简体中文](browser.zh-CN.md)
 
-Run `cmux browser` from a **Windows terminal on the machine running cmux-win**. The service starts a separate headless browser on demand. Each `open` creates a temporary context with its own cookies and storage. It leaves the desktop preview and your existing Edge profile alone.
+Run `cmux browser` from a **Windows terminal on the machine running cmux-win**. The desktop browser panel displays pages opened by the local CLI and development tasks. The service starts a separate headless Edge or Chromium browser on demand. Each `open` creates a temporary context with its own cookies and storage. Your regular Edge profile stays separate.
 
 ## Setup
 
@@ -19,6 +19,15 @@ python -m pip install playwright==1.66.1
 python -m playwright install chromium  # optional on Windows with Edge
 python launch.py
 ```
+
+## Watch and take over
+
+1. Open **浏览器 → 自动化** in the sidebar. Choose the local computer or a configured server, enter a port or HTTP(S) address, then choose **新开**. A server selection accepts only localhost addresses and ports. You can also open a detected port directly from the workbench.
+2. Run `cmux browser open localhost:5173` locally or let a task open a page. The panel displays the new page automatically. Select a `surface` to switch pages. The WebView2 desktop periodically displays the Playwright viewport and recent action names. Allow for a short delay. Expand the panel or choose **原始大小** for full resolution.
+3. Choose **人工接管** to click, scroll, paste or type in the image. Use the text field at the bottom for IME input. This blocks subsequent CLI actions. An in-flight action may finish. A new task leaves the selected page in place during takeover.
+4. Choose **恢复自动化** to let the CLI continue on the same page. Reissue any rejected commands. **停止** closes the selected page and its temporary context, interrupting pending browser operations. The close button in the upper right only hides the panel.
+
+**快速预览** keeps the separate iframe preview with its own sign-in state. The panel API accepts a limited set of local same-origin operations and cannot submit JavaScript. Only trusted local CLI processes can use `eval`. SSH forwarding carries the development site's traffic.
 
 ## Check a page
 
@@ -48,7 +57,7 @@ try {
 | Save a PNG | `cmux browser screenshot --out page.png` writes relative to the CLI working directory. Omit `--out` for a temporary file. The response contains the absolute `path`. |
 | Manage pages | `cmux browser list`, `cmux browser close --surface surface:1`, `cmux browser --help` |
 
-Without `--surface`, actions target the most recently opened page still available. You can also use `cmux browser surface:1 snapshot`. Refresh references after navigation or UI changes. The server closes the browser after the last surface closes, and drops all surfaces on restart. Treat the service as local to a trusted user. Other local processes can control the same pages. Avoid secrets in shell commands, snapshots and screenshots.
+Without `--surface`, actions target the most recent CLI-created page still open. For a task or desktop page, use `cmux browser list` and specify its ID explicitly. For example, replace `surface:1` in `cmux browser surface:1 snapshot` with the actual ID. Refresh references after navigation or UI changes. The server closes the browser after the last surface closes, and drops all surfaces on restart. Treat the service as local to a trusted user. Other local processes can control the same pages. Avoid secrets in shell commands, snapshots and screenshots.
 
 ## Remote localhost
 
@@ -61,4 +70,4 @@ cmux browser goto --profile demo http://localhost:5173/details
 
 The CLI asks `/api/port-forward` for a local port and keeps the path, query and fragment. The server needs a working file-service tunnel or SSH forwarding setup. Same-origin HTTP and WebSocket requests traverse this port. An absolute URL pointing to another port needs its own forwarding setup. HTTPS still requires a valid certificate for the rewritten hostname. The resulting `127.0.0.1` URL only works on the local machine.
 
-To run the optional real-browser regression in a source checkout, set `$env:CMUX_WIN_BROWSER_TEST = '1'` in PowerShell and run `python -m unittest -v tests.test_browser`. It uses a temporary local page and a simulated port allocation response.
+To run the optional real-browser regression in a source checkout, set `$env:CMUX_WIN_BROWSER_TEST = '1'` in PowerShell and run `python -m unittest -v tests.test_browser`. It checks cross-process commands, the visible panel, takeover, resume and stop using a temporary local page and a simulated port allocation response. Check real SSH connections and Windows WebView2 separately on the target machine.

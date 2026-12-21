@@ -1,16 +1,72 @@
-"""Headless browser sessions scoped to the lifetime of the local cmux-win server."""
+"""Shared browser sessions scoped to the lifetime of the local cmux-win server."""
 
 import asyncio
 import base64
-import itertools
 import json
 import logging
 import re
+import secrets
 import sys
+from collections import deque
+from dataclasses import dataclass, field
 
 from aiohttp import web
 
-from browser_cli import TARGET_ACTIONS, VALUE_ACTIONS, checked_url
+from browser_cli import LOOPBACK, TARGET_ACTIONS, VALUE_ACTIONS, checked_url
+
+CLI_ACTIONS = (*TARGET_ACTIONS, *VALUE_ACTIONS, "goto", "back", "forward", "reload", "press",
+               "snapshot", "eval", "screenshot", "wait", "url")
+VIEW_ACTIONS = ("list", "frame", "verify", "open", "close", "pause", "resume",
+                "point", "key", "text", "wheel", "reload", "back", "forward")
+VIEW_KEYS = ("Enter", "Escape", "Backspace", "Tab", "Delete", "ArrowLeft", "ArrowUp",
+             "ArrowDown", "ArrowRight", "Home", "End", "PageDown", "PageUp", "Control+a", "Shift+Tab")
+
+
+@dataclass
+class Surface:
+    page: object
+    source: str
+    workspace_id: str | None
+    task_id: str | None
+    profile_id: str | None
+    http_status: int | None = None
+    paused: bool = False
+    generation: int = 0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    actions: deque = field(default_factory=lambda: deque(["open"], maxlen=5))
+
+    def on_response(self, response):
+        # Includes navigation by a link or form, not just explicit goto calls.
+        if response.request.is_navigation_request() and response.frame == self.page.main_frame:
+            self.http_status = response.status
+
+    def info(self, surface):
+        return {"surface": surface, "url": self.page.url, "source": self.source,
+                "workspace_id": self.workspace_id, "task_id": self.task_id,
+                "profile_id": self.profile_id, "http_status": self.http_status,
+                "paused": self.paused, "busy": self.lock.locked(), "actions": list(self.actions)}
+
+
+async def manual_input(page, action, data):
+    if action == "text":
+        text = data["text"]
+        if not isinstance(text, str) or not 1 <= len(text) <= 8192:
+            raise ValueError("请输入 1 至 8192 个字符")
+        await page.keyboard.insert_text(text)
+    elif action == "key":
+        if data["key"] not in VIEW_KEYS:
+            raise ValueError("不支持此按键")
+        await page.keyboard.press(data["key"])
+    else:
+        x, y = data["x"], data["y"]
+        size = page.viewport_size
+        if not (0 <= x < size["width"] and 0 <= y < size["height"]):
+            raise ValueError("请点击页面内的位置")
+        if action == "point":
+            await page.mouse.click(x, y)
+        else:
+            await page.mouse.move(x, y)
+            await page.mouse.wheel(0, max(-2000, min(2000, int(data["delta"]))))
 
 
 async def launch(driver):
@@ -32,9 +88,13 @@ class BrowserSessions:
         self.driver = None
         self.browser = None
         self.pages = {}
-        self.ids = itertools.count(1)
         self.lock = asyncio.Lock()
         self.stopping = False
+        self.changed = asyncio.Event()
+
+    def notify(self):
+        self.changed.set()
+        self.changed = asyncio.Event()
 
     async def start(self):
         if self.browser is not None:
@@ -53,6 +113,7 @@ class BrowserSessions:
         browser, driver = self.browser, self.driver
         self.browser = self.driver = None
         self.pages.clear()
+        self.notify()
         try:
             if browser:
                 await browser.close()
@@ -68,18 +129,35 @@ class BrowserSessions:
             logging.getLogger(__name__).warning("Browser shutdown failed (%s)", type(exc).__name__)
 
     async def handle(self, request):
-        # This endpoint executes arbitrary JavaScript inside the isolated browser.
-        # Only accept direct CLI calls, including when the page itself is local.
+        # The general Playwright command set, including eval, is CLI-only.
         if (request.remote != "127.0.0.1" or request.headers.get("X-Cmux-Browser") != "1"
                 or "Origin" in request.headers or "Sec-Fetch-Site" in request.headers
                 or request.content_type != "application/json"):
             raise web.HTTPForbidden()
+        return await self.dispatch(request, view=False)
+
+    async def handle_view(self, request):
+        # The desktop has its own restricted protocol. Check the actual listener
+        # against Host as well as Origin (including the port), without trusting a proxy.
+        port = request.transport.get_extra_info("sockname")[1]
+        if (request.remote != "127.0.0.1" or request.host not in (f"127.0.0.1:{port}", f"localhost:{port}")
+                or request.headers.get("Origin") != f"http://{request.host}"
+                or request.headers.get("X-Cmux-View") != "1"
+                or request.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+                or request.content_type != "application/json"):
+            raise web.HTTPForbidden()
+        return await self.dispatch(request, view=True)
+
+    async def dispatch(self, request, *, view):
         try:
             data = await request.json()
             if not isinstance(data, dict):
                 raise ValueError("Expected a JSON object.")
-            result = await asyncio.wait_for(self.run(data), timeout=30)
-            return web.json_response(result, dumps=lambda value: json.dumps(value, allow_nan=False))
+            if view and data.get("action") not in VIEW_ACTIONS:
+                return web.json_response({"error": "不支持该操作"}, status=403)
+            result = await asyncio.wait_for(self.run(data, view=view), timeout=30)
+            return web.json_response(result, headers={"Cache-Control": "no-store"},
+                                     dumps=lambda value: json.dumps(value, allow_nan=False))
         except asyncio.TimeoutError:
             return web.json_response({"error": "Browser command timed out."}, status=504)
         except Exception as exc:
@@ -87,48 +165,120 @@ class BrowserSessions:
             message = str(exc).partition("\n")[0] or "Browser command failed."
             return web.json_response({"error": message}, status=400)
 
-    async def run(self, data):
-        # Serialize lifecycle and actions so close cannot race an in-flight click.
+    async def open_task(self, url, *, workspace_id, task_id):
+        if checked_url(url).hostname not in LOOPBACK:
+            raise ValueError("任务浏览器仅接受本机开发地址")
+        return await asyncio.wait_for(self.open_page(
+            {"url": url, "workspace_id": workspace_id, "task_id": task_id}, "task"), timeout=30)
+
+    async def open_page(self, data, source):
+        checked_url(data["url"])
+        # Serialize context creation and disposal, never hold the lifecycle
+        # lock during navigation. Stop can close a stalled page immediately.
         async with self.lock:
             if self.stopping:
                 raise RuntimeError("cmux-win is stopping.")
             if self.browser and not self.browser.is_connected():
                 await self.stop()
+            context = None
             try:
-                return await self.command(data)
-            finally:
-                if not self.pages and self.driver:
-                    await self.stop()
-
-    async def command(self, data):
-        action = data["action"]
-        if action == "list":
-            return {"surfaces": [{"surface": key, "url": page.url} for key, page in self.pages.items()]}
-        if action == "open":
-            checked_url(data["url"])
-            await self.start()
-            context = await self.browser.new_context(accept_downloads=False)
-            try:
+                await self.start()
+                context = await self.browser.new_context(accept_downloads=False)
                 page = await context.new_page()
                 page.set_default_timeout(5000)
                 page.set_default_navigation_timeout(15000)
-                result = await navigate(page, "goto", data)
+                # A stale view after a service restart must not target a reused ID.
+                surface = f"surface:{secrets.randbits(48)}"
+                entry = Surface(page, source, data.get("workspace_id"), data.get("task_id"), data.get("profile_id"))
+                page.on("response", entry.on_response)
+                self.pages[surface] = entry
+                self.notify()
             except BaseException:
-                await context.close()
+                if context:
+                    await context.close()
+                if not self.pages and self.driver:
+                    await self.stop()
                 raise
-            surface = f"surface:{next(self.ids)}"
-            self.pages[surface] = page
-            return {"surface": surface, **result}
+        try:
+            async with entry.lock:
+                result = await navigate(page, "goto", data)
+                return {"surface": surface, **result}
+        except BaseException:
+            await self.close(surface)
+            raise
 
-        surface = data.get("surface", next(reversed(self.pages), None))
+    async def close(self, surface):
+        async with self.lock:
+            entry = self.pages.pop(surface, None)
+            if entry:
+                self.notify()
+                try:
+                    await entry.page.context.close()
+                finally:
+                    if not self.pages and self.driver:
+                        await self.stop()
+        return {"surface": surface, "closed": True}
+
+    async def run(self, data, *, view=False):
+        if self.stopping:
+            raise RuntimeError("cmux-win is stopping.")
+        action = data["action"]
+        if action == "list":
+            for key, entry in list(self.pages.items()):
+                if entry.page.is_closed():
+                    await self.close(key)
+            # A bounded long poll makes short-lived CLI pages visible without
+            # constantly querying an idle desktop. Regular lists never wait.
+            if view and data.get("known") == list(self.pages):
+                try:
+                    await asyncio.wait_for(self.changed.wait(), timeout=10)
+                except asyncio.TimeoutError:
+                    pass
+            return {"surfaces": [entry.info(key) for key, entry in self.pages.items()]}
+        if action == "open":
+            return await self.open_page(data, "desktop" if view else "cli")
+
+        surface = data.get("surface")
+        if not view and "surface" not in data:
+            surface = next((key for key in reversed(self.pages) if self.pages[key].source == "cli"), None)
         if surface not in self.pages:
             raise ValueError("Unknown browser surface. Use 'browser open URL' or 'browser list'.")
-        page = self.pages[surface]
-        if action == "close":
-            await page.context.close()
-            del self.pages[surface]
-            return {"surface": surface, "closed": True}
+        entry = self.pages[surface]
+        page = entry.page
+        if view:
+            if action == "frame":
+                jpeg = await page.screenshot(type="jpeg", quality=78, timeout=2500)
+                return {**entry.info(surface), "jpeg": base64.b64encode(jpeg).decode("ascii")}
+            if action == "verify":
+                return {**entry.info(surface), **await metadata(page)}
+            if action == "close":
+                return await self.close(surface)
+            if action in ("pause", "resume"):
+                entry.paused = action == "pause"
+                entry.generation += 1
+                return entry.info(surface)
 
+        # A change of control invalidates queued actions. An in-flight action
+        # may finish, but no two inputs are applied concurrently on one page.
+        generation = entry.generation
+        if view != entry.paused:
+            raise ValueError("请先人工接管" if view else "Automation paused by the user.")
+        async with entry.lock:
+            if self.pages.get(surface) is not entry or generation != entry.generation:
+                raise ValueError("Browser surface closed or control changed.")
+            if action == "close":
+                return await self.close(surface)
+            if view and action in ("point", "key", "text", "wheel"):
+                await manual_input(page, action, data)
+                return {"surface": surface}
+            if action not in CLI_ACTIONS:
+                raise ValueError("Unknown browser action.")
+            entry.actions.append(action)
+            if action == "goto":
+                entry.profile_id = data.get("profile_id")
+            return await self.command(page, surface, action, data)
+
+    async def command(self, page, surface, action, data):
         result = {"surface": surface}
         if action in ("goto", "reload", "back", "forward"):
             result.update(await navigate(page, action, data))
@@ -184,4 +334,6 @@ async def navigate(page, action, data):
 def register(app):
     sessions = BrowserSessions()
     app.router.add_post("/api/browser", sessions.handle)
+    app.router.add_post("/api/browser/view", sessions.handle_view)
     app.on_shutdown.append(sessions.shutdown)
+    return sessions

@@ -68,10 +68,10 @@ def parse(args):
     if args and args[0].startswith("surface:"):
         args = ["--surface", *args]
     common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
-    common.add_argument("--surface", help="surface returned by open (default: last open page)")
+    common.add_argument("--surface", help="surface returned by open (default: last CLI page)")
     common.add_argument("--json", action="store_true", help="print JSON (default)")
     parser = argparse.ArgumentParser(prog="cmux browser", parents=[common],
-                                     description="Control a headless page on the running cmux-win service.")
+                                     description="Control an isolated page visible in the cmux-win browser panel.")
     commands = parser.add_subparsers(dest="action", required=True)
 
     def command(name, aliases=()):
@@ -116,7 +116,10 @@ def parse(args):
 def main(args, base):
     payload = parse(args)
     if "url" in payload:
-        payload["url"] = target_url(payload["url"], payload.pop("remote"), payload.pop("profile"), base)
+        profile = payload.pop("profile")
+        payload["url"] = target_url(payload["url"], payload.pop("remote"), profile, base)
+        if profile:
+            payload["profile_id"] = profile
     out = payload.pop("out", None)
     result = post(base, "/api/browser", payload)
     if payload["action"] == "screenshot":
