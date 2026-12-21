@@ -13,6 +13,7 @@
 - **自定义命令**：新建独立工作区并在所选本地终端中执行一条命令
 - **工作区模板**：`templates.json` 定义嵌套分屏、多标签、终端类型、远端目录和初始命令；`Ctrl+K` 可把当前工作区保存为模板
 - **通知**：Codex OSC 7501 状态 + 通用 OSC 9 / 99 / 777 通知；支持 `POST /api/notify` 和 `cmux-win cli notify`；通知中心、未读角标、浏览器通知
+- [浏览器自动化](docs/browser.zh-CN.md) 支持 `cmux browser open` 创建隔离页面，通过页面 ID 跨命令执行 `snapshot`、`click`、`fill`、`eval` 和 `screenshot`。加 `--profile ID` 可打开远端预览。
 - **内置浏览器**：右侧浏览器面板，输入 `localhost:<端口>` 可通过原始 TCP 隧道访问远端本地服务，支持刷新和在系统浏览器打开
 - **文件上传**：拖拽文件或点击上传按钮，把本地文件传到远端 `upload_dir`，并自动把远端路径填入当前终端
 - **界面**：深浅主题、命令面板（`Ctrl+K`）、侧栏折叠、自绘弹窗、无边框窗口与窗口控制按钮
@@ -120,7 +121,7 @@ python launch.py cli new codex /work --profile default
 
 如果 `main` 有新提交，先将最新变更同步到 PR 分支，再等待最新版本通过以下两项 [GitHub Actions 检查](.github/workflows/pr-checks.yml)。仅修改文档的 PR 也要通过这两项检查。
 
-- **cmux-win regression** 在 Linux 上检查合并差异、Python 编译、JavaScript 语法和 JSON 文件，再运行回归测试。
+- **cmux-win regression** 在 Linux 上检查合并差异、Python 编译、JavaScript 语法和 JSON 文件，再运行回归测试，包括真实 Chromium 页面交互。
 - **cmux-win Windows PTY** 通过应用的原生终端接口启动 CMD，发送命令并验证输出。非 Windows 环境会跳过此测试。
 
 修改任务名称时需同步更新 `main` 规则集中的必需检查。仅添加工作流无法阻止合并。

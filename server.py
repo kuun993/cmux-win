@@ -17,6 +17,7 @@ from pathlib import Path
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, WSServerHandshakeError, web
 from winpty import PtyProcess
 
+import browser_automation
 from remote_profiles import RemoteProfile, parse_profiles
 from codex_session import ROUTE_ENV, relay, valid_thread_id
 
@@ -1201,6 +1202,8 @@ async def api_select_profile(request):
 
 async def api_restart(request):
     save_state()
+    # os._exit bypasses the normal aiohttp shutdown hooks.
+    await request.app.shutdown()
     for t in list(TERMINALS.values()):
         t.close()
     flags = 0
@@ -1706,6 +1709,7 @@ async def ws_terminal(request):
 async def api_shutdown(request):
     async def later():
         await asyncio.sleep(0.25)
+        await request.app.shutdown()
         for t in list(TERMINALS.values()):
             t.close()
         os._exit(0)
@@ -1838,6 +1842,7 @@ async def local_origin(request, handler):
 
 def main():
     app = web.Application(client_max_size=256 * 1024 * 1024, middlewares=[local_origin])
+    browser_automation.register(app)
     app.router.add_get("/", index)
     app.router.add_get("/favicon.ico", favicon)
     app.router.add_get("/api/status", api_status)

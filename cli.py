@@ -35,6 +35,7 @@ def req(method, path, body=None):
 def usage():
     print("""cmux-win cli <command>
 
+  browser <action> [options]     浏览器自动化，使用 browser --help 查看命令
   status                         服务/远端状态
   list                           列出工作区与终端
   profiles [profile_id]          列出服务器，指定 ID 切换默认值
@@ -60,6 +61,8 @@ def main():
     if not args or args[0] in ("-h", "--help", "help"):
         usage()
         return
+    if args[:2] == ["--json", "browser"]:
+        args = args[1:]
     cmd = args[0]
     try:
         profile = {}
@@ -75,6 +78,9 @@ def main():
                 for p in status["profiles"]:
                     mark = "*" if p["id"] == status["active_profile"] else " "
                     print(mark, p["id"], p["name"], p["ssh_target"] or p["remote_host"])
+        elif cmd == "browser":
+            import browser_cli
+            browser_cli.main(args[1:], base_url())
         elif cmd == "status":
             st = req("GET", "/api/status")
             print(json.dumps(st, ensure_ascii=False, indent=2))
