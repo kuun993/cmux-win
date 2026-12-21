@@ -8,3 +8,4 @@ launcher.log
 server.ready
 *.tmp
 .webview-data/
+dist/

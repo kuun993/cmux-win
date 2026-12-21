@@ -1,0 +1,82 @@
+name: Windows delivery
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+    branches: [main]
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: cmux-win Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Install pinned build dependencies
+        run: python -m pip install --require-hashes --only-binary=":all:" -r windows/build-requirements.txt -r windows/sign-requirements.txt
+      - name: Test signature checks and failure handling
+        run: python -m unittest discover -s tests -p test_delivery.py -v
+      - name: Build preview using a disposable update key
+        if: github.event_name != 'push'
+        run: python -m windows.build v0.0.0 --preview
+      - name: Build tagged version with the release public key
+        if: github.event_name == 'push'
+        env:
+          CMUX_UPDATE_PUBLIC_KEY: ${{ vars.CMUX_UPDATE_PUBLIC_KEY }}
+        run: python -m windows.build "$env:GITHUB_REF_NAME"
+      - name: Install silently and exercise the bundled runtime
+        run: python windows/smoke.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: dist/*.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Sign and publish stable release
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'kuun993/cmux-win'
+    permissions:
+      contents: write
+    environment: windows-release
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: dist
+      - name: Install pinned signing dependencies
+        run: python -m pip install --require-hashes --only-binary=":all:" -r windows/sign-requirements.txt
+      - name: Sign the tested installer checksum
+        env:
+          CMUX_UPDATE_PRIVATE_KEY: ${{ secrets.CMUX_UPDATE_PRIVATE_KEY }}
+          CMUX_UPDATE_PUBLIC_KEY: ${{ vars.CMUX_UPDATE_PUBLIC_KEY }}
+        run: python windows/sign.py
+      - name: Publish the existing tag with its verified artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $installer = "dist/cmux-win-$($env:GITHUB_REF_NAME.Substring(1))-windows-x64.exe"
+          gh release create "$env:GITHUB_REF_NAME" --verify-tag --generate-notes "$installer" dist/SHA256SUMS dist/SHA256SUMS.sig

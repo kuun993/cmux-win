@@ -1,0 +1,100 @@
+"""Install, launch and remove the artifact on a fresh Windows CI runner."""
+import json
+import os
+import socket
+import subprocess
+import time
+import urllib.request
+import winreg
+from pathlib import Path
+
+
+def user_path():
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+        return winreg.QueryValueEx(key, "Path")[0].lower().split(";")
+
+
+def wait_for(condition):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(0.2)
+    raise RuntimeError("Timed out waiting for installed service")
+
+
+def main():
+    (installer,) = Path("dist").glob("cmux-win-*-windows-x64.exe")
+    version = installer.name.split("-")[2]
+    local = Path(os.environ["LOCALAPPDATA"])
+    install = local / "Programs" / "cmux-win"
+    data = local / "cmux-win"
+    if os.environ.get("GITHUB_ACTIONS") != "true" or install.exists() or data.exists():
+        raise SystemExit("Use a fresh Windows GitHub Actions runner")
+    data.mkdir()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    config = json.dumps(dict(port=port, proxy_port=0, shell_profile="cmd"))
+    (data / "config.json").write_text(config)
+    (data / "templates.json").write_text('{"templates":[]}')
+    (data / "state.json").write_text('{"workspaces":[]}')
+    options = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART"]
+    subprocess.run([installer.resolve(), *options], check=True, timeout=180)
+    app = install / version
+    bin_dir = install / "bin"
+    assert str(bin_dir).lower() in user_path()
+    assert (Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/cmux-win.lnk").exists()
+    assert (data / "state.json").read_text() == '{"workspaces":[]}'
+    assert (data / "templates.json").read_text() == '{"templates":[]}'
+    assert (app / "pythonw.exe").exists()
+    assert (app / "packages/playwright/driver/node.exe").exists()
+    assert (app / "packages/playwright/driver/package/cli.js").exists()
+    assert not (app / "config.json").exists()
+    assert not (app / "state.json").exists()
+    os.environ["CMUX_WIN_NO_OPEN"] = "1"
+
+    def call(name, *args):
+        return subprocess.check_output([bin_dir / (name + ".exe"), *args], cwd=local,
+                                       timeout=40, encoding="utf-8").strip()
+
+    assert call("cmux-win", "--version") == version
+    assert "automatic updates: off" in call("cmux-win", "update", "status")
+    assert "automatic updates: on" in call("cmux-win", "update", "enable")
+    assert "automatic updates: off" in call("cmux-win", "update", "disable")
+    endpoint = f"http://127.0.0.1:{port}"
+    ready = data / "server.ready"
+    call("cmux-win")
+    try:
+        pid = ready.read_text()
+        status = json.loads(call("cmux", "status"))
+        assert status["ready"] and status["version"] == version and status["port"] == port
+        assert Path(status["config_file"]) == data / "config.json"
+        assert json.loads(call("cmux-win", "cli", "status"))["version"] == version
+        if "browser" in call("cmux", "--help"):
+            assert "cmux browser" in call("cmux", "browser", "--help")
+        with urllib.request.urlopen(endpoint + "/", timeout=10) as index:
+            assert b"/static/app.js" in index.read()
+        with urllib.request.urlopen(endpoint + "/static/vendor/xterm.js", timeout=10) as vendor:
+            assert len(vendor.read()) > 10000
+        with urllib.request.urlopen(endpoint + "/api/restart", data=b"{}", timeout=10) as response:
+            assert json.load(response)["ok"]
+        wait_for(lambda: ready.exists() and ready.read_text() not in ("", pid))
+        assert json.loads(call("cmux", "status"))["version"] == version
+    finally:
+        call("cmux-win", "stop")
+
+    def stopped():
+        with socket.socket() as s:
+            return s.connect_ex(("127.0.0.1", port)) != 0
+    wait_for(stopped)
+    subprocess.run([install / "unins000.exe", *options], check=True, timeout=120)
+    assert str(bin_dir).lower() not in user_path()
+    assert (data / "config.json").read_text() == config
+    assert (data / "templates.json").read_text() == '{"templates":[]}'
+    assert (data / "state.json").exists()
+    print(f"Windows x64 installer, service, CLI, restart and uninstall passed for {version}")
+
+
+if __name__ == "__main__":
+    main()

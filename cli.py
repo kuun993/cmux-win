@@ -2,14 +2,13 @@ import json
 import os
 import sys
 import urllib.request
-from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
+from app_paths import DATA_DIR
 
 
 def base_url():
     port = 18791
-    cfg = APP_DIR / "config.json"
+    cfg = DATA_DIR / "config.json"
     if cfg.exists():
         try:
             port = int(json.loads(cfg.read_text(encoding="utf-8")).get("port", port))

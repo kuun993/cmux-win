@@ -15,7 +15,7 @@ def main():
     if os.name == "nt":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     subprocess.Popen(
-        [exe, str(APP_DIR / "server.py")],
+        [exe, "-B", str(APP_DIR / "server.py")],
         cwd=str(APP_DIR),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

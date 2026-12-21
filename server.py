@@ -19,15 +19,14 @@ from winpty import PtyProcess
 
 import browser_automation
 from remote_profiles import RemoteProfile, parse_profiles
+from app_paths import APP_DIR, DATA_DIR, VERSION
 from codex_session import ROUTE_ENV, relay, valid_thread_id
 
-APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
-STATE_FILE = APP_DIR / "state.json"
-TEMPLATES_FILE = APP_DIR / "templates.json"
-READY_FILE = APP_DIR / "server.ready"
-LOG_FILE = APP_DIR / "server.log"
-VERSION = "0.9.0"
+STATE_FILE = DATA_DIR / "state.json"
+TEMPLATES_FILE = DATA_DIR / "templates.json"
+READY_FILE = DATA_DIR / "server.ready"
+LOG_FILE = DATA_DIR / "server.log"
 
 
 def load_config():
@@ -48,7 +47,7 @@ def load_config():
         "active_profile": "default",
         "profiles": [],
     }
-    path = APP_DIR / "config.json"
+    path = DATA_DIR / "config.json"
     if path.exists():
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -80,7 +79,7 @@ PROXY_PORT = int(CFG["proxy_port"])
 RUNNING_PORT = PORT
 RUNNING_PROXY_PORT = PROXY_PORT
 PROXY_BIND_ERROR = None
-CONFIG_FILE = APP_DIR / "config.json"
+CONFIG_FILE = DATA_DIR / "config.json"
 CONFIG_KEYS = [
     "port", "proxy_port", "remote_host", "remote_port",
     "remote_ingress_host", "token_file", "default_remote_cwd",
@@ -1210,7 +1209,7 @@ async def api_restart(request):
     if os.name == "nt":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     subprocess.Popen(
-        [sys.executable, str(APP_DIR / "restart_helper.py")],
+        [sys.executable, "-B", str(APP_DIR / "restart_helper.py")],
         cwd=str(APP_DIR),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1468,7 +1467,7 @@ async def api_status(request):
         "codex_argv": codex_argv,
         "sessions": len(TERMINALS),
         "workspaces": len(WORKSPACES),
-        "config_file": str(APP_DIR / "config.json"),
+        "config_file": str(CONFIG_FILE),
         "token_file": profile.token_file,
         "files_host": profile.files_host,
         "upload_dir": profile.upload_dir,

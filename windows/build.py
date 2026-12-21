@@ -1,0 +1,93 @@
+"""Build from a clean checkout with CPython 3.13 x64 on Windows."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from updates import installer_name
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "windows"
+PYTHON = "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip"
+PYTHON_SHA = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38"
+INNO = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
+INNO_SHA = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c"
+
+
+def download(url, digest, path):
+    with urllib.request.urlopen(url, timeout=90) as src, path.open("xb") as dest:
+        shutil.copyfileobj(src, dest)
+    with path.open("rb") as src:
+        if hashlib.file_digest(src, "sha256").hexdigest() != digest:
+            raise ValueError(f"Unexpected SHA-256 for {path.name}")
+    return path
+
+
+def stage(app, version, public):
+    app.mkdir()
+    with zipfile.ZipFile(download(PYTHON, PYTHON_SHA, app.parent / "python.zip")) as archive:
+        archive.extractall(app)
+    (app / "python313._pth").write_text("python313.zip\n.\npackages\n", encoding="ascii")
+    subprocess.run([sys.executable, "-m", "pip", "install", "--no-compile", "--require-hashes",
+                    "--no-build-isolation", "--only-binary=:all:", "--no-binary=proxy-tools",
+                    "--target", str(app / "packages"), "-r", str(TOOLS / "requirements.txt")], check=True)
+
+    # Never collect local credentials, state, user templates or untracked scripts.
+    files = subprocess.check_output(["git", "ls-files", "-z", "--", ":(top,glob)*.py", "static/",
+                                     "LICENSE", "config.example.json", "cmux-win.ico"], cwd=ROOT)
+    for file in files.decode("utf-8").split("\0"):
+        if file:
+            (app / file).parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(ROOT / file, app / file)
+    index = app / "static" / "index.html"
+    index.write_bytes(index.read_bytes().replace(b"0.9.0", version.encode()))
+    (app / "installed.json").write_text(json.dumps({"version": version, "public_key": public}), encoding="ascii")
+
+
+def build(tag, public):
+    if not tag.startswith("v"):
+        raise ValueError("Expected vX.Y.Z")
+    version = tag[1:]
+    filename = installer_name(version)
+    if not re.fullmatch("[0-9a-f]{64}", public):
+        raise ValueError("CMUX_UPDATE_PUBLIC_KEY must be an Ed25519 public key in lowercase hex")
+    if sys.platform != "win32" or sys.version_info[:2] != (3, 13) or sys.maxsize < 2**32:
+        raise RuntimeError("Use CPython 3.13 x64 on Windows")
+
+    out = ROOT / "dist"
+    out.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        stage(work / "app", version, public)
+        (work / "current.txt").write_text(version, encoding="ascii")
+        compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        subprocess.run([str(compiler), "/nologo", "/platform:x64", f"/win32icon:{ROOT / 'cmux-win.ico'}",
+                        f"/out:{work / 'launcher.exe'}", str(TOOLS / "Launcher.cs")], check=True)
+        inno = download(INNO, INNO_SHA, work / "inno.exe")
+        subprocess.run([str(inno), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART",
+                        "/CURRENTUSER", "/PORTABLE=1", f"/DIR={work / 'inno'}"], check=True)
+        subprocess.run([str(work / "inno" / "ISCC.exe"), "/Qp", f"/DStage={work}", f"/DVersion={version}",
+                        f"/O{out}", f"/F{filename[:-4]}", str(TOOLS / "installer.iss")], check=True)
+    print(out / filename)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("tag", help="vX.Y.Z")
+    parser.add_argument("--preview", action="store_true", help="embed a throwaway key for local or PR tests")
+    args = parser.parse_args()
+    if args.preview:
+        public = Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex()
+    else:
+        public = os.environ["CMUX_UPDATE_PUBLIC_KEY"]
+    build(args.tag, public)
