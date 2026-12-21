@@ -84,10 +84,12 @@ const STATE_LABEL = {
   blocked: '等待你',
   done: '已完成',
   notify: '通知',
+  paused: '待确认',
+  failed: '启动失败',
   exited: '已退出',
 };
 
-const STATE_PRIORITY = ['blocked', 'working', 'done', 'idle', 'exited'];
+const STATE_PRIORITY = ['failed', 'blocked', 'paused', 'working', 'done', 'idle', 'exited'];
 
 const els = {
   wsList: document.getElementById('workspace-list'),
@@ -675,7 +677,7 @@ function updateTabIndicators() {
     const meta = state.terminals[tid];
     const dot = tabEl.querySelector('.state-dot');
     if (dot) {
-      dot.className = 'state-dot ' + (meta && meta.alive ? (meta.state || 'idle') : 'exited');
+      dot.className = 'state-dot ' + (meta?.state || 'exited');
     }
   });
 }
@@ -794,6 +796,36 @@ function attachDividerDrag(divider, container, childA, childB, node, ws) {
   });
 }
 
+function renderPendingTerminal(host, term) {
+  const custom = term.kind === 'custom';
+  const panel = document.createElement('div');
+  panel.className = 'pane-empty pending-terminal';
+  const message = document.createElement('span');
+  message.textContent = term.state === 'paused' ? '已恢复标签，尚未执行命令' : '终端启动失败';
+  panel.appendChild(message);
+  if (term.state_detail) {
+    const detail = document.createElement('span');
+    detail.textContent = term.state_detail;
+    panel.appendChild(detail);
+  }
+  const button = document.createElement('button');
+  button.className = 'btn primary';
+  button.textContent = custom ? '查看并运行' : '重试启动';
+  button.addEventListener('click', async () => {
+    if (custom && !await confirmDialog('运行保存的命令？', term.spec.command, '运行命令')) return;
+    button.disabled = true;
+    try {
+      await api('/api/terminals/' + term.id + '/start', { method: 'POST' });
+      await refreshState();
+    } catch (e) {
+      showToast(e.message, 'error', 5000);
+      button.disabled = false;
+    }
+  });
+  panel.appendChild(button);
+  host.appendChild(panel);
+}
+
 function renderLeaf(ws, leaf, visible) {
   const pane = document.createElement('div');
   pane.className = 'pane';
@@ -818,7 +850,7 @@ function renderLeaf(ws, leaf, visible) {
     title.textContent = t.title;
     title.title = t.title;
     const dot = document.createElement('span');
-    dot.className = 'state-dot ' + (t.alive ? (t.state || 'idle') : 'exited');
+    dot.className = 'state-dot ' + (t.state || 'exited');
     const closeBtn = document.createElement('button');
     closeBtn.className = 'tab-close';
     closeBtn.textContent = '×';
@@ -864,7 +896,10 @@ function renderLeaf(ws, leaf, visible) {
     focusedPaneId = leaf.id;
     if (activeTid) focusedTerminalId = activeTid;
   });
-  if (activeTid) {
+  const active = state.terminals[activeTid];
+  if (active && !active.alive && ['paused', 'failed'].includes(active.state)) {
+    renderPendingTerminal(host, active);
+  } else if (activeTid) {
     visible.add(activeTid);
     ensureView(activeTid, host);
   } else {

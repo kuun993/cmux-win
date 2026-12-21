@@ -15,7 +15,7 @@
 - **内置浏览器**：右侧浏览器面板，输入 `localhost:<端口>` 可通过原始 TCP 隧道访问远端本地服务，支持刷新和在系统浏览器打开
 - **文件上传**：拖拽文件或点击上传按钮，把本地文件传到远端 `upload_dir`，并自动把远端路径填入当前终端
 - **界面**：深浅主题、命令面板（`Ctrl+K`）、侧栏折叠、自绘弹窗、无边框窗口与窗口控制按钮
-- **持久化**：布局、模板、通知保存到 `state.json`；服务重启后恢复工作区，Codex 终端用 `codex resume --remote ... --last -C <远端目录>` 恢复最近会话
+- **持久化**：`state.json` 保存当前工作区、布局、通知和每个 Codex 标签的会话 ID，模板单独保存在 `templates.json`。
 - **自动化**：HTTP/WS API 与 `cmux-win cli`
 
 ### 快速开始
@@ -55,10 +55,24 @@ python launch.py
 2. 用 Nginx/Traefik/Caddy 等把 WebSocket 暴露到 `remote_host:remote_port`，Host 对应 `remote_ingress_host`；本机代理会自动改写 Host 并注入 `Authorization: Bearer <token>`。
 3. 可选：运行 `remote/remotefiles.py` 提供 `/upload`、`/download`、`/tunnel`、`/health`，监听 18793，鉴权复用同一个 token，根目录由 `CMUX_FILES_ROOTS` 控制。
 
+### 恢复会话
+
+远程 Codex 需要本机 CLI 在新建和恢复会话时都支持 `--remote-auth-token-env`，已用 0.178.0 版本验证。每个进程通过临时标识关联标签。本机代理只向上游发送配置的服务令牌，两者均不写入工作区状态。
+
+开启 `restore_sessions` 后，重启服务时按以下方式恢复：
+
+- 同目录的 Codex 标签各自恢复原会话。没有发起过对话的新标签重新打开为空白会话，缺少 ID 的旧记录打开会话选择器。已保存的会话需要在当前远端仍然存在。
+- 自定义命令暂停执行。点「查看并运行」核对命令，确认后执行一次。主动从模板新建工作区时仍会执行模板命令。
+- 终端启动失败时保留标签和错误提示，修复环境后可重试。暂停或启动失败的标签也可以通过 `POST /api/terminals/{tid}/start` 启动，重复启动返回 HTTP 409。重启终端同样需要使用 POST。
+- 模板启动失败会关闭本次创建的终端。已经执行的命令产生的文件等变更无法自动撤销。
+
+### 回归测试
+
+安装 Python 3.11+ 和 `aiohttp` 后运行 `python -m unittest discover -s tests -v`。测试模拟 Windows 终端进程，使用本机 WebSocket 连接，无需 Codex 账号。
+
 ### 已知限制
 
-- Codex 终端恢复时使用 `--last`，同一远端目录多个 Codex 标签都会接回最近会话。
-- 非 Codex 终端在服务重启后会重新拉起，暂时没有通用远端 PTY 守护进程。
+- 本地 Shell 在服务重启后会重新拉起，暂时没有通用远端 PTY 守护进程。
 - Windows 客户端连 Linux 远端 app-server 时，Codex TUI 会提示 `failed to refresh skills: ... AbsolutePathBuf deserialized without a base path`，这是 Codex 跨 OS 路径解码的上游问题，只影响 skills 列表展示，不影响对话和命令执行。
 - 内置浏览器受远端页面的 `X-Frame-Options` / CSP 限制时，请改用外部浏览器打开。
 

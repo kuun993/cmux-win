@@ -366,6 +366,7 @@ button { color: inherit; }
 .state-dot.blocked { background: var(--warn); animation: pulse 1.15s infinite; box-shadow: 0 0 6px var(--warn); }
 .state-dot.done { background: var(--ok); box-shadow: 0 0 6px rgba(61,220,151,0.6); }
 .state-dot.idle { background: #64748b; }
+.state-dot.paused, .state-dot.failed { background: var(--warn); }
 .state-dot.exited { background: #3d4654; }
 
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
@@ -501,7 +502,7 @@ button { color: inherit; }
   font-weight: 500;
 }
 .state-pill.working { background: var(--accent-soft); color: var(--accent); display: inline-block; }
-.state-pill.blocked { background: var(--warn-soft); color: var(--warn); display: inline-block; }
+.state-pill.paused, .state-pill.failed, .state-pill.blocked { background: var(--warn-soft); color: var(--warn); display: inline-block; }
 .state-pill.done { background: var(--ok-soft); color: var(--ok); display: inline-block; }
 .state-pill.idle { background: var(--panel-3); color: var(--text-2); display: inline-block; }
 .state-pill.exited { background: var(--panel-3); color: var(--muted); display: inline-block; }
@@ -764,6 +765,21 @@ button { color: inherit; }
   justify-content: center;
   gap: 10px;
   color: var(--muted);
+}
+
+.pending-terminal {
+  height: 100%;
+  text-align: center;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  justify-content: safe center;
+}
+
+#dialog-desc {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 45vh;
+  overflow: auto;
 }
 
 .notify-panel {

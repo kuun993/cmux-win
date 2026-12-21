@@ -15,7 +15,7 @@ A Windows terminal workspace for local and remote coding agents. Built with a Py
 - **Built-in browser**: right-side browser panel; `localhost:<port>` on the remote host is forwarded over a raw TCP tunnel and rendered inline, with refresh and open-in-system-browser
 - **File upload**: drag files into the window or use the upload button to push local files to the remote upload directory; the remote path is inserted into the active terminal
 - **UI**: light/dark themes, command palette (`Ctrl+K`), collapsible sidebar, custom dialogs, frameless window with draggable title area and window controls
-- **Persistence**: workspace layout, templates and notifications are saved to `state.json`; on restart, workspaces are restored and Codex terminals resume the latest remote session
+- **Persistence**: restore the active workspace, layout, notifications and each Codex tab’s own session from `state.json`. Templates are stored separately in `templates.json`.
 - **Automation**: HTTP/WS API and `cmux-win cli` commands
 
 ## Requirements
@@ -26,7 +26,7 @@ A Windows terminal workspace for local and remote coding agents. Built with a Py
   python -m pip install aiohttp pywinpty pywebview
   ```
   `pywebview` is optional; if unavailable the launcher falls back to an Edge app window.
-- Node.js + `@openai/codex` for remote Codex workspaces
+- Node.js + `@openai/codex` for remote Codex workspaces. Use a CLI that supports `--remote-auth-token-env` for both new and resumed sessions (tested with 0.178.0).
 - Optional: Git Bash (for the `gitbash` shell profile) and WSL (for the `wsl` profile)
 - Optional remote side:
   - A remote Linux host with `codex app-server` listening on a WebSocket port, reachable through an HTTP/WS reverse proxy
@@ -161,10 +161,22 @@ cmux-win cli close <workspace_id>
 | `Alt+1..9` | Switch workspace |
 | `Ctrl+` / `Ctrl-` | Terminal font size |
 
+## Session restore
+
+When `restore_sessions` is enabled, the local proxy correlates successful Codex requests with their originating tab. The CLI sends a temporary per-process identifier to the proxy. Only the configured server token goes upstream. Neither value is saved in workspace state.
+
+- Codex tabs resume their saved thread IDs, even in the same directory. A new tab with no turns reopens empty. Older state files without an ID open the session picker. An ID must still exist on the configured remote.
+- Restored custom commands stay paused. Select **查看并运行** to inspect the command, then **运行命令** to run it once. Explicitly creating a workspace from a template still runs its commands.
+- If a terminal fails to launch during restore, the tab stays available for retry. The API accepts `POST /api/terminals/{tid}/start` for a paused or failed tab. Starting it twice returns HTTP 409. Use POST for restart as well.
+- If a template fails to launch, cmux-win closes the terminals it started for that template. This cannot undo side effects of commands that already ran.
+
+## Tests
+
+With Python 3.11+ and `aiohttp` installed, run `python -m unittest discover -s tests -v`. Tests use a stand-in for the Windows PTY and local WebSocket connections. They need no Codex account.
+
 ## Known limitations
 
-- Restored Codex terminals run `codex resume --remote ... --last -C <cwd>`; multiple Codex tabs pointing at the same remote directory all resume the latest session.
-- Non-Codex terminals are respawned on server restart; there is no generic remote PTY daemon yet.
+- Local shells start new processes after a server restart. There is no generic remote PTY daemon yet.
 - A Windows client talking to a Linux remote app-server shows `failed to refresh skills: ... AbsolutePathBuf deserialized without a base path`; this is an upstream Codex remote cross-OS path decoding issue affecting the skills list only. Chat and command execution are unaffected.
 - The built-in browser preview requires the remote app/service to allow framing; if a site sends `X-Frame-Options` or a restrictive CSP, use the external-browser button.
 
