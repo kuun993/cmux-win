@@ -1,9 +1,9 @@
+import http.client
 import json
 import os
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 from app_paths import APP_DIR, DATA_DIR, VERSION
@@ -31,12 +31,39 @@ EDGE_CANDIDATES = [
 ]
 
 
+def local_json(path, data=None, timeout=3):
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
+    try:
+        conn.request("GET" if data is None else "POST", path,
+                     None if data is None else json.dumps(data).encode("utf-8"),
+                     {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        result = json.load(response)
+        if response.status != 200:
+            raise ValueError(result.get("error") or f"HTTP {response.status}")
+        return result
+    finally:
+        conn.close()
+
+
 def server_alive():
     try:
-        with urllib.request.urlopen(BASE + "/api/status", timeout=1.5) as r:
-            return r.status == 200
+        return local_json("/api/ready", timeout=1.5).get("app") == "cmux-win"
     except Exception:
-        return False
+        # Older installed versions can remain active during an update.
+        try:
+            return local_json("/api/status", timeout=3).get("ready") is True
+        except Exception:
+            return False
+
+
+def open_folder(folder):
+    directory = Path(folder).resolve()
+    if not directory.is_dir():
+        raise ValueError("项目目录不存在")
+    return local_json("/api/workspaces", {
+        "kind": "shell", "local_cwd": str(directory), "title": directory.name or str(directory),
+    }, timeout=15)
 
 
 def open_edge():
@@ -89,9 +116,7 @@ def start_server():
 
 def stop_server():
     try:
-        req = urllib.request.Request(BASE + "/api/shutdown", data=b"{}", method="POST")
-        req.add_header("Content-Type", "application/json")
-        urllib.request.urlopen(req, timeout=2).read()
+        local_json("/api/shutdown", {})
         print("cmux-win stopped")
     except Exception:
         print("cmux-win is not running")
@@ -131,6 +156,18 @@ def main():
                 pass
             sys.exit(1)
         time.sleep(0.15)
+    if sys.argv[1:2] == ["--folder"]:
+        try:
+            if len(sys.argv) != 3:
+                raise ValueError("请指定项目目录")
+            open_folder(sys.argv[2])
+        except Exception as exc:
+            if sys.stderr:
+                print(str(exc), file=sys.stderr)
+            elif os.name == "nt":
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(None, str(exc), "cmux-win", 0x30)
+            raise SystemExit(1)
     import updates
     updates.start_background()
     open_window()

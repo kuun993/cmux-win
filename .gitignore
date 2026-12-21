@@ -9,3 +9,8 @@ server.ready
 *.tmp
 .webview-data/
 dist/
+/tasks.json
+/tasks.tmp
+/state.backup
+/state.invalid-*.json
+/installed.json

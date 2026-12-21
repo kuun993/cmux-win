@@ -19,6 +19,7 @@ let paletteIndex = 0;
 const views = new Map();
 
 const KIND_META = {
+  task: { icon: 'code', cls: 'codex', label: '开发任务' },
   ssh: { icon: 'server', cls: 'ssh', label: 'SSH' },
   codex: { icon: 'sparkles', cls: 'codex', label: 'Codex' },
   shell: { icon: 'terminal', cls: 'shell', label: 'PowerShell' },
@@ -283,6 +284,8 @@ class TerminalView {
     sock.binaryType = 'arraybuffer';
     this.ws = sock;
     sock.onopen = () => {
+      if (this.connectedBefore) this.term.reset();
+      this.connectedBefore = true;
       if (this.el && this.el.isConnected) this.fit();
     };
     sock.onmessage = (ev) => {
@@ -430,7 +433,7 @@ function selectedProfile() {
 
 function focusedProfileId() {
   const term = state.terminals[focusedTerminalId];
-  return term?.spec?.profile_id || (switchingProfile ? null : statusInfo.active_profile);
+  return term ? term.spec?.profile_id : (switchingProfile ? null : statusInfo.active_profile);
 }
 
 function remoteCwdKey(id) {
@@ -457,7 +460,9 @@ function terminalPayload(kind) {
 }
 
 function preferredKind(term) {
+  if (term && ['shell', 'task'].includes(term.kind)) return 'shell';
   const profile = selectedProfile();
+  if (!profile?.ssh_target && !profile?.remote_host) return 'shell';
   return profile?.ssh_target && (!profile.remote_host || term?.kind === 'ssh') ? 'ssh' : 'codex';
 }
 
@@ -465,6 +470,9 @@ function renderRemoteActions() {
   const profile = selectedProfile();
   const codex = !!profile?.remote_host;
   const ssh = !!profile?.ssh_target;
+  const local = !!profile && !ssh && !codex;
+  els.remoteCwd.parentElement.classList.toggle('hidden', local);
+  document.getElementById('btn-project').classList.toggle('hidden', !local);
   els.profileSelect.disabled = els.remoteCwd.disabled = !profile || switchingProfile;
   for (const kind of ['codex', 'ssh']) {
     const enabled = kind === 'ssh' ? ssh : codex;
@@ -488,11 +496,12 @@ function renderRemoteActions() {
     button.disabled = !profile || switchingProfile;
     button.title = (dir === 'row' ? '向右分屏' : '向下分屏') + ' · ' + kindOf(els.splitKind.value).label + ' · ' + (profile?.name || '');
   }
-  const target = profileById(focusedProfileId());
+  const focus = state.terminals[focusedTerminalId];
+  const target = focus && !focus.spec?.profile_id ? null : profileById(focusedProfileId());
   const upload = document.getElementById('btn-upload');
   upload.title = target?.files_host ? '上传文件到 ' + target.name : '请为当前服务器配置文件服务 Host';
   upload.disabled = !target?.files_host;
-  document.getElementById('btn-browser').title = '预览远端端口 · ' + (target?.name || '未配置');
+  document.getElementById('btn-browser').title = '预览端口 · ' + (target?.name || '本机');
   document.querySelectorAll('.tab-add').forEach((btn) => {
     const kind = preferredKind(state.terminals[btn.dataset.tid]);
     btn.title = '新建 ' + kindOf(kind).label + ' 标签 · ' + (profile?.name || '');
@@ -517,7 +526,7 @@ function setProfiles(data) {
     els.profileSelect.replaceChildren();
     for (const p of profiles) {
       const kinds = [p.ssh_target && 'SSH', p.remote_host && 'Codex'].filter(Boolean);
-      els.profileSelect.add(new Option(p.name + ' · ' + kinds.join(' / '), p.id));
+      els.profileSelect.add(new Option(kinds.length ? p.name + ' · ' + kinds.join(' / ') : p.name, p.id));
     }
   }
   els.profileSelect.value = statusInfo.active_profile;
@@ -527,10 +536,11 @@ function setProfiles(data) {
   }
   const sshOnly = !profile?.remote_host;
   const host = sshOnly ? profile?.ssh_target : profile.remote_host;
-  const label = sshOnly ? 'SSH · ' + host : host + (data.remote_ok == null ? ' · 检测中…' : data.remote_ok ? ' 在线' : ' 不可达');
+  const label = !host ? '本机已就绪' : sshOnly ? 'SSH · ' + host : host + (data.remote_ok == null ? ' · 检测中…' : data.remote_ok ? ' 在线' : ' 不可达');
   els.remoteStatus.querySelector('.dot').className = 'dot ' + (sshOnly || data.remote_ok == null ? '' : data.remote_ok ? 'ok' : 'bad');
   els.remoteStatus.querySelector('.status-text').textContent = label;
   els.remoteStatus.title = label;
+  if (changed || before?.id !== profile?.id) renderTemplateList();
   renderTopbar();
 }
 
@@ -629,6 +639,12 @@ function addTerminalToWorkspace(kind, dir = null) {
   if (!ws) return createWorkspace(kind);
   const payload = terminalPayload(kind);
   if (!payload) return;
+  const source = state.terminals[focusedTerminalId];
+  if (kind === 'shell' && source && ['shell', 'task'].includes(source.kind)) {
+    if (source.spec.shell_profile) payload.shell_profile = source.spec.shell_profile;
+    if (source.spec.local_cwd) payload.local_cwd = source.spec.local_cwd;
+    if (source.spec.wsl_distro) payload.wsl_distro = source.spec.wsl_distro;
+  }
   payload.pane_id = ensureActivePane()?.id || null;
   if (dir) payload.dir = dir;
   return wsAction(ws.id, dir ? 'split' : 'terminals', payload);
@@ -751,6 +767,7 @@ function renderTopbar() {
     focusedTerminalId = null;
   }
   renderRemoteActions();
+  window.studio?.update(ws, state.terminals[focusedTerminalId]);
   els.renameBtn.classList.toggle('hidden', !ws);
   if (!ws) {
     els.activeKind.className = 'kind-icon';
@@ -901,7 +918,7 @@ function renderLayout() {
     els.root.querySelectorAll('.tab.active').forEach((tab) => tab.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
     fitAllViews();
     const target = focusedTerminalId && views.get(focusedTerminalId);
-    if (target && !document.querySelector('.modal-backdrop:not(.hidden)') &&
+    if (target && !document.querySelector('dialog[open], .modal-backdrop:not(.hidden)') &&
         !document.activeElement.matches('input, select')) target.focus();
   });
 }
@@ -968,8 +985,9 @@ function renderPendingTerminal(host, term) {
   }
   const button = document.createElement('button');
   button.className = 'btn primary';
-  button.textContent = custom ? '查看并运行' : '重试启动';
+  button.textContent = term.kind === 'task' ? '在任务中查看' : custom ? '查看并运行' : '重试启动';
   button.addEventListener('click', async () => {
+    if (term.kind === 'task') return window.workspaceTasks.open({id: term.spec.task_id});
     if (custom && !await confirmDialog('运行保存的命令？', term.spec.command, '运行命令')) return;
     button.disabled = true;
     try {
@@ -1120,6 +1138,9 @@ function renderNotifyPanel() {
 }
 
 function showBrowserNotification(n) {
+  if (window.pywebview?.api?.notify) {
+    window.pywebview.api.notify(n.workspace_name || 'cmux-win', n.title || '终端通知').catch(() => {});
+  }
   if (!window.Notification || Notification.permission !== 'granted') return;
   const title = n.state === 'blocked'
     ? 'Codex 等待你的操作'
@@ -1192,18 +1213,25 @@ async function browserNavigate(rawInput) {
   } else {
     const m = raw.match(/^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::(\d+))?(\/.*)?$/i);
     if (m) {
-      port = Number(m[1] || 80);
+      port = Number(m[1] || (/^https:/i.test(raw) ? 443 : 80));
       path = m[2] || '/';
     }
   }
   try {
     let target;
     if (port) {
-      const profile_id = focusedProfileId();
-      if (!profile_id) throw new Error('请等待服务器配置加载完成');
-      const data = await api('/api/port-forward', { method: 'POST', body: { port, profile_id } });
-      target = `http://127.0.0.1:${data.local_port}${path}`;
-      document.getElementById('browser-target').textContent = '正在预览 ' + (profileById(profile_id)?.name || profile_id) + ' · localhost:' + port;
+      const term = state.terminals[focusedTerminalId];
+      const profile_id = term ? term.spec?.profile_id : focusedProfileId();
+      const profile = profileById(profile_id);
+      const scheme = /^https:/i.test(raw) ? 'https:' : 'http:';
+      if (!profile_id || (!profile?.ssh_target && !profile?.remote_host)) {
+        target = `${scheme}//localhost:${port}${path}`;
+        document.getElementById('browser-target').textContent = '正在预览本机 · localhost:' + port;
+      } else {
+        const data = await api('/api/port-forward', { method: 'POST', body: { port, profile_id } });
+        target = `${scheme}//127.0.0.1:${data.local_port}${path}`;
+        document.getElementById('browser-target').textContent = '正在预览 ' + profile.name + ' · localhost:' + port;
+      }
     } else {
       target = /^https?:\/\//i.test(raw) ? raw : 'http://' + raw;
     }
@@ -1398,6 +1426,7 @@ async function saveProfile(remove = false) {
       }
       p.ssh_port = Number(p.ssh_port || 0);
       p.tmux = form.elements.tmux.checked;
+      p.integration = form.elements.integration.checked;
       p.remote_port = Number(p.remote_port || 443);
       p.remote_ingress_host ||= p.remote_host;
       p.upload_dir ||= '/tmp/cmux-uploads';
@@ -1638,7 +1667,7 @@ function buildPaletteActions() {
     { label: '切换主题（深色 / 浅色）', hint: '外观', run: () => toggleTheme() },
     { label: '折叠 / 展开侧栏', hint: 'Ctrl+Shift+B', run: () => toggleSidebar() },
   );
-  for (const tpl of templatesCache) {
+  for (const tpl of availableTemplates()) {
     actions.push({
       label: `模板：${tpl.name || tpl.id}`,
       hint: tpl.description || '新建工作区',
@@ -1667,6 +1696,7 @@ function buildPaletteActions() {
       }
     }
   }
+  actions.unshift(...(window.studio?.actions || []));
   return actions;
 }
 
@@ -1741,6 +1771,11 @@ function connectStateWs() {
   sock.onmessage = (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    if (msg.type === 'wake') {
+      refreshStatus();
+      refreshState();
+      return;
+    }
     if (msg.type === 'state') {
       applySnapshot(msg.state);
       return;
@@ -1796,16 +1831,20 @@ async function refreshTemplates() {
   renderTemplateList();
 }
 
+function availableTemplates() {
+  return templatesCache.filter(tpl => tpl.id !== 'codex-shell' || selectedProfile()?.remote_host);
+}
+
 function renderTemplateList() {
   if (!els.templateList) return;
   els.templateList.innerHTML = '';
-  if (!templatesCache.length) {
+  if (!availableTemplates().length) {
     if (els.templateSection) els.templateSection.classList.add('hidden');
     return;
   }
   if (els.templateSection) els.templateSection.classList.remove('hidden');
-  if (els.templateCount) els.templateCount.textContent = String(templatesCache.length);
-  for (const tpl of templatesCache) {
+  if (els.templateCount) els.templateCount.textContent = String(availableTemplates().length);
+  for (const tpl of availableTemplates()) {
     const item = document.createElement('button');
     item.className = 'tpl-item';
     item.title = tpl.description || tpl.name;
@@ -1952,6 +1991,10 @@ async function uploadFiles(fileList) {
   if (!files.length) return;
   const tid = focusedTerminalId;
   const profile = profileById(focusedProfileId());
+  if (tid && !profile) {
+    showToast('请打开文件面板，选择目标目录后拖入文件', 'info');
+    return;
+  }
   if (!profile?.files_host) {
     showToast('请先为当前服务器配置文件服务 Host', 'error');
     return;
@@ -2143,6 +2186,7 @@ function boot() {
     });
   }
   document.addEventListener('keydown', (ev) => {
+    if (document.querySelector('dialog[open], #workspace-tasks:not(.hidden)')) return;
     const el = document.activeElement;
     if (!els.modalDialog.classList.contains('hidden')) {
       if (ev.key === 'Escape') closeDialog(null);

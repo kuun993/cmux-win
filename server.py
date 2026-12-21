@@ -18,10 +18,15 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, WSServ
 from winpty import PtyProcess
 
 import browser_automation
+import workbench
+import workspace_files
+import workspace_tasks
 from remote_profiles import RemoteProfile, parse_profiles
 from app_paths import APP_DIR, DATA_DIR, VERSION
 from codex_session import ROUTE_ENV, relay, valid_thread_id
 
+_SERVER = sys.modules[__name__]
+PROXY_KEY = web.AppKey("proxy")
 STATIC_DIR = APP_DIR / "static"
 STATE_FILE = DATA_DIR / "state.json"
 TEMPLATES_FILE = DATA_DIR / "templates.json"
@@ -43,6 +48,7 @@ def load_config():
         "files_host": "files.example.com",
         "upload_dir": "/tmp/cmux-uploads",
         "restore_sessions": True,
+        "restore_history": False,
         "tls": False,
         "active_profile": "default",
         "profiles": [],
@@ -84,7 +90,7 @@ CONFIG_KEYS = [
     "port", "proxy_port", "remote_host", "remote_port",
     "remote_ingress_host", "token_file", "default_remote_cwd",
     "shell", "shell_profile", "files_host", "upload_dir", "restore_sessions",
-    "active_profile", "profiles", "tls",
+    "active_profile", "profiles", "tls", "restore_history",
 ]
 REMOTE_HOST = CFG["remote_host"]
 REMOTE_PORT = int(CFG["remote_port"])
@@ -147,6 +153,7 @@ TERMINALS = {}
 WORKSPACES = []
 NOTIFICATIONS = []
 ACTIVE_WORKSPACE = None
+RECOVERY_NOTE = ""
 STATE_WS = set()
 STATE_LOCK = asyncio.Lock()
 
@@ -244,10 +251,12 @@ def instantiate_tab(tab, ws_id, remote_cwd, pending, profile_id=None):
             rc = resolve_placeholders(rc, remote_cwd)
         spec = terminal_spec(kind, rc, None, title, profile_id=tab.get("profile_id", profile_id))
     elif kind == "shell":
-        spec = terminal_spec("shell", None, None, title, shell_pid)
+        spec = terminal_spec("shell", None, None, title, shell_pid,
+                             local_cwd=tab.get("local_cwd"), wsl_distro=tab.get("wsl_distro"))
     elif kind == "custom":
         cmd = resolve_placeholders(tab.get("command") or "", remote_cwd)
-        spec = terminal_spec("custom", None, cmd, title, shell_pid)
+        spec = terminal_spec("custom", None, cmd, title, shell_pid,
+                             local_cwd=tab.get("local_cwd"), wsl_distro=tab.get("wsl_distro"))
     else:
         raise ValueError("unknown tab kind: " + str(kind))
     if title:
@@ -335,6 +344,9 @@ def terminal_to_tab_spec(t):
         tab["command"] = spec.get("command", "")
     if spec.get("shell_profile"):
         tab["shell_profile"] = spec.get("shell_profile")
+    for key in ("local_cwd", "wsl_distro"):
+        if spec.get(key):
+            tab[key] = spec[key]
     return tab
 
 
@@ -345,7 +357,7 @@ def layout_to_template(node):
         tabs = []
         for tid in node.get("tabs", []):
             t = TERMINALS.get(tid)
-            if t:
+            if t and t.kind != "task":
                 tabs.append(terminal_to_tab_spec(t))
         if not tabs:
             return None
@@ -366,6 +378,8 @@ def layout_to_template(node):
 
 
 def find_codex_argv():
+    if not os.environ.get("CMUX_WIN_CODEX_JS") and (native := shutil.which("codex.exe")):
+        return [native]
     node = os.environ.get("CMUX_WIN_NODE") or shutil.which("node")
     home = Path.home()
     candidates = []
@@ -444,7 +458,7 @@ def shell_profiles_info():
         out.append({"id": pid, "label": prof["label"], "available": available})
     return out
 
-def terminal_spec(kind, remote_cwd=None, command=None, title=None, shell_profile=None, profile_id=None):
+def terminal_spec(kind, remote_cwd=None, command=None, title=None, shell_profile=None, profile_id=None, local_cwd=None, wsl_distro=None):
     if kind in ("codex", "ssh"):
         profile = get_profile(profile_id)
         cwd = (remote_cwd or profile.default_remote_cwd or ("/" if kind == "codex" else "")).strip()
@@ -466,8 +480,9 @@ def terminal_spec(kind, remote_cwd=None, command=None, title=None, shell_profile
         return {
             "kind": "shell",
             "shell_profile": pid,
-            "title": title or prof["label"],
-            "subtitle": "本机 · " + prof["label"],
+            **workbench.directory_options(pid, local_cwd, wsl_distro),
+            "title": title or wsl_distro or prof["label"],
+            "subtitle": local_cwd or "本机 · " + prof["label"],
         }
     if kind == "custom":
         cmd = (command or "").strip()
@@ -478,6 +493,7 @@ def terminal_spec(kind, remote_cwd=None, command=None, title=None, shell_profile
         return {
             "kind": "custom",
             "shell_profile": pid,
+            **workbench.directory_options(pid, local_cwd, wsl_distro),
             "command": cmd,
             "title": title or cmd[:40],
             "subtitle": "本机 · " + prof["label"] + " · 自定义",
@@ -487,6 +503,8 @@ def terminal_spec(kind, remote_cwd=None, command=None, title=None, shell_profile
 
 def argv_from_spec(spec):
     kind = spec["kind"]
+    if kind == "task":
+        return workspace_tasks.task_argv(spec)
     if kind == "ssh":
         profile = get_profile(spec["profile_id"])
         return profile.ssh(cwd=spec.get("remote_cwd"), session=spec.get("tmux_session"))
@@ -507,11 +525,11 @@ def argv_from_spec(spec):
     if kind == "shell":
         pid = resolve_shell_profile(spec.get("shell_profile"))
         prof = SHELL_PROFILES[pid]
-        return [resolve_shell_exe(pid)] + prof["args"]
+        return [resolve_shell_exe(pid)] + workbench.shell_args(spec) + prof["args"]
     if kind == "custom":
         pid = resolve_shell_profile(spec.get("shell_profile"))
         prof = SHELL_PROFILES[pid]
-        return [resolve_shell_exe(pid)] + prof["cmd_args"] + [spec.get("command", "")]
+        return [resolve_shell_exe(pid)] + workbench.shell_args(spec) + prof["cmd_args"] + [spec.get("command", "")]
     raise ValueError("未知类型")
 
 
@@ -539,6 +557,9 @@ class Terminal:
         self.state = "idle"
         self.state_detail = ""
         self.buffer = bytearray()
+        self.history_dirty = False
+        self.saved_history = ""
+        self.preview = workbench.PreviewHints()
         self.subscribers = set()
         self.lock = asyncio.Lock()
         self.scan_tail = ""
@@ -558,8 +579,17 @@ class Terminal:
             "state": self.state,
             "state_detail": self.state_detail,
             "created_at": self.created_at,
+            "preview_urls": self.preview.urls,
             "spec": {k: v for k, v in self.spec.items() if not k.startswith("_")},
         }
+
+    def snapshot_history(self):
+        if not CFG.get("restore_history"):
+            self.saved_history = ""
+        elif self.history_dirty or not self.saved_history:
+            self.saved_history = workbench.encode_history(self.buffer)
+            self.history_dirty = False
+        return self.saved_history
 
     def start(self, loop, *, retry=False):
         if not retry:
@@ -577,14 +607,13 @@ class Terminal:
         env["CMUX_WIN"] = "1"
         if self.kind == "codex":
             env[ROUTE_ENV] = uuid.uuid4().hex
-        path_parts = env.get("PATH", "").split(os.pathsep)
-        for extra in (r"D:\sdk\nodejs",):
-            if extra.lower() not in [p.lower() for p in path_parts]:
-                path_parts.insert(0, extra)
-        env["PATH"] = os.pathsep.join(path_parts)
+        if self.kind == "task":
+            env["PORT"] = str(self.spec["env_port"])
+        self.preview = workbench.PreviewHints()
+        cwd = self.spec.get("local_cwd") if self.spec.get("shell_profile") != "wsl" else None
         self.pty = PtyProcess.spawn(
             argv_from_spec(self.spec),
-            cwd=os.path.expanduser("~"),
+            cwd=cwd or os.path.expanduser("~"),
             env=env,
             dimensions=self.dimensions,
         )
@@ -629,10 +658,12 @@ class Terminal:
                 return
             if chunk is None:
                 break
+            self.history_dirty = True
             self.buffer.extend(chunk)
             if len(self.buffer) > MAX_BUFFER:
                 del self.buffer[: len(self.buffer) - MAX_BUFFER]
             state_changed = self._scan_state(chunk)
+            hints_changed = self.preview.observe(chunk)
             self._scan_notifications(chunk)
             pending = list(self.pending_notifications)
             self.pending_notifications.clear()
@@ -647,6 +678,8 @@ class Terminal:
                     self.subscribers.discard(ws)
             if state_changed:
                 await on_terminal_state(self)
+            elif hints_changed:
+                await broadcast_terminal(self, notify=False)
             for item in pending:
                 await push_notification(item.get("title"), item.get("message"), t=self, state="notify")
         self.alive = False
@@ -823,8 +856,8 @@ def locate_terminal(tid):
     return None, None
 
 
-def create_workspace(kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None, profile_id=None):
-    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile, profile_id)
+def create_workspace(kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None, profile_id=None, local_cwd=None, wsl_distro=None):
+    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile, profile_id, local_cwd, wsl_distro)
     wid = new_id("w-")
     t = Terminal(spec, wid)
     t.start(loop)
@@ -839,8 +872,8 @@ def create_workspace(kind, remote_cwd=None, command=None, title=None, loop=None,
     return ws, t
 
 
-def add_terminal_to_workspace(ws, pane_id, kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None, profile_id=None):
-    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile, profile_id)
+def add_terminal_to_workspace(ws, pane_id, kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None, profile_id=None, local_cwd=None, wsl_distro=None):
+    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile, profile_id, local_cwd, wsl_distro)
     t = Terminal(spec, ws["id"])
     t.start(loop)
     TERMINALS[t.id] = t
@@ -858,15 +891,16 @@ def add_terminal_to_workspace(ws, pane_id, kind, remote_cwd=None, command=None, 
     return t
 
 
-def split_pane(ws, pane_id, direction, kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None, profile_id=None):
+def split_pane(ws, pane_id, direction, kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None, profile_id=None, local_cwd=None, wsl_distro=None):
     layout = ws.get("layout")
     target = find_leaf(layout, pane_id) if pane_id else None
     if target is None:
         leaves = list(iter_leaves(layout))
         target = leaves[0] if leaves else None
     if target is None:
-        return add_terminal_to_workspace(ws, None, kind, remote_cwd, command, title, loop, shell_profile, profile_id)
-    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile, profile_id)
+        return add_terminal_to_workspace(ws, None, kind, remote_cwd, command, title, loop, shell_profile,
+                                         profile_id, local_cwd, wsl_distro)
+    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile, profile_id, local_cwd, wsl_distro)
     t = Terminal(spec, ws["id"])
     t.start(loop)
     TERMINALS[t.id] = t
@@ -934,26 +968,32 @@ def save_state():
             "spec": {k: v for k, v in t.spec.items() if not k.startswith("_")},
             "created_at": t.created_at,
             "workspace_id": t.workspace_id,
+            **({"history": t.snapshot_history()} if CFG.get("restore_history") else {}),
         } for tid, t in TERMINALS.items()},
         "notifications": NOTIFICATIONS[-MAX_NOTIFICATIONS:],
     }
     try:
-        tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(STATE_FILE)
+        workbench.save_snapshot(STATE_FILE, data)
     except Exception as e:
         log.warning("save state failed: %s", e)
 
 
 def load_state(loop):
-    global ACTIVE_WORKSPACE
-    if not RESTORE_SESSIONS or not STATE_FILE.exists():
+    global ACTIVE_WORKSPACE, RECOVERY_NOTE
+    if not RESTORE_SESSIONS:
         return
-    try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception as e:
-        log.warning("load state failed: %s", e)
+    RECOVERY_NOTE = ""
+    data, backup = workbench.read_snapshot(STATE_FILE)
+    if data is None:
+        if STATE_FILE.exists():
+            RECOVERY_NOTE = "会话文件无法读取，请检查数据目录。已保留损坏的文件。"
+            try:
+                STATE_FILE.replace(STATE_FILE.with_name("state.invalid-" + str(time.time_ns()) + ".json"))
+            except OSError:
+                log.warning("Could not move invalid workspace state")
         return
+    if backup:
+        RECOVERY_NOTE = "会话文件异常，已从上一次有效快照恢复。"
     global WORKSPACES, NOTIFICATIONS
     WORKSPACES = data.get("workspaces", []) or []
     NOTIFICATIONS = data.get("notifications", []) or []
@@ -976,7 +1016,9 @@ def load_state(loop):
                 except (KeyError, TypeError) as e:
                     log.warning("invalid saved terminal %s: %s", tid, e)
                     continue
-                if t.kind == "custom":
+                if CFG.get("restore_history"):
+                    t.buffer.extend(workbench.decode_history(rec.get("history")))
+                if t.kind in ("custom", "task"):
                     t.state = "paused"
                 else:
                     try:
@@ -1135,7 +1177,7 @@ def save_config_file(cfg):
 
 async def api_config(request):
     if request.method == "GET":
-        return web.json_response(config_payload(request.app.get("proxy")))
+        return web.json_response(config_payload(request.app.get(PROXY_KEY)))
     data = await request.json()
     new_cfg = dict(CFG)
     for key in CONFIG_KEYS:
@@ -1163,6 +1205,10 @@ async def api_config(request):
     if new_cfg["shell_profile"] not in SHELL_PROFILES:
         return web.json_response({"error": "shell_profile 必须是 " + " / ".join(SHELL_PROFILES)}, status=400)
     new_cfg["restore_sessions"] = bool(new_cfg.get("restore_sessions", True))
+    if not isinstance(new_cfg["restore_history"], bool):
+        return web.json_response({"error": "终端历史设置无效"}, status=400)
+    if new_cfg["restore_history"] and sys.platform != "win32":
+        return web.json_response({"error": "加密历史仅在 Windows 可用"}, status=400)
     try:
         profiles = remote_profiles(new_cfg)
     except ValueError as e:
@@ -1173,16 +1219,22 @@ async def api_config(request):
         profile = profiles.get(term.profile.id)
         if not profile or any(
                 getattr(profile, key) != getattr(term.profile, key)
-                for key in ("ssh_target", "ssh_port", "tmux", "remote_host", "remote_port",
+                for key in ("ssh_target", "ssh_port", "tmux", "integration", "remote_host", "remote_port",
                             "remote_ingress_host", "files_host", "tls")):
             return web.json_response({"error": "请先关闭使用该服务器的标签，再修改连接或删除"}, status=409)
+    clear_history = CFG.get("restore_history") and not new_cfg["restore_history"]
     save_config_file(new_cfg)
-    apply_runtime_config(new_cfg, request.app.get("proxy"))
+    apply_runtime_config(new_cfg, request.app.get(PROXY_KEY))
+    if clear_history:
+        save_state()
+        STATE_FILE.with_suffix(".backup").unlink(missing_ok=True)
+        for term in TERMINALS.values():
+            term.saved_history = ""
     for key, item in list(PORT_FORWARDS.items()):
         if item["profile"] != profiles.get(key[0]):
             item["server"].close()
             del PORT_FORWARDS[key]
-    payload = config_payload(request.app.get("proxy"))
+    payload = config_payload(request.app.get(PROXY_KEY))
     await broadcast_event({"type": "config", "config": payload})
     return web.json_response({"ok": True, **payload})
 
@@ -1437,11 +1489,20 @@ async def api_notify(request):
     return web.json_response({"ok": True, "notification": n})
 
 
+async def api_ready(request):
+    return web.json_response({"app": "cmux-win", "version": VERSION})
+
+
 async def api_status(request):
     profiles = remote_profiles()
     profile = get_profile()
     remote_ok = None
-    if profile.remote_host:
+    default_local = REMOTE_HOST in ("127.0.0.1", "your.remote.host") and (
+        REMOTE_INGRESS_HOST == "codex.example.com" and not TOKEN_FILE.is_file())
+    public_profiles = [{k: v for k, v in asdict(p).items() if k != "token_file"} for p in profiles.values()]
+    if default_local:
+        public_profiles[0].update(name="本机", remote_host="", files_host="", default_remote_cwd="")
+    if profile.remote_host and not (profile.id == "default" and default_local):
         try:
             _, w = await asyncio.wait_for(asyncio.open_connection(
                 profile.remote_host, profile.remote_port, ssl=profile.tls), 2)
@@ -1457,7 +1518,7 @@ async def api_status(request):
         "ready": True,
         "version": VERSION,
         "remote_ok": remote_ok,
-        "profiles": [{k: v for k, v in asdict(p).items() if k != "token_file"} for p in profiles.values()],
+        "profiles": public_profiles,
         "active_profile": profile.id,
         "remote": f"{profile.authority}:{profile.remote_port}" if profile.remote_host else profile.ssh_target,
         "remote_host": profile.remote_host,
@@ -1490,6 +1551,7 @@ async def api_workspaces(request):
             data.get("title"),
             asyncio.get_running_loop(),
             data.get("shell_profile"), data.get("profile_id"),
+            data.get("local_cwd"), data.get("wsl_distro"),
         )
     except Exception as e:
         return web.json_response({"error": str(e)}, status=400)
@@ -1513,6 +1575,7 @@ async def api_workspace_action(request):
                 ws, data.get("pane_id"), data.get("kind", "codex"),
                 data.get("remote_cwd"), data.get("command"), data.get("title"),
                 asyncio.get_running_loop(), data.get("shell_profile"), data.get("profile_id"),
+                data.get("local_cwd"), data.get("wsl_distro"),
             )
             save_state()
             await broadcast_state()
@@ -1522,6 +1585,7 @@ async def api_workspace_action(request):
                 ws, data.get("pane_id"), data.get("dir", "row"), data.get("kind", "codex"),
                 data.get("remote_cwd"), data.get("command"), data.get("title"),
                 asyncio.get_running_loop(), data.get("shell_profile"), data.get("profile_id"),
+                data.get("local_cwd"), data.get("wsl_distro"),
             )
             save_state()
             await broadcast_state()
@@ -1641,6 +1705,8 @@ async def api_terminal_action(request):
     if action in ("start", "restart"):
         if request.method != "POST":
             raise web.HTTPMethodNotAllowed(request.method, ["POST"])
+        if t.kind == "task":
+            return web.json_response({"error": "请从任务面板确认启动"}, status=409)
         waiting = not t.alive and t.state in ("paused", "failed")
         if waiting != (action == "start"):
             return web.json_response({"error": "终端状态已改变，请刷新后重试"}, status=409)
@@ -1706,6 +1772,8 @@ async def ws_terminal(request):
 
 
 async def api_shutdown(request):
+    save_state()
+
     async def later():
         await asyncio.sleep(0.25)
         await request.app.shutdown()
@@ -1809,9 +1877,40 @@ async def mark_ready():
         pass
 
 
+async def checkpoint(app):
+    # A suspend/resume or VPN change must never replay a command or restart a live shell.
+    async def maintain():
+        previous = time.monotonic()
+        ticks = 0
+        while True:
+            await asyncio.sleep(3)
+            now = time.monotonic()
+            ticks += 1
+            if now - previous > 10:
+                await broadcast_event({"type": "wake"})
+                for term in tuple(TERMINALS.values()):
+                    if term.state == "failed" and term.retries and term.profile and not term.alive:
+                        try:
+                            term.start(asyncio.get_running_loop())
+                        except Exception as exc:
+                            term.state_detail = str(exc)
+                        await broadcast_terminal(term, notify=False)
+            previous = now
+            if ticks % 5 == 0 and CFG.get("restore_history") and any(
+                    t.history_dirty for t in TERMINALS.values()):
+                save_state()
+
+    job = asyncio.create_task(maintain())
+    try:
+        yield
+    finally:
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+
+
 async def on_startup(app):
-    app["proxy"] = ProxyServer()
-    await app["proxy"].start()
+    app[PROXY_KEY] = ProxyServer()
+    await app[PROXY_KEY].start()
     load_state(asyncio.get_running_loop())
     asyncio.create_task(mark_ready())
 
@@ -1827,12 +1926,14 @@ async def on_cleanup(app):
     for item in PORT_FORWARDS.values():
         item["server"].close()
     PORT_FORWARDS.clear()
-    await app["proxy"].close()
+    await app[PROXY_KEY].close()
 
 
 @web.middleware
 async def local_origin(request, handler):
     # A remote page in a preview frame must not issue desktop commands.
+    if not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?", request.host, re.I):
+        raise web.HTTPForbidden(text="Loopback host required")
     origin = request.headers.get("Origin")
     if origin and origin != f"{request.scheme}://{request.host}":
         raise web.HTTPForbidden(text="Local origin required")
@@ -1841,10 +1942,15 @@ async def local_origin(request, handler):
 
 def main():
     app = web.Application(client_max_size=256 * 1024 * 1024, middlewares=[local_origin])
-    browser_automation.register(app)
+    sessions = browser_automation.register(app)
+    workbench.register(app, _SERVER)
+    workspace_files.register(app, _SERVER)
+    workspace_tasks.register(app, _SERVER, sessions)
+    app.cleanup_ctx.append(checkpoint)
     app.router.add_get("/", index)
     app.router.add_get("/favicon.ico", favicon)
     app.router.add_get("/api/status", api_status)
+    app.router.add_get("/api/ready", api_ready)
     app.router.add_post("/api/upload", api_upload)
     app.router.add_post("/api/notify", api_notify)
     app.router.add_post("/api/port-forward", api_port_forward)

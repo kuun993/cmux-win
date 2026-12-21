@@ -5,7 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>cmux-win</title>
   <link rel="stylesheet" href="/static/vendor/xterm.css?v=0.9.0" />
-  <link rel="stylesheet" href="/static/style.css?v=profiles1" />
+  <link rel="stylesheet" href="/static/style.css?v=studio1" />
+  <link rel="stylesheet" href="/static/workspace_browser.css?v=studio1" />
+  <link rel="stylesheet" href="/static/workspace_files.css?v=studio1" />
+  <link rel="stylesheet" href="/static/workspace_tasks.css?v=studio1" />
+  <link rel="stylesheet" href="/static/studio.css?v=studio1" />
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -64,6 +68,7 @@
           <input id="remote-cwd" spellcheck="false" placeholder="远端目录" aria-label="新建终端的远端目录" disabled />
         </div>
         <div class="btn-grid">
+          <button class="btn primary span2 hidden" id="btn-project" data-tool="project"><svg class="icon"><use href="#i-folder"/></svg>打开项目目录</button>
           <button id="btn-codex" class="btn primary span2" title="新建独立工作区：远程 Codex" disabled><svg class="icon"><use href="#i-sparkles"/></svg><span>远程 Codex</span></button>
           <button id="btn-ssh" class="btn pair hidden" title="新建独立工作区：SSH"><svg class="icon"><use href="#i-server"/></svg><span>SSH</span></button>
           <button id="btn-shell" class="btn" title="新建独立工作区：本地终端"><svg class="icon"><use href="#i-terminal"/></svg><span id="shell-btn-label">PowerShell</span></button>
@@ -71,6 +76,11 @@
         </div>
       </section>
 
+      <nav id="studio-tools" aria-label="开发工具">
+        <button type="button" data-tool="tasks" title="并行任务与代码审阅"><svg class="icon"><use href="#i-code"/></svg>任务</button>
+        <button type="button" data-tool="files" title="打开文件管理器"><svg class="icon"><use href="#i-folder"/></svg>文件</button>
+        <button type="button" data-tool="browser" title="查看与接管自动化页面"><svg class="icon"><use href="#i-globe"/></svg>浏览器</button>
+      </nav>
       <section class="template-section hidden" id="template-section">
         <div class="list-head">
           <span>工作区模板</span>
@@ -87,6 +97,7 @@
 
       <div class="sidebar-foot">
         <button id="btn-config" class="link-btn"><svg class="icon"><use href="#i-settings"/></svg><span>配置</span></button>
+        <button class="link-btn" data-tool="doctor" title="环境诊断与恢复设置">诊断</button>
         <button id="btn-shutdown" class="link-btn danger"><svg class="icon"><use href="#i-power"/></svg><span>停止服务</span></button>
       </div>
     </aside>
@@ -117,7 +128,7 @@
             <button id="btn-browser" class="btn small icon-only" title="内置浏览器 / 远端端口预览"><svg class="icon"><use href="#i-globe"/></svg></button>
           </div>
           <div class="action-group">
-            <select id="split-kind" class="hidden" aria-label="分屏终端类型" title="分屏终端类型"><option value="codex">Codex</option><option value="ssh">SSH</option></select>
+            <select id="split-kind" class="hidden" aria-label="分屏终端类型" title="分屏终端类型"><option value="codex">Codex</option><option value="ssh">SSH</option><option value="shell">本机</option></select>
             <button id="btn-split-row" class="btn small icon-label" title="向右分屏"><svg class="icon"><use href="#i-split-row"/></svg><span>右分屏</span></button>
             <button id="btn-split-col" class="btn small icon-label" title="向下分屏"><svg class="icon"><use href="#i-split-col"/></svg><span>下分屏</span></button>
           </div>
@@ -134,6 +145,7 @@
         </div>
       </header>
 
+      <div id="studio-ports" hidden></div>
       <div id="workspace-area">
         <div id="layout-root"></div>
         <aside id="browser-panel" class="browser-panel hidden">
@@ -152,6 +164,7 @@
         </aside>
         <div id="empty-hint">
           <div class="empty-glow"></div>
+          <section id="first-run" hidden></section>
           <div class="empty-logo"><svg class="icon"><use href="#i-logo"/></svg></div>
           <div class="empty-title" id="empty-title">cmux<span>win</span></div>
           <div class="empty-text" id="empty-sub">Windows 本地终端、SSH 和远程 Codex</div>
@@ -220,6 +233,7 @@
         </div>
         <label>默认远端目录<input name="default_remote_cwd" class="config-input" placeholder="留空使用 SSH 主目录" spellcheck="false" /></label>
         <label class="config-check"><input type="checkbox" name="tmux" />使用 tmux 保留 SSH 会话（需远端已安装）</label>
+        <label class="config-check"><input type="checkbox" name="integration" />连接时在我的远端用户目录安装 cmux 预览和通知助手</label>
         <details id="profile-advanced">
           <summary>远程 Codex 和文件服务（可选）</summary>
           <div class="profile-host">
@@ -274,6 +288,10 @@
   <script src="/static/vendor/xterm.js?v=0.9.0"></script>
   <script src="/static/vendor/addon-fit.js?v=0.9.0"></script>
   <script src="/static/vendor/addon-web-links.js?v=0.9.0"></script>
-  <script src="/static/app.js?v=profiles1"></script>
+  <script src="/static/app.js?v=studio1"></script>
+  <script src="/static/workspace_browser.js?v=studio1"></script>
+  <script src="/static/workspace_files.js?v=studio1"></script>
+  <script src="/static/workspace_tasks.js?v=studio1"></script>
+  <script src="/static/studio.js?v=studio1"></script>
 </body>
 </html>
