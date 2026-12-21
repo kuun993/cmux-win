@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>cmux-win</title>
   <link rel="stylesheet" href="/static/vendor/xterm.css?v=0.9.0" />
-  <link rel="stylesheet" href="/static/style.css?v=studio1" />
-  <link rel="stylesheet" href="/static/workspace_browser.css?v=studio1" />
-  <link rel="stylesheet" href="/static/workspace_files.css?v=studio1" />
-  <link rel="stylesheet" href="/static/workspace_tasks.css?v=studio1" />
-  <link rel="stylesheet" href="/static/studio.css?v=studio1" />
+  <link rel="stylesheet" href="/static/style.css?v=runtime1" />
+  <link rel="stylesheet" href="/static/workspace_browser.css?v=runtime1" />
+  <link rel="stylesheet" href="/static/workspace_files.css?v=runtime1" />
+  <link rel="stylesheet" href="/static/workspace_tasks.css?v=runtime1" />
+  <link rel="stylesheet" href="/static/studio.css?v=runtime1" />
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -159,7 +159,7 @@
           <div id="browser-target" class="browser-target hidden"></div>
           <div class="browser-body">
             <div id="browser-empty" class="browser-empty">输入远端主机的 localhost 端口，例如 localhost:3000</div>
-            <iframe id="browser-frame" class="browser-frame" referrerpolicy="no-referrer"></iframe>
+            <iframe id="browser-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals" class="browser-frame" referrerpolicy="no-referrer"></iframe>
           </div>
         </aside>
         <div id="empty-hint">
@@ -288,10 +288,10 @@
   <script src="/static/vendor/xterm.js?v=0.9.0"></script>
   <script src="/static/vendor/addon-fit.js?v=0.9.0"></script>
   <script src="/static/vendor/addon-web-links.js?v=0.9.0"></script>
-  <script src="/static/app.js?v=studio1"></script>
-  <script src="/static/workspace_browser.js?v=studio1"></script>
-  <script src="/static/workspace_files.js?v=studio1"></script>
-  <script src="/static/workspace_tasks.js?v=studio1"></script>
-  <script src="/static/studio.js?v=studio1"></script>
+  <script src="/static/build/runtime.js?v=runtime1"></script>
+  <script src="/static/app.js?v=runtime1"></script>
+  <script src="/static/workspace_browser.js?v=runtime1"></script>
+  <script src="/static/workspace_files.js?v=runtime1"></script>
+  <script src="/static/build/panels.js?v=runtime1"></script>
 </body>
 </html>

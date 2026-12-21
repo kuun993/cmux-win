@@ -6,7 +6,7 @@ English | [简体中文](delivery.zh-CN.md)
 
 Download `cmux-win-X.Y.Z-windows-x64.exe` from the [project releases](https://github.com/kuun993/cmux-win/releases). Compare the result of `Get-FileHash .\cmux-win-X.Y.Z-windows-x64.exe -Algorithm SHA256` with `SHA256SUMS`. For a first installation, obtain the installer from a trusted release. Check the publisher in Windows file properties. Stable builds require an Authenticode signature and timestamp. PR previews are unsigned.
 
-Run the installer as the current user on Windows 10 1809+ or Windows 11 x64. It includes CPython, pywinpty, pywebview, Playwright and its driver, the static UI and both CLI commands. Use WebView2 or Edge for the window. The browser, Codex CLI and optional shells are separate prerequisites for their respective features.
+Run the installer as the current user on Windows 10 1809+ or Windows 11 x64. It includes the Tauri desktop, Rust terminal helper, compiled TypeScript and React assets, CPython, pywinpty, pywebview, Playwright and its driver, the static UI and both CLI commands. Use WebView2 or Edge for the window. The browser, Codex CLI and optional shells are separate prerequisites for their respective features.
 
 Open **cmux-win** from Start. In a **new terminal** try the following.
 
@@ -47,7 +47,7 @@ CI runs one round of CMD checks across 20 temporary Git worktrees. For an extend
 
 ## Build and release
 
-From a clean Windows x64 checkout with Git, CPython 3.13 x64, pip and the .NET Framework 4.x compiler, build a test installer with a disposable update key.
+From a clean Windows x64 checkout with Git, Node.js 24, stable Rust MSVC, Visual C++ build tools, the Windows SDK, CPython 3.13 x64, pip and the .NET Framework 4.x compiler, build a test installer with a disposable update key.
 
 ```powershell
 python -m pip install --require-hashes --only-binary=":all:" -r windows/build-requirements.txt -r windows/sign-requirements.txt
@@ -55,7 +55,7 @@ python -m unittest discover -s tests -p test_delivery.py -v
 python -m windows.build v0.0.0 --preview
 ```
 
-The builder downloads hash-pinned CPython and portable Inno Setup and verifies dependency hashes. Output goes to `dist`. The [Windows workflow](../.github/workflows/windows-delivery.yml) builds on PRs and merge groups, installs silently on a fresh runner and tests startup without a visible window, both CLI entry points, browser navigation and snapshot, static files, service restart, uninstall and data preservation. Preview packages cannot authenticate production updates.
+The builder uses the npm and Cargo lockfiles to build the UI and both native programs. It downloads hash-pinned CPython and portable Inno Setup and verifies dependency hashes. Output goes to `dist`. The [Windows workflow](../.github/workflows/windows-delivery.yml) builds on PRs and merge groups, installs silently on a fresh runner and tests startup without a visible window, both CLI entry points, browser navigation and snapshot, static files, service restart, uninstall and data preservation. Preview packages cannot authenticate production updates.
 
 Before the first authorized release, maintainers must configure the following.
 

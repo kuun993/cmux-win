@@ -7,7 +7,6 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 import urllib.parse
 import uuid
@@ -15,9 +14,11 @@ from dataclasses import asdict
 from pathlib import Path
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, WSServerHandshakeError, web
-from winpty import PtyProcess
+from pty_backend import PtyProcess, backend_name
+from terminal_io import TerminalTransport
 
 import browser_automation
+import history_store
 import workbench
 import workspace_files
 import workspace_tasks
@@ -536,8 +537,9 @@ def argv_from_spec(spec):
 RECONNECT_DELAYS = (1, 2, 4, 8, 16)
 
 
-class Terminal:
+class Terminal(TerminalTransport):
     def __init__(self, spec, workspace_id, tid=None, created_at=None):
+        super().__init__()
         self.id = tid or new_id("t-")
         self.spec = spec
         self.kind = spec["kind"]
@@ -565,8 +567,6 @@ class Terminal:
         self.scan_tail = ""
         self.notify_tail = ""
         self.pending_notifications = []
-        self.queue = None
-        self.pty = None
 
     def meta(self):
         return {
@@ -623,33 +623,7 @@ class Terminal:
         self.started_at = time.monotonic()
         self.state = "idle"
         self.state_detail = ""
-        self.queue = asyncio.Queue()
-        try:
-            threading.Thread(target=self._reader, args=(loop, self.pty, self.queue), daemon=True).start()
-            loop.create_task(self._pump(self.queue))
-        except Exception:
-            self.close()
-            raise
-
-    def _reader(self, loop, pty, queue):
-        try:
-            while True:
-                try:
-                    data = pty.read(4096)
-                except EOFError:
-                    break
-                except Exception:
-                    break
-                if not data:
-                    break
-                if isinstance(data, str):
-                    data = data.encode("utf-8", errors="replace")
-                loop.call_soon_threadsafe(queue.put_nowait, data)
-        finally:
-            try:
-                loop.call_soon_threadsafe(queue.put_nowait, None)
-            except Exception:
-                pass
+        self.start_io(loop)
 
     async def _pump(self, queue):
         while True:
@@ -752,36 +726,13 @@ class Terminal:
             self.pending_notifications.append({"title": title, "message": message})
             self.notify_tail = self.notify_tail[m.end():]
 
-    def write(self, data):
-        if not self.alive or not self.pty:
-            return
-        try:
-            self.pty.write(data)
-        except Exception as e:
-            log.info("write failed %s: %s", self.id, e)
-
-    def resize(self, cols, rows):
-        self.dimensions = (int(rows), int(cols))
-        if not self.alive or not self.pty:
-            return
-        try:
-            self.pty.setwinsize(int(rows), int(cols))
-        except Exception:
-            pass
-
     def close(self):
         if self.retry_task:
             self.retry_task.cancel()
             self.retry_task = None
         self.alive = False
         self.route = None
-        self.queue = None
-        if self.pty:
-            try:
-                self.pty.terminate(force=True)
-            except Exception:
-                pass
-            self.pty = None
+        self.close_io()
 
 
 def leaf(tid, pane_id=None):
@@ -994,6 +945,8 @@ def load_state(loop):
         return
     if backup:
         RECOVERY_NOTE = "会话文件异常，已从上一次有效快照恢复。"
+    if CFG.get("restore_history") and not history_store.restore(STATE_FILE, data):
+        RECOVERY_NOTE += "部分加密历史不可用，已保留工作区布局。"
     global WORKSPACES, NOTIFICATIONS
     WORKSPACES = data.get("workspaces", []) or []
     NOTIFICATIONS = data.get("notifications", []) or []
@@ -1124,6 +1077,8 @@ def build_snapshot():
 
 
 async def index(request):
+    if not all((STATIC_DIR / "build" / file).is_file() for file in ("runtime.js", "panels.js")):
+        return web.Response(status=503, text="前端资源缺失。源码版请在仓库根目录运行 npm ci --ignore-scripts 和 npm run build 后刷新页面。安装版请重新安装。")
     return web.FileResponse(STATIC_DIR / "index.html")
 
 
@@ -1228,6 +1183,7 @@ async def api_config(request):
     if clear_history:
         save_state()
         STATE_FILE.with_suffix(".backup").unlink(missing_ok=True)
+        history_store.clear(STATE_FILE)
         for term in TERMINALS.values():
             term.saved_history = ""
     for key, item in list(PORT_FORWARDS.items()):
@@ -1517,6 +1473,7 @@ async def api_status(request):
     return web.json_response({
         "ready": True,
         "version": VERSION,
+        "pty_backend": backend_name(),
         "remote_ok": remote_ok,
         "profiles": public_profiles,
         "active_profile": profile.id,
@@ -1694,7 +1651,10 @@ async def api_terminal_action(request):
         if not t.alive:
             return web.json_response({"error": "终端未运行"}, status=409)
         data = await request.json()
-        t.write(data.get("data", ""))
+        try:
+            await t.send_input(data.get("data", ""))
+        except (OSError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         return web.json_response({"ok": True})
     if action == "output":
         tail = int(request.query.get("tail", "65536"))
@@ -1751,21 +1711,19 @@ async def ws_terminal(request):
         t.subscribers.add(ws)
     try:
         async for msg in ws:
-            if msg.type == WSMsgType.TEXT:
-                try:
+            try:
+                if msg.type == WSMsgType.TEXT:
                     data = json.loads(msg.data)
-                except Exception:
-                    continue
-                tt = data.get("type")
-                if tt == "input":
-                    t.write(data.get("data", ""))
-                elif tt == "resize":
-                    t.resize(data.get("cols", 130), data.get("rows", 35))
-            elif msg.type == WSMsgType.BINARY:
-                try:
-                    t.write(msg.data.decode("utf-8", errors="ignore"))
-                except Exception:
-                    pass
+                    if not isinstance(data, dict):
+                        continue
+                    if data.get("type") == "input":
+                        await t.send_input(data.get("data", ""))
+                    elif data.get("type") == "resize":
+                        await t.resize(data.get("cols", 130), data.get("rows", 35))
+                elif msg.type == WSMsgType.BINARY:
+                    await t.send_input(msg.data.decode("utf-8", errors="ignore"))
+            except (ValueError, TypeError, OSError, OverflowError):
+                continue
     finally:
         t.subscribers.discard(ws)
     return ws

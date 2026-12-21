@@ -6,7 +6,7 @@
 
 在[项目发布页](https://github.com/kuun993/cmux-win/releases)下载 `cmux-win-X.Y.Z-windows-x64.exe`，用 `Get-FileHash .\cmux-win-X.Y.Z-windows-x64.exe -Algorithm SHA256` 对照 `SHA256SUMS`。首次安装前核对来源并通过文件属性的数字签名页检查发布者。正式发布流程要求 Authenticode 签名和时间戳。PR 测试包没有发布者签名。
 
-支持 Windows 10 1809 及以上版本和 Windows 11 x64。直接以当前用户运行安装程序，包内含 CPython、pywinpty、pywebview、Playwright 及其驱动、静态界面和两个 CLI 入口。图形窗口使用 WebView2 或 Edge。浏览器、Codex CLI 和其他可选 Shell 按需另装。
+支持 Windows 10 1809 及以上版本和 Windows 11 x64。直接以当前用户运行安装程序，包内含 Tauri 桌面宿主、Rust 终端、已编译的 TypeScript 和 React 资源、CPython、pywinpty、pywebview、Playwright 及其驱动、静态界面和两个 CLI 入口。图形窗口使用 WebView2 或 Edge。浏览器、Codex CLI 和其他可选 Shell 按需另装。
 
 从开始菜单打开 **cmux-win**，在**新开的终端**中验证。
 
@@ -47,7 +47,7 @@ Windows 安装测试还会创建 20 个临时 Git 工作树，检查 CMD 输出�
 
 ## 构建与发布
 
-在干净的 Windows x64 源码目录准备 Git、CPython 3.13 x64、pip 和 .NET Framework 4.x 编译器，执行以下命令生成使用临时更新公钥的测试包。
+在干净的 Windows x64 源码目录准备 Git、Node.js 24、Rust stable MSVC、Visual C++ 构建工具、Windows SDK、CPython 3.13 x64、pip 和 .NET Framework 4.x 编译器，执行以下命令生成使用临时更新公钥的测试包。
 
 ```powershell
 python -m pip install --require-hashes --only-binary=":all:" -r windows/build-requirements.txt -r windows/sign-requirements.txt
@@ -55,7 +55,7 @@ python -m unittest discover -s tests -p test_delivery.py -v
 python -m windows.build v0.0.0 --preview
 ```
 
-构建脚本下载固定版本的嵌入式 CPython 与便携式 Inno Setup，并校验它们和依赖包的哈希。产物位于 `dist`。[Windows 工作流](../.github/workflows/windows-delivery.yml) 在 PR 和合并队列中构建，在干净的 Windows 运行器上静默安装，验证无窗口启动、两个 CLI 入口、浏览器打开与快照、静态文件、服务重启、卸载及数据保留。测试包无法验签正式版更新。
+构建脚本按 npm 和 Cargo 锁文件构建前端与两个原生程序，下载固定版本的嵌入式 CPython 与便携式 Inno Setup，并校验它们和依赖包的哈希。产物位于 `dist`。[Windows 工作流](../.github/workflows/windows-delivery.yml) 在 PR 和合并队列中构建，在干净的 Windows 运行器上静默安装，验证无窗口启动、两个 CLI 入口、浏览器打开与快照、静态文件、服务重启、卸载及数据保留。测试包无法验签正式版更新。
 
 首次获准发布前，维护者需完成以下准备。
 

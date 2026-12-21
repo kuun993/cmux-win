@@ -15,7 +15,7 @@ jobs:
   package:
     name: cmux-win Windows installer
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,6 +24,12 @@ jobs:
         with:
           python-version: '3.13'
           architecture: x64
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Select stable Rust for the native desktop and PTY
+        run: rustup default stable
       - name: Install pinned build dependencies
         run: python -m pip install --require-hashes --only-binary=":all:" -r windows/build-requirements.txt -r windows/sign-requirements.txt
       - name: Test signature checks and failure handling

@@ -119,6 +119,9 @@
   font-size: 12px;
   margin: 12px 0;
 }
+#task-main label[for="task-repo"] { margin-bottom: 6px; }
+.task-repo-row { display: flex; gap: 7px; }
+.task-repo-row button { flex: none; }
 #task-main label.task-auto { display: flex; align-items: center; }
 #workspace-tasks .modal-input { font-family: inherit; padding: 7px 9px; min-width: 0; width: 100%; }
 #workspace-tasks .task-row .modal-input { width: auto; }

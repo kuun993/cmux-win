@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-一个 Windows 本地的终端工作台，用于管理本机与远端 Coding Agent 会话。后端是 Python（`aiohttp` + `pywinpty` ConPTY），前端是 WebView2/Edge 窗口（`xterm.js`），带无边框自绘桌面外壳。
+cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进同一个工作台。新安装包使用 Tauri 2、WebView2 和 Rust ConPTY。独立的 Python 服务管理工作区与自动化，关掉桌面窗口后终端继续运行。
 
 ### Windows 工作台
 
@@ -11,6 +11,18 @@
 - [文件面板](docs/workspace-files.md)支持在本机、WSL、SSH 之间拖拽文件，粘贴截图，查看或编辑文本。单文件上限 32 MiB。
 - [并行开发任务](docs/workspace-tasks.md)为每个需求创建独立的本机 Git 工作树、分支、终端和端口。单批最多 8 个任务。支持检查 Diff、只读查询 PR、交回审阅意见，并可按需启动可信服务和验证页面。
 - 终端输出中的本地地址会显示为预览按钮。点击后打开对应环境的[浏览器面板](docs/browser.zh-CN.md)，可接管 Agent 正在使用的页面再交还。页面加载成功后仍需核对实际功能。
+
+### 运行架构
+
+| 部分 | 当前实现 | 兼容方式 |
+|---|---|---|
+| 桌面 | [Tauri 2 原生窗口](native/desktop/README.md)、托盘、通知、快捷键 | `CMUX_WIN_WINDOW=webview` 使用 pywebview，`edge` 使用 Edge |
+| 终端 | Rust 子进程持有 ConPTY，TypeScript 和 xterm.js 渲染 | `CMUX_WIN_PTY=winpty` 使用原后端 |
+| 工作台 | TypeScript 处理工作区树、连接、启动与诊断，React 负责任务面板 | 文件面板、浏览器面板和部分工作区控件保留 JavaScript |
+| 服务 | Python 管理本机 API、任务、SSH 转发和 Playwright | 现有 CLI、HTTP 和 WebSocket 接口继续使用 |
+| 数据 | 工作区和任务保留 JSON，启用的加密输出单独写入 SQLite | 可读取旧版内嵌历史。回退旧版前请备份整个数据目录 |
+
+[开发、验证和迁移说明](docs/runtime.md)包含启动参数、回退办法和测试范围。
 
 ### 功能
 
@@ -24,7 +36,7 @@
 - [浏览器自动化](docs/browser.zh-CN.md) 支持 `cmux browser open` 创建隔离页面，通过页面 ID 跨命令执行 `snapshot`、`click`、`fill`、`eval` 和 `screenshot`。加 `--profile ID` 可打开远端预览。
 - **内置浏览器**：右侧浏览器面板，输入 `localhost:<端口>` 可通过原始 TCP 隧道访问远端本地服务，支持刷新和在系统浏览器打开
 - **文件上传**：拖拽文件或点击上传按钮，把本地文件传到远端 `upload_dir`，并自动把远端路径填入当前终端
-- **界面**：深浅主题、命令面板（`Ctrl+K`）、侧栏折叠、自绘弹窗、无边框窗口与窗口控制按钮
+- **界面**：深浅主题、命令面板（`Ctrl+K`）、侧栏折叠、自绘弹窗、Windows 原生窗口或兼容模式的自绘标题栏
 - **持久化**：`state.json` 保存当前工作区、布局、通知和每个 Codex 标签的会话 ID，模板单独保存在 `templates.json`。
 - **自动化**：HTTP/WS API 与 `cmux-win cli`
 
@@ -34,12 +46,14 @@
 
 ### 从源码运行
 
+使用 Windows、Python 3.11+ 和 Node.js 24。只使用本机终端时可省略远端配置。以下命令使用兼容后端，构建两个 Rust 程序后会自动优先使用它们。
+
 ```bash
 git clone https://github.com/kuun993/cmux-win.git
 cd cmux-win
 python -m pip install aiohttp pywinpty pywebview
-copy config.example.json config.json
-# 修改 config.json 里的远端地址、Host、token_file
+npm ci --ignore-scripts
+npm run build
 python launch.py
 ```
 
@@ -137,8 +151,8 @@ python launch.py cli new codex /work --profile default
 
 如果 `main` 有新提交，先将最新变更同步到 PR 分支，再等待最新版本通过以下两项 [GitHub Actions 检查](.github/workflows/pr-checks.yml)。仅修改文档的 PR 也要通过这两项检查。
 
-- **cmux-win regression** 在 Linux 上检查合并差异、Python 编译、JavaScript 语法和 JSON 文件，再运行回归测试，包括真实 Chromium 页面交互。
-- **cmux-win Windows PTY** 通过应用的原生终端接口启动 CMD，发送命令并验证输出。非 Windows 环境会跳过此测试。
+- **cmux-win regression** 在 Linux 上检查合并差异、Python 编译、TypeScript 类型、React 构建、JavaScript 语法、Rust 组件和 JSON 文件，再运行回归测试，包括真实 Chromium 页面交互。
+- **cmux-win Windows PTY** 分别通过 Rust ConPTY 和 pywinpty 启动 CMD，并验证命令输出、退出状态和 Windows DPAPI。非 Windows 环境会跳过此测试。
 
 修改任务名称时需同步更新 `main` 规则集中的必需检查。仅添加工作流无法阻止合并。
 

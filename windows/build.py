@@ -33,6 +33,31 @@ def download(url, digest, path):
     return path
 
 
+NATIVE = {"desktop": "cmux-desktop-host.exe", "pty": "cmux-pty.exe"}
+UI_FILES = ("runtime.js", "panels.js", "licenses.txt")
+
+
+def build_components():
+    # Compile locally before staging. No arbitrary binary in the checkout is shipped.
+    npm = shutil.which("npm.cmd")
+    if not npm:
+        raise RuntimeError("Install Node.js with npm to build the TypeScript UI")
+    subprocess.run([npm, "ci", "--ignore-scripts", "--no-fund", "--no-audit"], cwd=ROOT, check=True)
+    subprocess.run([npm, "run", "build"], cwd=ROOT, check=True)
+    for component in NATIVE:
+        subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path",
+                        f"native/{component}/Cargo.toml", "--target-dir", str(ROOT / "dist" / "cargo")],
+                       cwd=ROOT, check=True)
+
+
+def stage_components(app):
+    (app / "static" / "build").mkdir(parents=True, exist_ok=True)
+    for name in UI_FILES:
+        shutil.copyfile(ROOT / "static" / "build" / name, app / "static" / "build" / name)
+    for name in NATIVE.values():
+        shutil.copyfile(ROOT / "dist" / "cargo" / "release" / name, app / name)
+
+
 def stage(app, version):
     app.mkdir()
     with zipfile.ZipFile(download(PYTHON, PYTHON_SHA, app.parent / "python.zip")) as archive:
@@ -49,6 +74,7 @@ def stage(app, version):
         if file:
             (app / file).parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT / file, app / file)
+    stage_components(app)
     index = app / "static" / "index.html"
     html = index.read_bytes().replace(b"0.9.0", version.encode())
     index.write_bytes(re.sub(rb'(/static/[^"]+\?v=)[^"]+', rb'\g<1>' + version.encode(), html))
@@ -66,6 +92,7 @@ def build(tag, public, test_upgrade=False):
 
     out = ROOT / "dist"
     out.mkdir(exist_ok=True)
+    build_components()
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         stage(work / "app", version)

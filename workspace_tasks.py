@@ -503,7 +503,7 @@ class Tasks:
                     # One input addressed only to this agent. Do not send raw control keys.
                     message = "审阅意见，请修改并复测：" + " ".join(review.splitlines())
                     try:
-                        term.pty.write(message + "\r")
+                        await term.send_input(message + "\r")
                     except Exception:
                         raise ValueError("写入 Agent 终端失败，请检查状态后重试") from None
                     # A fresh completion signal must be distinguishable from the previous turn.

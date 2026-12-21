@@ -14,6 +14,9 @@ from pathlib import Path
 
 from aiohttp import web
 
+import history_store
+import pty_backend
+
 START = time.monotonic()
 HISTORY_LIMIT = 32768
 CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -192,17 +195,19 @@ def read_snapshot(path):
 
 
 def save_snapshot(path, data):
+    previous, recovered = read_snapshot(path)
+    history_store.stage(path, data)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     if path.is_file():
         # Keep the last readable version even after a corrupt file was recovered.
-        previous, recovered = read_snapshot(path)
         if previous is not None and not recovered:
             backup = path.with_suffix(".backup")
             stage = path.with_suffix(".backup.tmp")
             shutil.copyfile(path, stage)
             stage.replace(backup)
     tmp.replace(path)
+    history_store.prune(path, data, previous)
 
 
 def environment(server):
@@ -214,6 +219,11 @@ def environment(server):
 
     shells = server.shell_profiles_info()
     add("shell", "本机终端", any(row["available"] for row in shells), "检查 PowerShell 或 CMD 路径")
+    backend = pty_backend.backend_name()
+    native = backend == "rust"
+    available = pty_backend._HELPER.is_file() if native else (
+        backend == "winpty" and (sys.modules.get("winpty") is not None or importlib.util.find_spec("winpty")))
+    add("pty", "PTY · " + backend, available, "检查 cmux-pty.exe 或安装 pywinpty，并核对 CMUX_WIN_PTY 设置")
     add("ssh", "OpenSSH", shutil.which("ssh"), "在 Windows 可选功能中安装 OpenSSH 客户端")
     add("wsl", "WSL", distros, "可选，使用 wsl --install 安装 Linux 发行版")
     add("git", "Git", shutil.which("git"), "安装 Git for Windows 并加入 PATH 后重启服务")

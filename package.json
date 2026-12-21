@@ -2,13 +2,26 @@
   "name": "cmux-win",
   "version": "1.0.0",
   "description": "Windows terminal workspace for coding agents with workspaces, splits, templates, notifications, built-in browser and file upload",
-  "scripts": {},
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && node frontend/build.mjs",
+    "test": "node --test tests/frontend/*.test.mjs"
+  },
   "author": "waani <kuun993@163.com>",
   "license": "GPL-3.0-or-later",
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-web-links": "^0.12.0",
-    "@xterm/xterm": "^6.0.0"
+    "@xterm/xterm": "^6.0.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
-  "private": true
+  "private": true,
+  "devDependencies": {
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
 }
