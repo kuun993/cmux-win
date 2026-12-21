@@ -7,6 +7,7 @@
 ### 功能
 
 - **工作区树**：工作区 → 分屏面板 → 标签页，支持拖动调整分屏比例
+- **SSH 工作区**支持多服务器、按标签绑定连接和断线重连，可用远端 tmux 保留进程。
 - **远程 Codex**：通过本机回环代理连接远端 `codex app-server` WebSocket，沿用远端登录、模型、Skills 和文件环境
 - **本地终端**：PowerShell、CMD、Git Bash、WSL（自动检测，可在配置里选择默认终端）
 - **自定义命令**：新建独立工作区并在所选本地终端中执行一条命令
@@ -48,6 +49,35 @@ python launch.py
 | `restore_sessions` | 重启时是否恢复工作区与终端 |
 
 配置也可以在界面「配置」弹窗里修改并保存；端口类修改需要重启，弹窗提供「保存并重启服务」。
+
+### SSH 和多服务器
+
+在侧栏「管理服务器」添加连接。切换服务器只影响新建终端，已有标签、文件上传、预览和保存的布局仍使用各自的服务器。修改连接地址前请先关闭关联标签。旧版顶层配置继续作为 `default` 使用。
+
+在 Windows 启用 OpenSSH 客户端，先执行 `ssh devbox` 确认主机密钥。用户名、端口、密钥和跳板机可以沿用 SSH 配置别名。`config.json` 的最小示例如下。
+
+```json
+{
+  "active_profile": "dev",
+  "profiles": [
+    {"id": "dev", "name": "开发机", "ssh_target": "devbox", "tmux": true}
+  ]
+}
+```
+
+- 目录留空时进入 SSH 主目录。远端 Unix 主机装有 tmux 时可以启用会话保留。每个标签各有一个会话，关闭标签只会断开连接。在终端执行 `exit` 可结束会话，远端执行 `tmux ls` 可查看保留的会话。通过模板新建时会分配新会话。
+- SSH 返回 255 后会间隔 1、2、4、8、16 秒重试。普通 SSH 重连会启动新 shell。认证和主机密钥错误也可能返回 255，请修复后手动重试。Codex 上游 WebSocket 意外断开且 CLI 退出时，可按已记录的会话 ID 恢复。
+- SSH 预览通过 `ssh -W` 连接，需要非交互式认证，且服务器允许转发。文件上传需额外配置 `remote_host`、`files_host` 和独立的 `token_file` 路径，配置后预览也使用文件服务。
+- 每个 Codex 服务器单独填写 `remote_host`、`remote_port`（默认 443）、`remote_ingress_host` 和 `token_file`。新增服务器默认开启 TLS。旧版默认服务器可设置 `tls` 为 `true`，对 WebSocket、上传和预览隧道启用 TLS。证书需匹配 `remote_host`。明文连接只适用于受信任的本地传输。
+
+```bash
+python launch.py cli profiles
+python launch.py cli profiles dev
+python launch.py cli new ssh dev /work
+python launch.py cli new codex /work --profile default
+```
+
+工作区、标签、分屏、模板和端口转发接口可传 `profile_id`，上传时用同名查询参数。向 `POST /api/profiles/select` 发送 `{"profile_id":"dev"}` 可切换默认选择。
 
 ### 远端配置
 

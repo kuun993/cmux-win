@@ -11,11 +11,13 @@ import threading
 import time
 import urllib.parse
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, WSServerHandshakeError, web
 from winpty import PtyProcess
 
+from remote_profiles import RemoteProfile, parse_profiles
 from codex_session import ROUTE_ENV, relay, valid_thread_id
 
 APP_DIR = Path(__file__).resolve().parent
@@ -41,6 +43,9 @@ def load_config():
         "files_host": "files.example.com",
         "upload_dir": "/tmp/cmux-uploads",
         "restore_sessions": True,
+        "tls": False,
+        "active_profile": "default",
+        "profiles": [],
     }
     path = APP_DIR / "config.json"
     if path.exists():
@@ -79,6 +84,7 @@ CONFIG_KEYS = [
     "port", "proxy_port", "remote_host", "remote_port",
     "remote_ingress_host", "token_file", "default_remote_cwd",
     "shell", "shell_profile", "files_host", "upload_dir", "restore_sessions",
+    "active_profile", "profiles", "tls",
 ]
 REMOTE_HOST = CFG["remote_host"]
 REMOTE_PORT = int(CFG["remote_port"])
@@ -203,16 +209,40 @@ def save_templates(templates):
 def resolve_placeholders(val, remote_cwd):
     if not isinstance(val, str):
         return val
-    return val.replace("{remote_cwd}", remote_cwd or DEFAULT_REMOTE_CWD)
+    return val.replace("{remote_cwd}", DEFAULT_REMOTE_CWD if remote_cwd is None else remote_cwd)
 
 
-def instantiate_tab(tab, ws_id, remote_cwd, pending):
+def remote_profiles(cfg=None):
+    if cfg is None:
+        cfg = CFG
+        default = RemoteProfile("default", "默认服务器", remote_host=REMOTE_HOST, remote_port=REMOTE_PORT,
+                                remote_ingress_host=REMOTE_INGRESS_HOST, token_file=str(TOKEN_FILE),
+                                default_remote_cwd=DEFAULT_REMOTE_CWD, files_host=FILES_HOST,
+                                upload_dir=UPLOAD_DIR, tls=cfg.get("tls", False))
+    else:
+        keys = ("remote_host", "remote_port", "remote_ingress_host", "token_file",
+                "default_remote_cwd", "files_host", "upload_dir", "tls")
+        default = RemoteProfile.parse(dict(id="default", name="默认服务器", **{k: cfg[k] for k in keys}))
+    return parse_profiles(cfg, default)
+
+
+def get_profile(profile_id=None):
+    if profile_id is None:
+        profile_id = CFG.get("active_profile", "default")
+    if not isinstance(profile_id, str) or profile_id not in (profiles := remote_profiles()):
+        raise ValueError("服务器不存在，请检查配置")
+    return profiles[profile_id]
+
+
+def instantiate_tab(tab, ws_id, remote_cwd, pending, profile_id=None):
     kind = tab.get("kind", "codex")
     title = resolve_placeholders(tab.get("title"), remote_cwd) or None
     shell_pid = tab.get("shell_profile")
-    if kind == "codex":
-        rc = resolve_placeholders(tab.get("remote_cwd") or "{remote_cwd}", remote_cwd)
-        spec = terminal_spec("codex", rc, None, title)
+    if kind in ("codex", "ssh"):
+        rc = tab.get("remote_cwd", "{remote_cwd}")
+        if rc:
+            rc = resolve_placeholders(rc, remote_cwd)
+        spec = terminal_spec(kind, rc, None, title, profile_id=tab.get("profile_id", profile_id))
     elif kind == "shell":
         spec = terminal_spec("shell", None, None, title, shell_pid)
     elif kind == "custom":
@@ -227,12 +257,12 @@ def instantiate_tab(tab, ws_id, remote_cwd, pending):
     return t.id
 
 
-def instantiate_layout(node, ws_id, remote_cwd, pending):
+def instantiate_layout(node, ws_id, remote_cwd, pending, profile_id=None):
     if not isinstance(node, dict):
         return None
     if node.get("type") == "split":
-        a = instantiate_layout(node.get("a"), ws_id, remote_cwd, pending)
-        b = instantiate_layout(node.get("b"), ws_id, remote_cwd, pending)
+        a = instantiate_layout(node.get("a"), ws_id, remote_cwd, pending, profile_id)
+        b = instantiate_layout(node.get("b"), ws_id, remote_cwd, pending, profile_id)
         if a is None:
             return b
         if b is None:
@@ -250,7 +280,7 @@ def instantiate_layout(node, ws_id, remote_cwd, pending):
     for tab in node.get("tabs", []) or []:
         if not isinstance(tab, dict):
             continue
-        tabs.append(instantiate_tab(tab, ws_id, remote_cwd, pending))
+        tabs.append(instantiate_tab(tab, ws_id, remote_cwd, pending, profile_id))
     if not tabs:
         return None
     active = node.get("active", 0)
@@ -261,13 +291,13 @@ def instantiate_layout(node, ws_id, remote_cwd, pending):
     return {"type": "leaf", "id": new_id("p-"), "tabs": tabs, "active": active}
 
 
-def create_workspace_from_template(tpl, remote_cwd, loop):
+def create_workspace_from_template(tpl, remote_cwd, loop, profile_id=None):
     spec = tpl.get("layout")
     if not spec:
         raise ValueError("模板缺少 layout")
     wid = new_id("w-")
     pending = {}
-    layout = instantiate_layout(spec, wid, remote_cwd, pending)
+    layout = instantiate_layout(spec, wid, remote_cwd, pending, profile_id)
     if layout is None:
         raise ValueError("模板没有可用终端")
     ws = {
@@ -298,8 +328,9 @@ def create_workspace_from_template(tpl, remote_cwd, loop):
 def terminal_to_tab_spec(t):
     spec = dict(t.spec)
     tab = {"kind": spec.get("kind", "custom"), "title": spec.get("title") or t.title}
-    if spec.get("kind") == "codex":
-        tab["remote_cwd"] = spec.get("remote_cwd") or DEFAULT_REMOTE_CWD
+    if spec.get("kind") in ("ssh", "codex"):
+        tab["profile_id"] = spec.get("profile_id", "default")
+        tab["remote_cwd"] = spec.get("remote_cwd", "")
     if spec.get("kind") == "custom":
         tab["command"] = spec.get("command", "")
     if spec.get("shell_profile"):
@@ -413,17 +444,22 @@ def shell_profiles_info():
         out.append({"id": pid, "label": prof["label"], "available": available})
     return out
 
-def terminal_spec(kind, remote_cwd=None, command=None, title=None, shell_profile=None):
-    if kind == "codex":
-        cwd = (remote_cwd or DEFAULT_REMOTE_CWD).strip()
-        if not cwd.startswith("/"):
-            cwd = DEFAULT_REMOTE_CWD
-        return {
-            "kind": "codex",
+def terminal_spec(kind, remote_cwd=None, command=None, title=None, shell_profile=None, profile_id=None):
+    if kind in ("codex", "ssh"):
+        profile = get_profile(profile_id)
+        cwd = (remote_cwd or profile.default_remote_cwd or ("/" if kind == "codex" else "")).strip()
+        if cwd and not cwd.startswith("/"):
+            raise ValueError("远端目录必须是绝对路径")
+        label = "SSH" if kind == "ssh" else "Codex"
+        spec = {
+            "kind": kind, "profile_id": profile.id, "binding": profile.binding(kind),
             "remote_cwd": cwd,
-            "title": title or f"Codex · {cwd}",
-            "subtitle": f"{REMOTE_HOST} · {cwd}",
+            "title": title or f"{label} · {cwd or profile.ssh_target}",
+            "subtitle": f"{profile.ssh_target if kind == 'ssh' else profile.remote_host} · {cwd or '~'}",
         }
+        if kind == "ssh" and profile.tmux:
+            spec["tmux_session"] = "cmux-" + uuid.uuid4().hex
+        return spec
     if kind == "shell":
         pid = resolve_shell_profile(shell_profile)
         prof = SHELL_PROFILES[pid]
@@ -451,6 +487,9 @@ def terminal_spec(kind, remote_cwd=None, command=None, title=None, shell_profile
 
 def argv_from_spec(spec):
     kind = spec["kind"]
+    if kind == "ssh":
+        profile = get_profile(spec["profile_id"])
+        return profile.ssh(cwd=spec.get("remote_cwd"), session=spec.get("tmux_session"))
     if kind == "codex":
         if PROXY_BIND_ERROR:
             raise RuntimeError(PROXY_BIND_ERROR)
@@ -476,11 +515,21 @@ def argv_from_spec(spec):
     raise ValueError("未知类型")
 
 
+RECONNECT_DELAYS = (1, 2, 4, 8, 16)
+
+
 class Terminal:
     def __init__(self, spec, workspace_id, tid=None, created_at=None):
         self.id = tid or new_id("t-")
         self.spec = spec
         self.kind = spec["kind"]
+        if self.kind in ("codex", "ssh"):
+            spec.setdefault("profile_id", "default")
+        self.profile = None
+        self.retries = 0
+        self.retry_task = None
+        self.upstream_lost = False
+        self.dimensions = (35, 130)
         self.title = spec["title"]
         self.subtitle = spec.get("subtitle", "")
         self.workspace_id = workspace_id
@@ -512,7 +561,16 @@ class Terminal:
             "spec": {k: v for k, v in self.spec.items() if not k.startswith("_")},
         }
 
-    def start(self, loop):
+    def start(self, loop, *, retry=False):
+        if not retry:
+            self.retries = 0
+        if self.kind in ("codex", "ssh"):
+            profile = get_profile(self.spec["profile_id"])
+            binding = profile.binding(self.kind)
+            if self.spec.setdefault("binding", binding) != binding:
+                raise ValueError("原服务器地址或连接方式已变更，已停止恢复")
+            self.profile = profile
+        self.upstream_lost = False
         env = os.environ.copy()
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
@@ -528,11 +586,12 @@ class Terminal:
             argv_from_spec(self.spec),
             cwd=os.path.expanduser("~"),
             env=env,
-            dimensions=(35, 130),
+            dimensions=self.dimensions,
         )
         if self.kind == "codex":
             self.route = env[ROUTE_ENV]
         self.alive = True
+        self.started_at = time.monotonic()
         self.state = "idle"
         self.state_detail = ""
         self.queue = asyncio.Queue()
@@ -592,7 +651,37 @@ class Terminal:
                 await push_notification(item.get("title"), item.get("message"), t=self, state="notify")
         self.alive = False
         self.route = None
-        self.state = "exited"
+        disconnected = self.kind == "ssh" and getattr(self.pty, "exitstatus", None) == 255
+        if self.kind == "codex" and self.upstream_lost and valid_thread_id(self.spec.get("thread_id")):
+            disconnected = True
+        if disconnected:
+            if time.monotonic() - self.started_at >= 60:
+                self.retries = 0
+            self.retry_task = asyncio.create_task(self._reconnect())
+        else:
+            self.state = "exited"
+            await broadcast_terminal(self, notify=False)
+
+    async def _reconnect(self):
+        try:
+            while self.retries < len(RECONNECT_DELAYS):
+                delay = RECONNECT_DELAYS[self.retries]
+                self.retries += 1
+                self.state = "reconnecting"
+                self.state_detail = f"连接中断，{delay} 秒后重试 ({self.retries}/{len(RECONNECT_DELAYS)})"
+                await broadcast_terminal(self, notify=False)
+                await asyncio.sleep(delay)
+                try:
+                    self.start(asyncio.get_running_loop(), retry=True)
+                    break
+                except (OSError, RuntimeError, ValueError):
+                    continue
+            else:
+                self.state = "failed"
+                self.state_detail = "自动重连失败，请检查服务器和身份验证后重试"
+        finally:
+            if self.retry_task is asyncio.current_task():
+                self.retry_task = None
         await broadcast_terminal(self, notify=False)
 
     def _scan_state(self, chunk):
@@ -639,6 +728,7 @@ class Terminal:
             log.info("write failed %s: %s", self.id, e)
 
     def resize(self, cols, rows):
+        self.dimensions = (int(rows), int(cols))
         if not self.alive or not self.pty:
             return
         try:
@@ -647,6 +737,9 @@ class Terminal:
             pass
 
     def close(self):
+        if self.retry_task:
+            self.retry_task.cancel()
+            self.retry_task = None
         self.alive = False
         self.route = None
         self.queue = None
@@ -730,8 +823,8 @@ def locate_terminal(tid):
     return None, None
 
 
-def create_workspace(kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None):
-    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile)
+def create_workspace(kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None, profile_id=None):
+    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile, profile_id)
     wid = new_id("w-")
     t = Terminal(spec, wid)
     t.start(loop)
@@ -746,8 +839,8 @@ def create_workspace(kind, remote_cwd=None, command=None, title=None, loop=None,
     return ws, t
 
 
-def add_terminal_to_workspace(ws, pane_id, kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None):
-    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile)
+def add_terminal_to_workspace(ws, pane_id, kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None, profile_id=None):
+    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile, profile_id)
     t = Terminal(spec, ws["id"])
     t.start(loop)
     TERMINALS[t.id] = t
@@ -765,15 +858,15 @@ def add_terminal_to_workspace(ws, pane_id, kind, remote_cwd=None, command=None, 
     return t
 
 
-def split_pane(ws, pane_id, direction, kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None):
+def split_pane(ws, pane_id, direction, kind, remote_cwd=None, command=None, title=None, loop=None, shell_profile=None, profile_id=None):
     layout = ws.get("layout")
     target = find_leaf(layout, pane_id) if pane_id else None
     if target is None:
         leaves = list(iter_leaves(layout))
         target = leaves[0] if leaves else None
     if target is None:
-        return add_terminal_to_workspace(ws, None, kind, remote_cwd, command, title, loop, shell_profile)
-    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile)
+        return add_terminal_to_workspace(ws, None, kind, remote_cwd, command, title, loop, shell_profile, profile_id)
+    spec = terminal_spec(kind, remote_cwd, command, title, shell_profile, profile_id)
     t = Terminal(spec, ws["id"])
     t.start(loop)
     TERMINALS[t.id] = t
@@ -1070,11 +1163,40 @@ async def api_config(request):
     if new_cfg["shell_profile"] not in SHELL_PROFILES:
         return web.json_response({"error": "shell_profile 必须是 " + " / ".join(SHELL_PROFILES)}, status=400)
     new_cfg["restore_sessions"] = bool(new_cfg.get("restore_sessions", True))
+    try:
+        profiles = remote_profiles(new_cfg)
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    for term in TERMINALS.values():
+        if not term.profile:
+            continue
+        profile = profiles.get(term.profile.id)
+        if not profile or any(
+                getattr(profile, key) != getattr(term.profile, key)
+                for key in ("ssh_target", "ssh_port", "tmux", "remote_host", "remote_port",
+                            "remote_ingress_host", "files_host", "tls")):
+            return web.json_response({"error": "请先关闭使用该服务器的标签，再修改连接或删除"}, status=409)
     save_config_file(new_cfg)
     apply_runtime_config(new_cfg, request.app.get("proxy"))
+    for key, item in list(PORT_FORWARDS.items()):
+        if item["profile"] != profiles.get(key[0]):
+            item["server"].close()
+            del PORT_FORWARDS[key]
     payload = config_payload(request.app.get("proxy"))
     await broadcast_event({"type": "config", "config": payload})
     return web.json_response({"ok": True, **payload})
+
+
+async def api_select_profile(request):
+    data = await request.json()
+    try:
+        profile = get_profile(data.get("profile_id", ""))
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    save_config_file(dict(CFG, active_profile=profile.id))
+    CFG["active_profile"] = profile.id
+    await broadcast_event({"type": "config", "config": config_payload()})
+    return web.json_response({"active_profile": profile.id})
 
 
 async def api_restart(request):
@@ -1108,21 +1230,21 @@ def _safe_filename(name):
     return cleaned[:180] or "file.bin"
 
 
-def remote_upload(filename, data):
-    try:
-        token = TOKEN_FILE.read_text(encoding="utf-8").strip()
-    except Exception:
-        raise RuntimeError("令牌文件不存在")
+def remote_upload(filename, data, profile):
+    if not profile.files_host:
+        raise ValueError("该服务器未配置文件服务")
+    token = profile.token()
     safe = _safe_filename(filename)
-    target = UPLOAD_DIR.rstrip("/") + "/" + safe
-    conn = http.client.HTTPConnection(REMOTE_HOST, REMOTE_PORT, timeout=180)
+    target = profile.upload_dir.rstrip("/") + "/" + safe
+    connection = http.client.HTTPSConnection if profile.tls else http.client.HTTPConnection
+    conn = connection(profile.remote_host, profile.remote_port, timeout=180)
     try:
         conn.request(
             "PUT",
             "/upload?path=" + urllib.parse.quote(target, safe="/"),
             body=data,
             headers={
-                "Host": FILES_HOST,
+                "Host": profile.files_host,
                 "Authorization": "Bearer " + token,
                 "Content-Type": "application/octet-stream",
                 "Content-Length": str(len(data)),
@@ -1144,13 +1266,14 @@ def remote_upload(filename, data):
 async def api_upload(request):
     name = request.query.get("name") or "file.bin"
     try:
+        profile = get_profile(request.query.get("profile_id"))
         data = await request.read()
     except Exception as e:
         return web.json_response({"error": str(e)}, status=400)
     if not data:
         return web.json_response({"error": "文件为空"}, status=400)
     try:
-        res = await asyncio.to_thread(remote_upload, name, data)
+        res = await asyncio.to_thread(remote_upload, name, data, profile)
     except Exception as e:
         log.warning("upload failed %s: %s", name, e)
         return web.json_response({"error": str(e)}, status=502)
@@ -1199,9 +1322,10 @@ async def api_workspace_from_template(request):
     tpl = next((t for t in tpls if t.get("id") == tid), None)
     if not tpl:
         return web.json_response({"error": "模板不存在"}, status=404)
-    remote_cwd = data.get("remote_cwd") or DEFAULT_REMOTE_CWD
     try:
-        ws, first_tid = create_workspace_from_template(tpl, remote_cwd, asyncio.get_running_loop())
+        profile = get_profile(data.get("profile_id"))
+        remote_cwd = data.get("remote_cwd") or profile.default_remote_cwd
+        ws, first_tid = create_workspace_from_template(tpl, remote_cwd, asyncio.get_running_loop(), profile.id)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=400)
     global ACTIVE_WORKSPACE
@@ -1214,59 +1338,75 @@ async def api_workspace_from_template(request):
 PORT_FORWARDS = {}
 
 
-async def ensure_port_forward(remote_port):
-    if remote_port in PORT_FORWARDS:
-        return PORT_FORWARDS[remote_port]["local_port"]
+async def _pipe(reader, writer):
+    while data := await reader.read(65536):
+        writer.write(data)
+        await writer.drain()
 
-    async def handle_client(reader, writer):
-        try:
-            token = TOKEN_FILE.read_text(encoding="utf-8").strip()
-            up_r, up_w = await asyncio.open_connection(REMOTE_HOST, REMOTE_PORT)
-            req = (
+
+async def _preview(reader, writer, profile, remote_port):
+    proc = up_w = None
+    tasks = []
+    try:
+        if profile.files_host:
+            token = profile.token()
+            up_r, up_w = await asyncio.wait_for(asyncio.open_connection(
+                profile.remote_host, profile.remote_port, ssl=profile.tls), 15)
+            up_w.write((
                 f"GET /tunnel?port={remote_port} HTTP/1.1\r\n"
-                f"Host: {FILES_HOST}\r\n"
+                f"Host: {profile.files_host}\r\n"
                 f"Authorization: Bearer {token}\r\n"
                 f"Connection: Upgrade\r\nUpgrade: tunnel\r\n\r\n"
-            )
-            up_w.write(req.encode())
+            ).encode())
             await up_w.drain()
             head = await asyncio.wait_for(up_r.readuntil(b"\r\n\r\n"), timeout=10)
-            status_line = head.split(b"\r\n", 1)[0]
-            if b" 101 " not in status_line:
+            if b" 101 " not in head.split(b"\r\n", 1)[0]:
                 writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                 await writer.drain()
-                writer.close()
-                up_w.close()
                 return
-
-            async def pipe(r, w):
-                try:
-                    while True:
-                        data = await r.read(65536)
-                        if not data:
-                            break
-                        w.write(data)
-                        await w.drain()
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        w.close()
-                    except Exception:
-                        pass
-
-            await asyncio.gather(pipe(reader, up_w), pipe(up_r, writer), return_exceptions=True)
-        except Exception as e:
-            log.warning("port forward %s failed: %s", remote_port, e)
+        else:
+            proc = await asyncio.create_subprocess_exec(
+                *profile.ssh(forward_port=remote_port), stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            up_r, up_w = proc.stdout, proc.stdin
+        tasks = [asyncio.create_task(_pipe(reader, up_w)), asyncio.create_task(_pipe(up_r, writer))]
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    except Exception as e:
+        log.warning("port forward %s failed: %s", remote_port, type(e).__name__)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        writer.close()
+        if up_w:
+            up_w.close()
+        if proc and proc.returncode is None:
             try:
-                writer.close()
-            except Exception:
+                proc.terminate()
+            except ProcessLookupError:
                 pass
+            await proc.wait()
 
-    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
-    local_port = server.sockets[0].getsockname()[1]
-    PORT_FORWARDS[remote_port] = {"local_port": local_port, "server": server}
-    return local_port
+
+async def ensure_port_forward(remote_port, profile_id=None):
+    profile = get_profile(profile_id)
+    if not profile.files_host and not profile.ssh_target:
+        raise ValueError("请配置 SSH 或文件服务后再预览")
+    key = (profile.id, remote_port)
+    if key not in PORT_FORWARDS:
+        async def handle_client(reader, writer):
+            await _preview(reader, writer, profile, remote_port)
+
+        listener = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        if key in PORT_FORWARDS or profile != remote_profiles().get(profile.id):
+            listener.close()
+            if key not in PORT_FORWARDS:
+                raise ValueError("服务器已变更，请重试")
+        else:
+            PORT_FORWARDS[key] = {"local_port": listener.sockets[0].getsockname()[1],
+                                  "server": listener, "profile": profile}
+    return PORT_FORWARDS[key]["local_port"]
 
 
 async def api_port_forward(request):
@@ -1278,7 +1418,9 @@ async def api_port_forward(request):
     if not (1 <= port <= 65535):
         return web.json_response({"error": "端口范围 1-65535"}, status=400)
     try:
-        local_port = await ensure_port_forward(port)
+        local_port = await ensure_port_forward(port, data.get("profile_id"))
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=502)
     return web.json_response({"port": port, "local_port": local_port, "url": f"http://127.0.0.1:{local_port}/"})
@@ -1294,13 +1436,17 @@ async def api_notify(request):
 
 
 async def api_status(request):
-    remote_ok = False
-    try:
-        r, w = await asyncio.wait_for(asyncio.open_connection(REMOTE_HOST, REMOTE_PORT), 2)
-        w.close()
-        remote_ok = True
-    except Exception:
-        remote_ok = False
+    profiles = remote_profiles()
+    profile = get_profile()
+    remote_ok = None
+    if profile.remote_host:
+        try:
+            _, w = await asyncio.wait_for(asyncio.open_connection(
+                profile.remote_host, profile.remote_port, ssl=profile.tls), 2)
+            w.close()
+            remote_ok = True
+        except Exception:
+            remote_ok = False
     try:
         codex_argv = find_codex_argv()
     except Exception:
@@ -1309,18 +1455,20 @@ async def api_status(request):
         "ready": True,
         "version": VERSION,
         "remote_ok": remote_ok,
-        "remote": f"{REMOTE_HOST}:{REMOTE_PORT}",
-        "remote_host": REMOTE_HOST,
-        "default_remote_cwd": DEFAULT_REMOTE_CWD,
+        "profiles": [{k: v for k, v in asdict(p).items() if k != "token_file"} for p in profiles.values()],
+        "active_profile": profile.id,
+        "remote": f"{profile.authority}:{profile.remote_port}" if profile.remote_host else profile.ssh_target,
+        "remote_host": profile.remote_host,
+        "default_remote_cwd": profile.default_remote_cwd,
         "proxy_port": PROXY_PORT,
         "port": PORT,
         "codex_argv": codex_argv,
         "sessions": len(TERMINALS),
         "workspaces": len(WORKSPACES),
         "config_file": str(APP_DIR / "config.json"),
-        "token_file": str(TOKEN_FILE),
-        "files_host": FILES_HOST,
-        "upload_dir": UPLOAD_DIR,
+        "token_file": profile.token_file,
+        "files_host": profile.files_host,
+        "upload_dir": profile.upload_dir,
         "shell_profile": SHELL_PROFILE,
         "shell_profiles": shell_profiles_info(),
     })
@@ -1339,7 +1487,7 @@ async def api_workspaces(request):
             data.get("command"),
             data.get("title"),
             asyncio.get_running_loop(),
-            data.get("shell_profile"),
+            data.get("shell_profile"), data.get("profile_id"),
         )
     except Exception as e:
         return web.json_response({"error": str(e)}, status=400)
@@ -1362,7 +1510,7 @@ async def api_workspace_action(request):
             t = add_terminal_to_workspace(
                 ws, data.get("pane_id"), data.get("kind", "codex"),
                 data.get("remote_cwd"), data.get("command"), data.get("title"),
-                asyncio.get_running_loop(), data.get("shell_profile"),
+                asyncio.get_running_loop(), data.get("shell_profile"), data.get("profile_id"),
             )
             save_state()
             await broadcast_state()
@@ -1371,7 +1519,7 @@ async def api_workspace_action(request):
             t = split_pane(
                 ws, data.get("pane_id"), data.get("dir", "row"), data.get("kind", "codex"),
                 data.get("remote_cwd"), data.get("command"), data.get("title"),
-                asyncio.get_running_loop(), data.get("shell_profile"),
+                asyncio.get_running_loop(), data.get("shell_profile"), data.get("profile_id"),
             )
             save_state()
             await broadcast_state()
@@ -1573,9 +1721,9 @@ class ProxyServer:
         self.runner = None
 
     def reload_token(self):
-        if TOKEN_FILE.exists():
+        try:
             self.token = TOKEN_FILE.read_text(encoding="utf-8").strip()
-        else:
+        except (OSError, UnicodeError):
             self.token = ""
 
     async def start(self):
@@ -1615,8 +1763,21 @@ class ProxyServer:
                 term.spec.update(thread_id=thread_id, thread_empty=empty)
                 save_state()
 
-        headers = {"Host": REMOTE_INGRESS_HOST, "Authorization": "Bearer " + self.token}
-        url = f"ws://{REMOTE_HOST}:{REMOTE_PORT}/"
+        if request.headers.get("Origin") or (auth and not term):
+            raise web.HTTPUnauthorized(text="Unknown terminal")
+        profile = get_profile(term.spec["profile_id"] if term else "default")
+        if term and term.spec["binding"] != profile.binding("codex"):
+            raise web.HTTPConflict(text="Server changed")
+        try:
+            token = self.token if profile.id == "default" else profile.token()
+        except ValueError as e:
+            raise web.HTTPServiceUnavailable(text="Token file unavailable") from e
+        if term:
+            # A failed handshake during a reconnect also consumes the retry budget.
+            term.upstream_lost = term.retries > 0
+        headers = {"Host": profile.remote_ingress_host, "Authorization": "Bearer " + token}
+        scheme = "wss" if profile.tls else "ws"
+        url = f"{scheme}://{profile.authority}:{profile.remote_port}/"
         async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=10)) as session:
             try:
                 async with asyncio.timeout(15):
@@ -1629,7 +1790,11 @@ class ProxyServer:
                 raise web.HTTPBadGateway(text="Codex connection failed") from exc
             async with upstream:
                 await client.prepare(request)
-                await relay(client, upstream, remember if term else None)
+                if term:
+                    term.upstream_lost = False
+                lost = await relay(client, upstream, remember if term else None)
+                if term and term.route and auth == "Bearer " + term.route:
+                    term.upstream_lost = lost
         return client
 
 
@@ -1656,11 +1821,23 @@ async def on_cleanup(app):
     save_state()
     for t in list(TERMINALS.values()):
         t.close()
+    for item in PORT_FORWARDS.values():
+        item["server"].close()
+    PORT_FORWARDS.clear()
     await app["proxy"].close()
 
 
+@web.middleware
+async def local_origin(request, handler):
+    # A remote page in a preview frame must not issue desktop commands.
+    origin = request.headers.get("Origin")
+    if origin and origin != f"{request.scheme}://{request.host}":
+        raise web.HTTPForbidden(text="Local origin required")
+    return await handler(request)
+
+
 def main():
-    app = web.Application(client_max_size=256 * 1024 * 1024)
+    app = web.Application(client_max_size=256 * 1024 * 1024, middlewares=[local_origin])
     app.router.add_get("/", index)
     app.router.add_get("/favicon.ico", favicon)
     app.router.add_get("/api/status", api_status)
@@ -1668,6 +1845,7 @@ def main():
     app.router.add_post("/api/notify", api_notify)
     app.router.add_post("/api/port-forward", api_port_forward)
     app.router.add_get("/api/config", api_config)
+    app.router.add_post("/api/profiles/select", api_select_profile)
     app.router.add_post("/api/config", api_config)
     app.router.add_post("/api/restart", api_restart)
     app.router.add_get("/api/state", api_state)

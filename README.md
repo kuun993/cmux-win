@@ -7,6 +7,7 @@ A Windows terminal workspace for local and remote coding agents. Built with a Py
 ## Features
 
 - **Workspace tree**: workspaces → split panes → tabs, with draggable split ratios
+- **SSH workspaces** use OpenSSH, per-tab server profiles and optional tmux sessions that survive a disconnect.
 - **Remote Codex**: launches `codex --remote ws://127.0.0.1:<proxy_port>` through a local loopback proxy to a remote `codex app-server` WebSocket endpoint; supports your existing remote auth, skills and environment
 - **Local terminals**: PowerShell, CMD, Git Bash, WSL (auto-detected; selectable in Settings)
 - **Custom command workspaces**: start an independent workspace running a single command in the selected local shell
@@ -71,6 +72,35 @@ Copy `config.example.json` to `config.json` (ignored by git) and edit:
 | `restore_sessions` | Restore workspaces/terminals on server restart |
 
 Settings can also be edited live from the **Settings** dialog in the app. Changes are written back to `config.json`; port changes require a restart (the dialog offers "Save and restart").
+
+## SSH and server profiles
+
+Use **管理服务器** in the sidebar to add a server. Selecting a server sets the default for new tabs. Existing tabs, uploads, previews and saved layouts stay bound to their original server. Close its tabs before changing a connection target. The top-level configuration remains the `default` profile for existing installations.
+
+For SSH, install the OpenSSH client on Windows and verify the host key using `ssh devbox` first. An SSH config alias can provide the user, port, key and jump host. A minimal example in `config.json` is
+
+```json
+{
+  "active_profile": "dev",
+  "profiles": [
+    {"id": "dev", "name": "Development", "ssh_target": "devbox", "tmux": true}
+  ]
+}
+```
+
+- Leave the working directory empty for the SSH home directory. With tmux installed on the remote Unix host, each tab gets a separate session. Closing a tab detaches it. Use `exit` inside the shell to end it, or `tmux ls` on the host to find detached sessions. New tabs from a template always get new sessions.
+- On SSH exit code 255 the app retries after 1, 2, 4, 8 and 16 seconds. Plain SSH starts a fresh shell. Login or host-key failures can also return 255. Correct those first, then retry manually. Codex can resume a recorded thread if its upstream WebSocket drops unexpectedly and the CLI exits.
+- SSH preview uses `ssh -W` with noninteractive authentication and requires forwarding on the remote host. For uploads, set `remote_host`, `files_host` and a separate `token_file` path. The file service then handles previews too.
+- A named Codex profile uses its own `remote_host`, `remote_port` (443), `remote_ingress_host` and `token_file`. TLS defaults to enabled for named servers. Set `tls` to `true` on the legacy default to enable WSS, HTTPS and TLS tunnels. The certificate must match `remote_host`. Keep plaintext routes on a trusted local transport.
+
+```bash
+python launch.py cli profiles
+python launch.py cli profiles dev
+python launch.py cli new ssh dev /work
+python launch.py cli new codex /work --profile default
+```
+
+The workspace, tab, split, template and port-forward endpoints accept `profile_id`. For uploads use the same query parameter. Select a server with `POST /api/profiles/select` and a JSON body such as `{"profile_id":"dev"}`.
 
 ## Remote Codex setup
 

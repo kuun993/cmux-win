@@ -37,14 +37,17 @@ def usage():
 
   status                         服务/远端状态
   list                           列出工作区与终端
+  profiles [profile_id]          列出服务器，指定 ID 切换默认值
+  new ssh [profile_id] [cwd]     打开 SSH 工作区
   new codex [remote_cwd]         新建远程 Codex 工作区
   new shell                      新建 PowerShell 工作区
   new cmd <command>              新建自定义命令工作区
   activate <workspace_id>        切换工作区
-  tab <workspace_id> <pane_id> <codex|shell> [remote_cwd]
+  tab <workspace_id> <pane_id> <codex|ssh|shell> [remote_cwd]
                                  在面板中添加标签
-  split <workspace_id> <pane_id> <row|col> [codex|shell]
+  split <workspace_id> <pane_id> <row|col> [codex|ssh|shell]
                                  分屏
+  new codex、tab 和 split 可附加 --profile ID 指定服务器
   notify <title> [message]       发送一条通知
   send <terminal_id> <text>      向终端发送文本
   read <terminal_id> [tail]      读取终端输出（默认 8192 字节，去 ANSI）
@@ -59,7 +62,20 @@ def main():
         return
     cmd = args[0]
     try:
-        if cmd == "status":
+        profile = {}
+        if cmd in ("new", "tab", "split") and args[1:2] != ["cmd"] and "--profile" in args:
+            index = args.index("--profile")
+            profile["profile_id"] = args[index + 1]
+            del args[index:index + 2]
+        if cmd == "profiles":
+            if len(args) > 1:
+                print(req("POST", "/api/profiles/select", {"profile_id": args[1]})["active_profile"])
+            else:
+                status = req("GET", "/api/status")
+                for p in status["profiles"]:
+                    mark = "*" if p["id"] == status["active_profile"] else " "
+                    print(mark, p["id"], p["name"], p["ssh_target"] or p["remote_host"])
+        elif cmd == "status":
             st = req("GET", "/api/status")
             print(json.dumps(st, ensure_ascii=False, indent=2))
         elif cmd == "list":
@@ -82,8 +98,13 @@ def main():
                 walk(ws.get("layout"))
         elif cmd == "new":
             kind = args[1] if len(args) > 1 else "codex"
-            body = {"kind": kind}
-            if kind == "codex":
+            body = {"kind": kind, **profile}
+            if kind == "ssh":
+                if not profile and len(args) > 2:
+                    body["profile_id"] = args.pop(2)
+                if len(args) > 2:
+                    body["remote_cwd"] = args[2]
+            elif kind == "codex":
                 body["remote_cwd"] = args[2] if len(args) > 2 else None
                 if not body["remote_cwd"]:
                     body.pop("remote_cwd")
@@ -96,15 +117,15 @@ def main():
             print("ok")
         elif cmd == "tab":
             wid, pid, kind = args[1], args[2], args[3]
-            body = {"pane_id": pid, "kind": kind}
-            if kind == "codex" and len(args) > 4:
+            body = {"pane_id": pid, "kind": kind, **profile}
+            if kind in ("codex", "ssh") and len(args) > 4:
                 body["remote_cwd"] = args[4]
             r = req("POST", f"/api/workspaces/{wid}/terminals", body)
             print("terminal", r["terminal"]["id"])
         elif cmd == "split":
             wid, pid, direction = args[1], args[2], args[3]
             kind = args[4] if len(args) > 4 else "codex"
-            body = {"pane_id": pid, "dir": direction, "kind": kind}
+            body = {"pane_id": pid, "dir": direction, "kind": kind, **profile}
             r = req("POST", f"/api/workspaces/{wid}/split", body)
             print("terminal", r["terminal"]["id"])
         elif cmd == "notify":

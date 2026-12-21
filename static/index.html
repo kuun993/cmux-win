@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>cmux-win</title>
   <link rel="stylesheet" href="/static/vendor/xterm.css?v=0.9.0" />
-  <link rel="stylesheet" href="/static/style.css?v=0.9.0" />
+  <link rel="stylesheet" href="/static/style.css?v=profiles1" />
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -35,6 +35,7 @@
       <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 010 18"/><path d="M12 3a14 14 0 000 18"/></symbol>
       <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 10-2.3 5.7"/><path d="M20 4v7h-7"/></symbol>
       <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v4a2 2 0 01-2 2H6a2 2 0 01-2-2V8a2 2 0 012-2h4"/></symbol>
+      <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.5M7 17.5h.5M15 6.5h2M15 17.5h2"/></symbol>
       <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></symbol>
     </defs>
   </svg>
@@ -50,13 +51,21 @@
       </div>
 
       <section class="new-session">
-        <div class="section-label">新建独立工作区</div>
+        <div class="session-header">
+          <div class="section-label">新建独立工作区</div>
+          <button id="btn-profiles" class="link-btn">管理服务器</button>
+        </div>
+        <label class="input-wrap">
+          <svg class="icon input-icon"><use href="#i-server"/></svg>
+          <select id="profile-select" aria-label="新建终端使用的服务器" disabled><option>正在加载服务器…</option></select>
+        </label>
         <div class="input-wrap">
           <svg class="icon input-icon"><use href="#i-folder"/></svg>
-          <input id="remote-cwd" value="/workspace" spellcheck="false" placeholder="远端目录" />
+          <input id="remote-cwd" spellcheck="false" placeholder="远端目录" aria-label="新建终端的远端目录" disabled />
         </div>
         <div class="btn-grid">
-          <button id="btn-codex" class="btn primary span2" title="新建独立工作区：远程 Codex"><svg class="icon"><use href="#i-sparkles"/></svg><span>远程 Codex</span></button>
+          <button id="btn-codex" class="btn primary span2" title="新建独立工作区：远程 Codex" disabled><svg class="icon"><use href="#i-sparkles"/></svg><span>远程 Codex</span></button>
+          <button id="btn-ssh" class="btn pair hidden" title="新建独立工作区：SSH"><svg class="icon"><use href="#i-server"/></svg><span>SSH</span></button>
           <button id="btn-shell" class="btn" title="新建独立工作区：本地终端"><svg class="icon"><use href="#i-terminal"/></svg><span id="shell-btn-label">PowerShell</span></button>
           <button id="btn-custom" class="btn subtle" title="新建独立工作区并执行一条命令"><svg class="icon"><use href="#i-code"/></svg><span>自定义命令</span></button>
         </div>
@@ -102,11 +111,13 @@
         <div class="top-actions">
           <div class="action-group">
             <button id="btn-add-codex" class="btn small icon-label" title="在当前面板新建远程 Codex 标签"><svg class="icon"><use href="#i-plus"/></svg><span>Codex</span></button>
+            <button id="btn-add-ssh" class="btn small icon-label hidden" title="在当前面板新建 SSH 标签"><svg class="icon"><use href="#i-server"/></svg><span>SSH</span></button>
             <button id="btn-add-shell" class="btn small icon-label" title="在当前面板新建 PowerShell 标签"><svg class="icon"><use href="#i-terminal"/></svg><span>终端</span></button>
             <button id="btn-upload" class="btn small icon-only" title="上传本地文件到远端"><svg class="icon"><use href="#i-upload"/></svg></button>
             <button id="btn-browser" class="btn small icon-only" title="内置浏览器 / 远端端口预览"><svg class="icon"><use href="#i-globe"/></svg></button>
           </div>
           <div class="action-group">
+            <select id="split-kind" class="hidden" aria-label="分屏终端类型" title="分屏终端类型"><option value="codex">Codex</option><option value="ssh">SSH</option></select>
             <button id="btn-split-row" class="btn small icon-label" title="向右分屏"><svg class="icon"><use href="#i-split-row"/></svg><span>右分屏</span></button>
             <button id="btn-split-col" class="btn small icon-label" title="向下分屏"><svg class="icon"><use href="#i-split-col"/></svg><span>下分屏</span></button>
           </div>
@@ -133,6 +144,7 @@
             <button id="browser-external" class="btn small icon-only" title="在外部浏览器打开"><svg class="icon"><use href="#i-external"/></svg></button>
             <button id="browser-close" class="btn small icon-only" title="关闭浏览器"><svg class="icon"><use href="#i-close"/></svg></button>
           </div>
+          <div id="browser-target" class="browser-target hidden"></div>
           <div class="browser-body">
             <div id="browser-empty" class="browser-empty">输入远端主机的 localhost 端口，例如 localhost:3000</div>
             <iframe id="browser-frame" class="browser-frame" referrerpolicy="no-referrer"></iframe>
@@ -142,10 +154,11 @@
           <div class="empty-glow"></div>
           <div class="empty-logo"><svg class="icon"><use href="#i-logo"/></svg></div>
           <div class="empty-title" id="empty-title">cmux<span>win</span></div>
-          <div class="empty-text" id="empty-sub">Windows 本地终端工作台 · 连接远端 Codex</div>
+          <div class="empty-text" id="empty-sub">Windows 本地终端、SSH 和远程 Codex</div>
           <div class="empty-actions hidden" id="empty-actions">
-            <button id="empty-add-codex" class="btn primary"><svg class="icon"><use href="#i-sparkles"/></svg><span>在当前工作区添加远程 Codex</span></button>
-            <button id="empty-add-shell" class="btn"><svg class="icon"><use href="#i-terminal"/></svg><span>在当前工作区打开本地终端</span></button>
+            <button id="empty-add-codex" class="btn primary"><svg class="icon"><use href="#i-sparkles"/></svg><span>添加远程 Codex</span></button>
+            <button id="empty-add-ssh" class="btn pair hidden"><svg class="icon"><use href="#i-server"/></svg><span>添加 SSH</span></button>
+            <button id="empty-add-shell" class="btn"><svg class="icon"><use href="#i-terminal"/></svg><span>打开本地终端</span></button>
           </div>
           <div class="empty-tip" id="empty-tip">从左侧「新建独立工作区」开始 · Ctrl+K 打开命令面板</div>
         </div>
@@ -178,8 +191,8 @@
 
   <div class="modal-backdrop hidden" id="modal-config">
     <div class="modal wide">
-      <div class="modal-title">配置信息</div>
-      <div class="modal-desc">可直接在界面修改并保存到 <code>config.json</code>；端口类修改需重启服务后生效。</div>
+      <div class="modal-title">默认服务器与本机设置</div>
+      <div class="modal-desc">本机端口修改后需重启服务。在侧栏的「管理服务器」中添加其他连接。</div>
       <div id="config-form" class="config-form"></div>
       <div id="config-msg" class="config-msg hidden"></div>
       <div class="config-file" id="config-file-path"></div>
@@ -189,6 +202,44 @@
         <button class="btn primary" id="config-save">保存配置</button>
       </div>
     </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-profiles" role="dialog" aria-modal="true" aria-labelledby="profiles-title">
+    <form id="profile-form" class="modal wide" autocomplete="off" novalidate>
+      <div class="modal-title" id="profiles-title">管理服务器</div>
+      <div class="modal-desc">选用服务器只影响新建终端。默认服务器可在「配置」中修改。</div>
+      <div class="profile-picker">
+        <select class="config-input" id="profile-edit" aria-label="编辑服务器"></select>
+        <button type="button" class="btn small" id="profile-new"><svg class="icon"><use href="#i-plus"/></svg>添加服务器</button>
+      </div>
+      <div class="profile-fields">
+        <label>服务器名称<input name="name" class="config-input" required placeholder="例如 开发机" /></label>
+        <div class="profile-host">
+          <label>SSH 目标<input name="ssh_target" class="config-input" placeholder="user@host 或 SSH 配置别名" spellcheck="false" /></label>
+          <label>SSH 端口<input name="ssh_port" class="config-input" type="number" min="0" max="65535" placeholder="使用 SSH 配置" /></label>
+        </div>
+        <label>默认远端目录<input name="default_remote_cwd" class="config-input" placeholder="留空使用 SSH 主目录" spellcheck="false" /></label>
+        <label class="config-check"><input type="checkbox" name="tmux" />使用 tmux 保留 SSH 会话（需远端已安装）</label>
+        <details id="profile-advanced">
+          <summary>远程 Codex 和文件服务（可选）</summary>
+          <div class="profile-host">
+            <label>Codex 主机<input name="remote_host" class="config-input" spellcheck="false" /></label>
+            <label>服务端口<input name="remote_port" class="config-input" type="number" min="1" max="65535" placeholder="443" /></label>
+          </div>
+          <label class="config-check"><input name="tls" type="checkbox" checked />使用 TLS 连接远程服务</label>
+          <label>Codex Ingress Host<input name="remote_ingress_host" class="config-input" placeholder="默认使用 Codex 主机" spellcheck="false" /></label>
+          <label>本机令牌文件路径<input name="token_file" class="config-input" placeholder="仅填写路径，请勿粘贴令牌" spellcheck="false" /></label>
+          <label>文件服务 Host<input name="files_host" class="config-input" placeholder="上传文件时需要" spellcheck="false" /></label>
+          <label>远端上传目录<input name="upload_dir" class="config-input" placeholder="/tmp/cmux-uploads" spellcheck="false" /></label>
+        </details>
+      </div>
+      <div id="profile-error" class="config-msg error hidden" role="alert"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn danger-outline" id="profile-delete">删除服务器</button>
+        <button type="button" class="btn subtle" data-close="modal-profiles">取消</button>
+        <button class="btn primary" id="profile-save">保存并选用</button>
+      </div>
+    </form>
   </div>
 
   <div class="modal-backdrop hidden" id="modal-dialog">
@@ -223,6 +274,6 @@
   <script src="/static/vendor/xterm.js?v=0.9.0"></script>
   <script src="/static/vendor/addon-fit.js?v=0.9.0"></script>
   <script src="/static/vendor/addon-web-links.js?v=0.9.0"></script>
-  <script src="/static/app.js?v=0.9.0"></script>
+  <script src="/static/app.js?v=profiles1"></script>
 </body>
 </html>
