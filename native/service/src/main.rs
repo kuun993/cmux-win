@@ -38,6 +38,36 @@ fn read_json(path: impl AsRef<Path>) -> Result<Value> {
     let text = fs::read_to_string(path)?;
     Ok(serde_json::from_str(text.trim_start_matches('\u{feff}'))?)
 }
+/// Windows byte-range locking needs a readable or writable handle.
+/// An append-only handle fails even for a newly created, uncontended file.
+fn acquire(path: &Path, busy: &str) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => bail!("{busy}"),
+        Err(fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("不能锁定 {}", path.display()))
+        }
+    }
+}
+
+#[test]
+fn service_and_update_locks_are_exclusive_and_released_on_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = tmp.path().join("server.lock");
+    let update = tmp.path().join("update.lock");
+    let first = acquire(&server, "busy").unwrap();
+    let _updating = acquire(&update, "busy").unwrap();
+    assert_eq!(acquire(&server, "busy").unwrap_err().to_string(), "busy");
+    drop(first);
+    let _restart = acquire(&server, "busy").unwrap();
+    assert!(acquire(&update, "busy").is_err());
+}
 fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("missing directory")?)?;

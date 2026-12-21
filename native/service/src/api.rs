@@ -453,11 +453,7 @@ async fn maintenance(
 pub async fn serve(paths: Paths) -> Result<()> {
     let remote = Remote::load(&paths.data, &paths.version)?;
     let listener = TcpListener::bind(("127.0.0.1", remote.port())).await?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths.data.join("server.lock"))?;
-    lock.try_lock().context("工作区目录已有服务在使用")?;
+    let _lock = acquire(&paths.data.join("server.lock"), "工作区目录已有服务在使用")?;
     let (retry, retries) = mpsc::unbounded_channel();
     let (quit, mut stop) = watch::channel(None);
     let app = Arc::new(Server {

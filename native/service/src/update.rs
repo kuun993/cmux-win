@@ -158,11 +158,7 @@ pub async fn run(p: &Paths, action: &str) -> Result<()> {
         "disable" => disable(p)?,
         "status" => {}
         "auto" | "check" | "install" | "rollback" => {
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p.data.join("update.lock"))?;
-            file.try_lock().context("Update in progress")?;
+            let _lock = acquire(&p.data.join("update.lock"), "Update in progress")?;
             if action == "auto"
                 && (!flag.is_file()
                     || log
