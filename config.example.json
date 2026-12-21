@@ -11,6 +11,7 @@
   "files_host": "files.example.com",
   "upload_dir": "/tmp/cmux-uploads",
   "restore_sessions": true,
+  "restore_history": false,
   "tls": false,
   "active_profile": "default",
   "profiles": []

@@ -89,6 +89,29 @@ def update(action):
     return f"Installed {version}. Existing sessions continue until you stop the service."
 
 
+def rollback():
+    """Select the previous installed release, leaving live sessions untouched."""
+    if CURRENT.read_text(encoding="ascii").strip() != VERSION:
+        raise ValueError("Installed version changed")
+    previous = CURRENT.with_name("previous.txt")
+    if not previous.is_file():
+        raise ValueError("No previous installation")
+    version = previous.read_text(encoding="ascii").strip()
+    if version_tuple(version) >= version_tuple(VERSION):
+        raise ValueError("No older release is available")
+    folder = CURRENT.parent.parent / version
+    if not all((folder / name).is_file() for name in ("python.exe", "server.py", "launch.py", "installed.json")):
+        raise ValueError("Previous release is incomplete")
+    metadata = json.loads((folder / "installed.json").read_text(encoding="ascii"))
+    if metadata.get("version") != version or not PUBLIC_KEY or metadata.get("public_key") != PUBLIC_KEY:
+        raise ValueError("Previous release belongs to a different update channel")
+    ENABLED.unlink(missing_ok=True)
+    pointer = CURRENT.with_suffix(".tmp")
+    pointer.write_text(version, encoding="ascii")
+    pointer.replace(CURRENT)
+    return f"Selected {version}. Automatic updates are off. Stop and reopen cmux-win to switch."
+
+
 def run_locked(action):
     import msvcrt
 
@@ -99,7 +122,7 @@ def run_locked(action):
             if not ENABLED.is_file() or (REPORT.exists() and time.time() - REPORT.stat().st_mtime < 86400):
                 return
         try:
-            result = update(action)
+            result = rollback() if action == "rollback" else update(action)
         except Exception as exc:
             REPORT.write_text(f"Update failed: {type(exc).__name__}", encoding="utf-8")
             raise
@@ -108,8 +131,8 @@ def run_locked(action):
 
 
 def command(args):
-    if len(args) != 1 or args[0] not in ("enable", "disable", "status", "check", "install"):
-        print("cmux-win update [enable|disable|status|check|install]")
+    if len(args) != 1 or args[0] not in ("enable", "disable", "status", "check", "install", "rollback"):
+        print("cmux-win update [enable|disable|status|check|install|rollback]")
         return 2
     if not INSTALLED:
         print("Updates require the Windows installer.", file=sys.stderr)
@@ -120,7 +143,7 @@ def command(args):
             ENABLED.touch()
         elif action == "disable":
             ENABLED.unlink(missing_ok=True)
-        elif action in ("check", "install"):
+        elif action in ("check", "install", "rollback"):
             print(run_locked(action))
             return 0
         print(f"cmux-win {VERSION}, automatic updates: {'on' if ENABLED.is_file() else 'off'}")

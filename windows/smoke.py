@@ -8,6 +8,8 @@ import urllib.request
 import winreg
 from pathlib import Path
 
+from soak import exercise
+
 
 def user_path():
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
@@ -40,6 +42,10 @@ def main():
     (data / "templates.json").write_text('{"templates":[]}')
     (data / "state.json").write_text('{"workspaces":[]}')
     options = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART"]
+    previous = Path("dist/previous/cmux-win-0.0.0-windows-x64.exe")
+    if previous.exists():
+        subprocess.run([previous.resolve(), *options], check=True, timeout=180)
+        assert (install / "bin/current.txt").read_text().strip() == "0.0.0"
     setup_log = installer.with_suffix(".log").resolve()
     try:
         subprocess.run([installer.resolve(), *options, f"/LOG={setup_log}"], check=True, timeout=180)
@@ -50,6 +56,12 @@ def main():
     app = install / version
     bin_dir = install / "bin"
     assert str(bin_dir).lower() in user_path()
+    for prefix, folder in (("", "%1"), ("Background\\", "%V")):
+        reg = "Software\\Classes\\Directory\\" + prefix + "shell\\cmux-win\\command"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg) as key:
+            line = winreg.QueryValueEx(key, "")[0]
+            assert line == f'"{bin_dir / "cmux-desktop.exe"}" --folder "{folder}\\."'
+    assert (bin_dir / "cmux-desktop.exe").is_file()
     assert (Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/cmux-win.lnk").exists()
     assert (data / "state.json").read_text() == '{"workspaces":[]}'
     assert (data / "templates.json").read_text() == '{"templates":[]}'
@@ -70,7 +82,10 @@ def main():
     assert "automatic updates: off" in call("cmux-win", "update", "disable")
     endpoint = f"http://127.0.0.1:{port}"
     ready = data / "server.ready"
+    start = time.monotonic()
     call("cmux-win")
+    cold_ms = round((time.monotonic() - start) * 1000)
+    print("Cold service launch (no WebView), ms", cold_ms, flush=True)
     try:
         pid = ready.read_text()
         status = json.loads(call("cmux", "status"))
@@ -79,6 +94,20 @@ def main():
         assert json.loads(call("cmux-win", "cli", "status"))["version"] == version
         assert "cmux browser" in call("cmux", "browser", "--help")
         assert "default" in call("cmux", "profiles")
+        assert "checks" in json.loads(call("cmux", "doctor"))
+        assert json.loads(call("cmux", "resources"))["alive"] == 0
+        subprocess.run([app / "python.exe", "-B", "-X", "utf8", Path("windows/native_smoke.py").resolve(),
+                        endpoint], cwd=app, check=True, timeout=60)
+        metrics = exercise(port)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as log:
+                print(f"Cold service launch (no WebView) {cold_ms} ms. "
+                      f"{metrics['alive']} independent CMD sessions. "
+                      f"Workspace activation API p95 {metrics['activate_p95_ms']} ms.", file=log)
+        project = local / "Project & space"
+        project.mkdir()
+        call("cmux-win", "--folder", str(project))
+        assert project.name in call("cmux", "list")
         page = json.loads(call("cmux", "browser", "open", endpoint))
         assert page["http_status"] == 200
         snapshot = json.loads(call("cmux", "browser", "snapshot", "--surface", page["surface"]))
@@ -93,6 +122,8 @@ def main():
             assert json.load(response)["ok"]
         wait_for(lambda: ready.exists() and ready.read_text() not in ("", pid))
         assert json.loads(call("cmux", "status"))["version"] == version
+        assert project.name in call("cmux", "list")
+        assert json.loads(call("cmux", "resources"))["alive"] == 1
     finally:
         call("cmux-win", "stop")
 
@@ -100,6 +131,14 @@ def main():
         with socket.socket() as s:
             return s.connect_ex(("127.0.0.1", port)) != 0
     wait_for(stopped)
+    if previous.exists():
+        before = (data / "state.json").read_bytes()
+        call("cmux-win", "update", "enable")
+        assert "Selected 0.0.0" in call("cmux-win", "update", "rollback")
+        assert call("cmux-win", "--version") == "0.0.0"
+        assert "automatic updates: off" in call("cmux-win", "update", "status")
+        assert (data / "state.json").read_bytes() == before
+        print("In-place upgrade and rollback passed with preserved workspaces")
     subprocess.run([install / "unins000.exe", *options], check=True, timeout=120)
     assert str(bin_dir).lower() not in user_path()
     assert (data / "config.json").read_text() == config

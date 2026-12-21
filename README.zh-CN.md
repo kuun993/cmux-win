@@ -4,6 +4,14 @@
 
 一个 Windows 本地的终端工作台，用于管理本机与远端 Coding Agent 会话。后端是 Python（`aiohttp` + `pywinpty` ConPTY），前端是 WebView2/Edge 窗口（`xterm.js`），带无边框自绘桌面外壳。
 
+### Windows 工作台
+
+首次启动可直接打开项目目录、选择 WSL 发行版、连接 SSH 开发机或创建开发任务。安装版还支持在资源管理器中右键打开文件夹。按 `Ctrl+K` 查看全部命令。打开「诊断」可检查环境和 SSH 登录、查看服务内存、设置托盘和 `Ctrl+Alt+M` 唤起窗口。托盘和全局快捷键只在 WebView2 桌面窗口可用。
+
+- [文件面板](docs/workspace-files.md)支持在本机、WSL、SSH 之间拖拽文件，粘贴截图，查看或编辑文本。单文件上限 32 MiB。
+- [并行开发任务](docs/workspace-tasks.md)为每个需求创建独立的本机 Git 工作树、分支、终端和端口。单批最多 8 个任务。支持检查 Diff、只读查询 PR、交回审阅意见，并可按需启动可信服务和验证页面。
+- 终端输出中的本地地址会显示为预览按钮。点击后打开对应环境的[浏览器面板](docs/browser.zh-CN.md)，可接管 Agent 正在使用的页面再交还。页面加载成功后仍需核对实际功能。
+
 ### 功能
 
 - **工作区树**：工作区 → 分屏面板 → 标签页，支持拖动调整分屏比例
@@ -52,6 +60,7 @@ python launch.py
 | `files_host` | 远端文件/隧道服务使用的 Host 头（如 `files.example.com`） |
 | `upload_dir` | 远端上传目录 |
 | `restore_sessions` | 重启时是否恢复工作区与终端 |
+| `restore_history` | 默认关闭。使用 Windows DPAPI 加密保存每个标签最后 32,768 个字符，恢复为静态文本 |
 
 配置也可以在界面「配置」弹窗里修改并保存；端口类修改需要重启，弹窗提供「保存并重启服务」。
 
@@ -71,8 +80,9 @@ python launch.py
 ```
 
 - 目录留空时进入 SSH 主目录。远端 Unix 主机装有 tmux 时可以启用会话保留。每个标签各有一个会话，关闭标签只会断开连接。在终端执行 `exit` 可结束会话，远端执行 `tmux ls` 可查看保留的会话。通过模板新建时会分配新会话。
+- 可选的 `integration: true` 在 SSH 登录时更新远端用户的 `~/.local/share/cmux-win/bin/cmux`，只调整当前会话的 PATH。支持 `cmux notify "构建完成"` 和 `cmux browser open http://localhost:5173/demo` 预览提示。无需 sudo，不修改登录脚本。远端需另装所需的 tmux、Python 3。终端复用器可能过滤 OSC 通知。
 - SSH 返回 255 后会间隔 1、2、4、8、16 秒重试。普通 SSH 重连会启动新 shell。认证和主机密钥错误也可能返回 255，请修复后手动重试。Codex 上游 WebSocket 意外断开且 CLI 退出时，可按已记录的会话 ID 恢复。
-- SSH 预览通过 `ssh -W` 连接，需要非交互式认证，且服务器允许转发。文件上传需额外配置 `remote_host`、`files_host` 和独立的 `token_file` 路径，配置后预览也使用文件服务。
+- SSH 预览通过 `ssh -W` 连接，需要非交互式认证，且服务器允许转发。原有上传按钮需额外配置 `remote_host`、`files_host` 和独立的 `token_file` 路径，配置后预览也使用文件服务。
 - 每个 Codex 服务器单独填写 `remote_host`、`remote_port`（默认 443）、`remote_ingress_host` 和 `token_file`。新增服务器默认开启 TLS。旧版默认服务器可设置 `tls` 为 `true`，对 WebSocket、上传和预览隧道启用 TLS。证书需匹配 `remote_host`。明文连接只适用于受信任的本地传输。
 
 ```bash
@@ -91,6 +101,8 @@ python launch.py cli new codex /work --profile default
 3. 可选：运行 `remote/remotefiles.py` 提供 `/upload`、`/download`、`/tunnel`、`/health`，监听 18793，鉴权复用同一个 token，根目录由 `CMUX_FILES_ROOTS` 控制。
 
 ### 恢复会话
+
+服务读取会话失败时尝试上一次可用的 `state.backup`，诊断页显示恢复结果。恢复输出需要使用原 Windows 用户，历史可能包含敏感内容。该加密仅覆盖终端回显。任务需求、命令、通知、工作目录与布局仍存入本机数据目录，避免在这些位置填写敏感信息。恢复的任务和服务需手动启动。
 
 远程 Codex 需要本机 CLI 在新建和恢复会话时都支持 `--remote-auth-token-env`，已用 0.178.0 版本验证。每个进程通过临时标识关联标签。本机代理只向上游发送配置的服务令牌，两者均不写入工作区状态。
 
@@ -130,13 +142,13 @@ python launch.py cli new codex /work --profile default
 
 修改任务名称时需同步更新 `main` 规则集中的必需检查。仅添加工作流无法阻止合并。
 
-[Windows 安装包检查](.github/workflows/windows-delivery.yml)还会在干净的 Windows x64 运行器上安装预览包，验证启动、CLI、浏览器、服务重启和卸载后保留数据。只有推送受保护的版本标签才会进入签名发布流程。
+[Windows 安装包检查](.github/workflows/windows-delivery.yml)还会在干净的 Windows x64 运行器上安装预览包，验证启动、CLI、浏览器、服务重启和卸载后保留数据。另有 WebView2、系统托盘、20 个独立工作树的 CMD 命令回执以及同一测试密钥下的安装升级与回退检查。只有推送受保护的版本标签才会进入签名发布流程。
 
 ### 已知限制
 
 - 本地 Shell 在服务重启后会重新拉起，暂时没有通用远端 PTY 守护进程。
 - Windows 客户端连 Linux 远端 app-server 时，Codex TUI 会提示 `failed to refresh skills: ... AbsolutePathBuf deserialized without a base path`，这是 Codex 跨 OS 路径解码的上游问题，只影响 skills 列表展示，不影响对话和命令执行。
-- 内置浏览器受远端页面的 `X-Frame-Options` / CSP 限制时，请改用外部浏览器打开。
+- 快速预览受远端页面的 `X-Frame-Options` / CSP 限制时，可切换到自动化浏览器面板或外部浏览器。
 
 ## 许可证
 

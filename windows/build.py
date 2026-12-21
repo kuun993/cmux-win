@@ -33,7 +33,7 @@ def download(url, digest, path):
     return path
 
 
-def stage(app, version, public):
+def stage(app, version):
     app.mkdir()
     with zipfile.ZipFile(download(PYTHON, PYTHON_SHA, app.parent / "python.zip")) as archive:
         archive.extractall(app)
@@ -52,14 +52,13 @@ def stage(app, version, public):
     index = app / "static" / "index.html"
     html = index.read_bytes().replace(b"0.9.0", version.encode())
     index.write_bytes(re.sub(rb'(/static/[^"]+\?v=)[^"]+', rb'\g<1>' + version.encode(), html))
-    (app / "installed.json").write_text(json.dumps({"version": version, "public_key": public}), encoding="ascii")
 
 
-def build(tag, public):
+def build(tag, public, test_upgrade=False):
     if not tag.startswith("v"):
         raise ValueError("Expected vX.Y.Z")
     version = tag[1:]
-    filename = installer_name(version)
+    installer_name(version)
     if not re.fullmatch("[0-9a-f]{64}", public):
         raise ValueError("CMUX_UPDATE_PUBLIC_KEY must be an Ed25519 public key in lowercase hex")
     if sys.platform != "win32" or sys.version_info[:2] != (3, 13) or sys.maxsize < 2**32:
@@ -69,26 +68,41 @@ def build(tag, public):
     out.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        stage(work / "app", version, public)
-        (work / "current.txt").write_text(version, encoding="ascii")
+        stage(work / "app", version)
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         subprocess.run([str(compiler), "/nologo", "/platform:x64", f"/win32icon:{ROOT / 'cmux-win.ico'}",
                         f"/out:{work / 'launcher.exe'}", str(TOOLS / "Launcher.cs")], check=True)
+        subprocess.run([str(compiler), "/nologo", "/platform:x64", "/target:winexe",
+                        f"/win32icon:{ROOT / 'cmux-win.ico'}", f"/out:{work / 'desktop.exe'}",
+                        str(TOOLS / "Launcher.cs")], check=True)
         inno = download(INNO, INNO_SHA, work / "inno.exe")
         subprocess.run([str(inno), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART",
                         "/CURRENTUSER", "/PORTABLE=1", f"/DIR={work / 'inno'}"], check=True)
-        subprocess.run([str(work / "inno" / "ISCC.exe"), "/Qp", f"/DStage={work}", f"/DVersion={version}",
-                        f"/O{out}", f"/F{filename[:-4]}", str(TOOLS / "installer.iss")], check=True)
-    print(out / filename)
+        def compile_setup(target, folder):
+            folder.mkdir(exist_ok=True)
+            (work / "current.txt").write_text(target, encoding="ascii")
+            (work / "app" / "installed.json").write_text(
+                json.dumps({"version": target, "public_key": public}), encoding="ascii")
+            filename = installer_name(target)
+            subprocess.run([str(work / "inno" / "ISCC.exe"), "/Qp", f"/DStage={work}", f"/DVersion={target}",
+                            f"/O{folder}", f"/F{filename[:-4]}", str(TOOLS / "installer.iss")], check=True)
+            print(folder / filename)
+
+        if test_upgrade:
+            compile_setup("0.0.0", out / "previous")
+        compile_setup(version, out)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("tag", help="vX.Y.Z")
     parser.add_argument("--preview", action="store_true", help="embed a throwaway key for local or PR tests")
+    parser.add_argument("--test-upgrade", action="store_true", help="also build a same-key upgrade fixture")
     args = parser.parse_args()
+    if args.test_upgrade and (not args.preview or args.tag == "v0.0.0"):
+        parser.error("--test-upgrade requires --preview and a newer version")
     if args.preview:
         public = Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex()
     else:
         public = os.environ["CMUX_UPDATE_PUBLIC_KEY"]
-    build(args.tag, public)
+    build(args.tag, public, args.test_upgrade)

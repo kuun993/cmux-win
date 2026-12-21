@@ -27,8 +27,15 @@ def req(method, path, body=None):
         method=method,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(r, timeout=15) as x:
-        return json.load(x)
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r, timeout=15) as x:
+            return json.load(x)
+    except urllib.error.HTTPError as exc:
+        try:
+            message = json.load(exc)["error"]
+        except (ValueError, KeyError):
+            raise exc
+        raise RuntimeError(message) from exc
 
 
 def usage():
@@ -36,11 +43,14 @@ def usage():
 
   browser <action> [options]     浏览器自动化，使用 browser --help 查看命令
   status                         服务/远端状态
+  doctor                         环境检测与缺失依赖提示
+  resources                      服务内存、运行终端和转发数量
+  new wsl <发行版> [目录]        在指定发行版中打开工作区
   list                           列出工作区与终端
   profiles [profile_id]          列出服务器，指定 ID 切换默认值
   new ssh [profile_id] [cwd]     打开 SSH 工作区
   new codex [remote_cwd]         新建远程 Codex 工作区
-  new shell                      新建 PowerShell 工作区
+  new shell [目录]               在本机目录中打开工作区
   new cmd <command>              新建自定义命令工作区
   activate <workspace_id>        切换工作区
   tab <workspace_id> <pane_id> <codex|ssh|shell> [remote_cwd]
@@ -80,8 +90,8 @@ def main():
         elif cmd == "browser":
             import browser_cli
             browser_cli.main(args[1:], base_url())
-        elif cmd == "status":
-            st = req("GET", "/api/status")
+        elif cmd in ("status", "doctor", "resources"):
+            st = req("GET", "/api/" + cmd)
             print(json.dumps(st, ensure_ascii=False, indent=2))
         elif cmd == "list":
             st = req("GET", "/api/state")
@@ -104,7 +114,15 @@ def main():
         elif cmd == "new":
             kind = args[1] if len(args) > 1 else "codex"
             body = {"kind": kind, **profile}
-            if kind == "ssh":
+            if kind == "wsl":
+                if len(args) < 3:
+                    raise ValueError("请指定发行版，使用 cmux doctor 查看")
+                body = {"kind": "shell", "shell_profile": "wsl", "wsl_distro": args[2]}
+                if len(args) > 3:
+                    body["local_cwd"] = args[3]
+            elif kind == "shell" and len(args) > 2:
+                body["local_cwd"] = args[2]
+            elif kind == "ssh":
                 if not profile and len(args) > 2:
                     body["profile_id"] = args.pop(2)
                 if len(args) > 2:

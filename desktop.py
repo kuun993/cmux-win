@@ -1,6 +1,7 @@
 import ctypes
 from ctypes import wintypes
 from pathlib import Path
+import threading
 
 
 class RECT(ctypes.Structure):
@@ -73,6 +74,10 @@ class WindowApi:
         self._window = None
         self._maximized = False
         self._restore_rect = None
+        self._tray = None
+        self._hotkey_thread = None
+        self._hotkey_tid = None
+        self._hotkey_lock = threading.Lock()
 
     def _hwnd(self):
         h = self._window.native.Handle
@@ -111,6 +116,99 @@ class WindowApi:
                 pass
             self._maximized = True
             return {"maximized": True}
+
+    def choose_directory(self):
+        import webview
+        mode = webview.FileDialog.FOLDER if hasattr(webview, "FileDialog") else webview.FOLDER_DIALOG
+        paths = self._window.create_file_dialog(mode, allow_multiple=False)
+        return str(paths[0]) if paths else None
+
+    def _show(self, *_):
+        self._window.show()
+        hwnd = self._hwnd()
+        ctypes.windll.user32.ShowWindow(hwnd, 9)
+        ctypes.windll.user32.SetForegroundWindow(hwnd)
+
+    def _create_tray(self):
+        from System.Drawing import Icon
+        from System.Windows.Forms import NotifyIcon, ContextMenuStrip
+        tray = NotifyIcon()
+        tray.Text = "cmux-win"
+        tray.Icon = Icon(str(Path(__file__).with_name("cmux-win.ico")))
+        tray.DoubleClick += self._show
+        tray.BalloonTipClicked += self._show
+        menu = ContextMenuStrip()
+        menu.Items.Add("打开工作台").Click += self._show
+        menu.Items.Add("关闭窗口（保留服务）").Click += self._exit_window
+        tray.ContextMenuStrip = menu
+        tray.Visible = True
+        self._tray = tray
+
+    def _exit_window(self, *_):
+        self.close()
+
+    def to_tray(self):
+        try:
+            if self._tray is None:
+                from System import Action
+                self._window.native.Invoke(Action(self._create_tray))
+            self._window.hide()
+            return True
+        except Exception:
+            return False
+
+    def notify(self, title, message):
+        if self._tray is None:
+            return False
+        try:
+            from System import Action
+            def display():
+                self._tray.BalloonTipTitle = str(title)[:60]
+                self._tray.BalloonTipText = str(message)[:180] or "终端通知"
+                self._tray.ShowBalloonTip(4000)
+            self._window.native.BeginInvoke(Action(display))
+            return True
+        except Exception:
+            return False
+
+    def _listen_hotkey(self, ready):
+        user32 = ctypes.windll.user32
+        # Bind only while explicitly enabled in this desktop process.
+        msg = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        if not user32.RegisterHotKey(None, 1, 0x4003, ord("M")):
+            ready.set()
+            return
+        self._hotkey_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        ready.set()
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312:
+                    self._show()
+        finally:
+            user32.UnregisterHotKey(None, 1)
+            self._hotkey_tid = None
+
+    def hotkey(self, enabled):
+        with self._hotkey_lock:
+            if not enabled:
+                if self._hotkey_tid:
+                    ctypes.windll.user32.PostThreadMessageW(self._hotkey_tid, 0x0012, 0, 0)
+                    self._hotkey_thread.join(timeout=1)
+                return self._hotkey_tid is None
+            if self._hotkey_tid:
+                return True
+            ready = threading.Event()
+            self._hotkey_thread = threading.Thread(target=self._listen_hotkey, args=(ready,), daemon=True)
+            self._hotkey_thread.start()
+            return ready.wait(timeout=2) and self._hotkey_tid is not None
+
+    def _dispose(self, *_):
+        self.hotkey(False)
+        if self._tray is not None:
+            self._tray.Visible = False
+            self._tray.Dispose()
+            self._tray = None
 
     def open_external(self, url):
         try:
@@ -174,6 +272,7 @@ def run(url):
         text_select=True,
     )
     api._window = win
+    win.events.closed += api._dispose
     storage = Path.home() / ".local" / "share" / "cmux-win-webview"
     storage.mkdir(parents=True, exist_ok=True)
     webview.start(

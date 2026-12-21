@@ -54,6 +54,7 @@ class RemoteProfile:
     files_host: str = ""
     upload_dir: str = "/tmp/cmux-uploads"
     tls: bool = True
+    integration: bool = False
 
     @classmethod
     def parse(cls, item):
@@ -95,7 +96,7 @@ class RemoteProfile:
             raise ValueError("远端目录必须为绝对路径")
         return cls(key, name, target, _port(item, "ssh_port", 0), _flag(item, "tmux", False),
                    host, _port(item, "remote_port", 443), ingress, token, cwd,
-                   files, upload, _flag(item, "tls", True))
+                   files, upload, _flag(item, "tls", True), _flag(item, "integration", False))
 
     @property
     def authority(self):
@@ -112,22 +113,28 @@ class RemoteProfile:
 
     def binding(self, kind):
         if kind == "ssh" and self.ssh_target:
-            return [self.ssh_target, self.ssh_port, self.tmux]
+            return [self.ssh_target, self.ssh_port, self.tmux] + (["helper"] if self.integration else [])
         if kind == "codex" and self.remote_host:
             return [self.remote_host, self.remote_port, self.remote_ingress_host, self.tls]
         raise ValueError(f"{self.name} 未配置 {kind}")
 
-    def ssh(self, *, cwd="", session=None, forward_port=None):
+    def ssh_base(self):
         self.binding("ssh")
         argv = ["ssh", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                 "-o", "ConnectTimeout=15"]
         if self.ssh_port:
             argv.extend(["-p", str(self.ssh_port)])
+        return argv
+
+    def ssh(self, *, cwd="", session=None, forward_port=None):
+        argv = self.ssh_base()
         if forward_port is not None:
             return argv + ["-T", "-o", "BatchMode=yes", "-W", f"127.0.0.1:{forward_port}", self.ssh_target]
         argv.extend(["-tt", self.ssh_target])
         if cwd and (not cwd.startswith("/") or any(ord(c) < 32 for c in cwd)):
             raise ValueError("SSH 目录必须是绝对路径")
+        if self.integration:
+            return argv + [self.integrated_command(cwd, session)]
         if self.tmux:
             if not session or not re.fullmatch(r"cmux-[a-f0-9]{32}", session):
                 raise ValueError("tmux 会话标识无效")
@@ -138,6 +145,46 @@ class RemoteProfile:
         elif cwd:
             argv.append(f'cd {shlex.quote(cwd)} && exec "$SHELL" -l')
         return argv
+
+    def integrated_command(self, cwd, session):
+        # Install only inside this user's private tool directory. The helper can
+        # request a preview via terminal output, never direct a desktop action.
+        steps = [
+            'set -e', 'original_umask=$(umask)', 'umask 077', 'bin="$HOME/.local/share/cmux-win/bin"', 'mkdir -p "$bin"',
+            'file="$bin/cmux.$$"', "trap 'rm -f \"$file\"' EXIT",
+            "printf '%s\\n' " + shlex.join(HELPER.splitlines()) + ' > "$file"',
+            'chmod 700 "$file"', 'mv -f "$file" "$bin/cmux"',
+            'umask "$original_umask"', 'export PATH="$bin:$PATH" CMUX_WIN_REMOTE=1',
+        ]
+        if cwd:
+            steps.append("cd " + shlex.quote(cwd))
+        if self.tmux:
+            if not session or not re.fullmatch(r"cmux-[a-f0-9]{32}", session):
+                raise ValueError("tmux 会话标识无效")
+            steps.extend(['command -v tmux >/dev/null || { echo "Install tmux or turn off session persistence"; exit 1; }',
+                          'exec tmux new-session -A -s ' + session + ' -e "PATH=$PATH" -e CMUX_WIN_REMOTE=1'])
+        else:
+            steps.append('exec "$SHELL" -i')
+        return "sh -c " + shlex.quote("; ".join(steps))
+
+
+HELPER = r"""#!/bin/sh
+case "$1" in
+  notify)
+    shift
+    message=$(printf '%s' "$*" | tr -d '[:cntrl:]' | cut -c1-200)
+    printf '\033]777;notify;cmux;%s\007\n' "$message"
+    ;;
+  browser)
+    [ "$2" = open ] || exit 2
+    case "$3" in
+      http://localhost:*|http://127.0.0.1:*|https://localhost:*|https://127.0.0.1:*)
+        printf '[cmux preview] %s\n' "$3" | tr -d '\033\007' ;;
+      *) echo 'Expected http://localhost:PORT' >&2; exit 2 ;;
+    esac
+    ;;
+  *) echo 'cmux notify MESSAGE | cmux browser open http://localhost:PORT' >&2; exit 2 ;;
+esac"""
 
 
 def parse_profiles(cfg, default):

@@ -4,6 +4,14 @@ English | [简体中文](README.zh-CN.md)
 
 A Windows terminal workspace for local and remote coding agents. Built with a Python backend (`aiohttp` + ConPTY via `pywinpty`) and a WebView2/Edge frontend (`xterm.js`), with a custom frameless desktop window.
 
+## Work on Windows
+
+Open a folder from Explorer, choose a WSL distribution, connect to an SSH host or start a task from the home screen. Use `Ctrl+K` for commands and `cmux doctor` or **诊断** for environment checks. The WebView2 desktop window can minimize to the tray and register `Ctrl+Alt+M` for the current session. Use `cmux resources` to inspect the server and terminal counts.
+
+- The [file panel](docs/workspace-files.md) transfers individual files up to 32 MiB across local, WSL and SSH roots. Drop files, paste screenshots, or view and edit text.
+- [Parallel tasks](docs/workspace-tasks.md) use separate local Git worktrees, branches, terminals and ports, up to eight per batch. Inspect diffs, query PRs with gh, return review notes to the selected agent, or opt into starting a trusted service and verifying its page.
+- Explicit loopback addresses in terminal output become preview buttons. The [browser panel](docs/browser.md) shows the same page as the agent, with manual takeover and resume. Verify actual behavior after the page loads.
+
 ## Features
 
 - **Workspace tree**: workspaces → split panes → tabs, with draggable split ratios
@@ -75,6 +83,7 @@ Copy `config.example.json` to `config.json` (ignored by git) and edit:
 | `files_host` | `Host` header for the remote file/tunnel service (e.g. `files.example.com`) |
 | `upload_dir` | Remote directory for uploaded files |
 | `restore_sessions` | Restore workspaces/terminals on server restart |
+| `restore_history` | Opt into user-bound Windows DPAPI encryption of up to 32,768 characters of passive scrollback per tab |
 
 Settings can also be edited live from the **Settings** dialog in the app. Changes are written back to `config.json`; port changes require a restart (the dialog offers "Save and restart").
 
@@ -93,9 +102,10 @@ For SSH, install the OpenSSH client on Windows and verify the host key using `ss
 }
 ```
 
+- Opt into `integration: true` to update `~/.local/share/cmux-win/bin/cmux` on SSH login. The helper adjusts PATH for that session only, needs no sudo and leaves login scripts alone. Try `cmux notify "Build complete"` or `cmux browser open http://localhost:5173/demo` for a preview hint. Multiplexers may filter OSC notifications. Install tmux or Python 3 separately as needed.
 - Leave the working directory empty for the SSH home directory. With tmux installed on the remote Unix host, each tab gets a separate session. Closing a tab detaches it. Use `exit` inside the shell to end it, or `tmux ls` on the host to find detached sessions. New tabs from a template always get new sessions.
 - On SSH exit code 255 the app retries after 1, 2, 4, 8 and 16 seconds. Plain SSH starts a fresh shell. Login or host-key failures can also return 255. Correct those first, then retry manually. Codex can resume a recorded thread if its upstream WebSocket drops unexpectedly and the CLI exits.
-- SSH preview uses `ssh -W` with noninteractive authentication and requires forwarding on the remote host. For uploads, set `remote_host`, `files_host` and a separate `token_file` path. The file service then handles previews too.
+- SSH preview uses `ssh -W` with noninteractive authentication and requires forwarding on the remote host. For the legacy upload button, set `remote_host`, `files_host` and a separate `token_file` path. The file service then handles previews too.
 - A named Codex profile uses its own `remote_host`, `remote_port` (443), `remote_ingress_host` and `token_file`. TLS defaults to enabled for named servers. Set `tls` to `true` on the legacy default to enable WSS, HTTPS and TLS tunnels. The certificate must match `remote_host`. Keep plaintext routes on a trusted local transport.
 
 ```bash
@@ -198,6 +208,8 @@ cmux-win cli close <workspace_id>
 
 ## Session restore
 
+If a snapshot is unreadable, the service tries the previous valid `state.backup` and reports recovery in Diagnostics. Only optional scrollback uses DPAPI. Task prompts, commands, notifications, paths and layouts remain local metadata. Keep credentials out of those fields. Restored task and service terminals require manual confirmation.
+
 When `restore_sessions` is enabled, the local proxy correlates successful Codex requests with their originating tab. The CLI sends a temporary per-process identifier to the proxy. Only the configured server token goes upstream. Neither value is saved in workspace state.
 
 - Codex tabs resume their saved thread IDs, even in the same directory. A new tab with no turns reopens empty. Older state files without an ID open the session picker. An ID must still exist on the configured remote.
@@ -234,13 +246,13 @@ If `main` advances, update the PR branch and wait for both [GitHub Actions check
 
 Keep these job names in sync with the required checks in the `main` ruleset. A workflow alone does not prevent merging.
 
-An additional [Windows installer check](.github/workflows/windows-delivery.yml) installs a preview package on a clean Windows x64 runner, exercises the CLI, browser and service restart, and checks data preservation after uninstall. Only protected version tags can trigger the separate signing and release job.
+An additional [Windows installer check](.github/workflows/windows-delivery.yml) installs a preview package on a clean Windows x64 runner, exercises the CLI, browser and service restart, and checks data preservation after uninstall. It also tests WebView2, tray integration, 20 separate Git worktrees with CMD and an upgrade and rollback fixture. Only protected version tags can trigger the separate signing and release job.
 
 ## Known limitations
 
 - Local shells start new processes after a server restart. There is no generic remote PTY daemon yet.
 - A Windows client talking to a Linux remote app-server shows `failed to refresh skills: ... AbsolutePathBuf deserialized without a base path`; this is an upstream Codex remote cross-OS path decoding issue affecting the skills list only. Chat and command execution are unaffected.
-- The built-in browser preview requires the remote app/service to allow framing; if a site sends `X-Frame-Options` or a restrictive CSP, use the external-browser button.
+- If framing is blocked by `X-Frame-Options` or CSP, switch from quick preview to the automation panel or an external browser.
 
 ## License
 
