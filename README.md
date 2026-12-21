@@ -172,7 +172,14 @@ When `restore_sessions` is enabled, the local proxy correlates successful Codex 
 
 ## Tests
 
-With Python 3.11+ and `aiohttp` installed, run `python -m unittest discover -s tests -v`. Tests use a stand-in for the Windows PTY and local WebSocket connections. They need no Codex account.
+Run `python -m unittest discover -s tests -v` with Python 3.11+ and `aiohttp`. On Windows, also install `pywinpty`. No Codex account or remote service is needed.
+
+Pull requests targeting `main` run two GitHub Actions checks, including for documentation changes.
+
+- **cmux-win regression** checks the merge diff, Python compilation, JavaScript syntax and JSON files, then runs the regression suite on Linux.
+- **cmux-win Windows PTY** starts CMD through the application's native terminal interface and verifies a command's output. This test is skipped outside Windows.
+
+Keep these job names in sync with the required checks in the `main` ruleset. A workflow alone does not prevent merging.
 
 ## Known limitations
 

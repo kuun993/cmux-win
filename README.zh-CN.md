@@ -68,7 +68,14 @@ python launch.py
 
 ### 回归测试
 
-安装 Python 3.11+ 和 `aiohttp` 后运行 `python -m unittest discover -s tests -v`。测试模拟 Windows 终端进程，使用本机 WebSocket 连接，无需 Codex 账号。
+使用 Python 3.11+ 和 `aiohttp`，在 Windows 上还需安装 `pywinpty`。运行 `python -m unittest discover -s tests -v`，无需 Codex 账号或远程服务。
+
+所有目标为 `main` 的 PR 都会运行以下两项检查，包括仅修改文档的 PR。
+
+- **cmux-win regression** 在 Linux 上检查合并差异、Python 编译、JavaScript 语法和 JSON 文件，再运行回归测试。
+- **cmux-win Windows PTY** 通过应用的原生终端接口启动 CMD，发送命令并验证输出。非 Windows 环境会跳过此测试。
+
+修改任务名称时需同步更新 `main` 规则集中的必需检查。仅添加工作流无法阻止合并。
 
 ### 已知限制
 
