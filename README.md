@@ -13,6 +13,7 @@ A Windows terminal workspace for local and remote coding agents. Built with a Py
 - **Custom command workspaces**: start an independent workspace running a single command in the selected local shell
 - **Workspace templates**: `templates.json` defines nested split layouts, tabs, terminal types, remote directories and initial commands; save the current workspace as a template from the command palette
 - **Notifications**: Codex OSC 7501 state tracking plus generic OSC 9 / 99 / 777 terminal notifications; `POST /api/notify` and `cmux-win cli notify` for scripts/hooks; notification center, unread badges and browser notifications
+- [Browser automation](docs/browser.md) gives each `cmux browser open` page an isolated context. Use `snapshot`, `click`, `fill`, `eval` and `screenshot` on the same surface across commands. Add `--profile ID` for a forwarded remote page.
 - **Built-in browser**: right-side browser panel; `localhost:<port>` on the remote host is forwarded over a raw TCP tunnel and rendered inline, with refresh and open-in-system-browser
 - **File upload**: drag files into the window or use the upload button to push local files to the remote upload directory; the remote path is inserted into the active terminal
 - **UI**: light/dark themes, command palette (`Ctrl+K`), collapsible sidebar, custom dialogs, frameless window with draggable title area and window controls
@@ -224,7 +225,7 @@ Branch from the latest `main` and open a PR targeting `main`. The [branch rulese
 
 If `main` advances, update the PR branch and wait for both [GitHub Actions checks](.github/workflows/pr-checks.yml) to pass on the latest revision. These checks also run on documentation-only changes.
 
-- **cmux-win regression** checks the merge diff, Python compilation, JavaScript syntax and JSON files, then runs the regression suite on Linux.
+- **cmux-win regression** checks the merge diff, Python compilation, JavaScript syntax and JSON files, then runs the regression suite on Linux, including real Chromium browser actions.
 - **cmux-win Windows PTY** starts CMD through the application's native terminal interface and verifies a command's output. This test is skipped outside Windows.
 
 Keep these job names in sync with the required checks in the `main` ruleset. A workflow alone does not prevent merging.
