@@ -82,6 +82,7 @@ struct Paths {
     data: PathBuf,
     version: String,
     key: Option<String>,
+    manual_only: bool,
     port: u16,
 }
 impl Paths {
@@ -129,6 +130,7 @@ impl Paths {
                 .unwrap_or(env!("CARGO_PKG_VERSION"))
                 .to_string(),
             key: meta["public_key"].as_str().map(String::from),
+            manual_only: meta["manual_only"] != false,
             port,
         })
     }
@@ -284,12 +286,14 @@ async fn main() -> Result<()> {
         "update" => {
             return update::run(
                 &p,
-                args.get(1)
-                    .context("update enable|disable|status|check|install|rollback")?,
+                args.get(1).context(
+                    "update enable|disable|status|check|install|rollback|channel stable|preview",
+                )?,
+                args.get(2).map(String::as_str),
             )
             .await;
         }
-        "auto-update" => return update::run(&p, "auto").await,
+        "auto-update" => return update::run(&p, "auto", None).await,
         "stop" | "--stop" => {
             if client.ready().await {
                 client.post("shutdown", json!({})).await?;
@@ -332,7 +336,7 @@ async fn main() -> Result<()> {
                     )
                     .await?;
             }
-            if p.key.is_some() && p.data.join("auto-update.enabled").exists() {
+            if p.key.is_some() && !p.manual_only && p.data.join("auto-update.enabled").exists() {
                 let _ = p.detach("auto-update");
             }
             p.window()?;

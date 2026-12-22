@@ -43,7 +43,7 @@ See the [runtime guide](docs/runtime.md) for build, testing and rollback instruc
 
 ## Windows installer
 
-See the [Windows x64 guide](docs/delivery.md) for installation, migration, updates and rollback. When a stable build is available, get the installer from [Releases](https://github.com/kuun993/cmux-win/releases). In a new terminal run `cmux-win --version` and `cmux status`. Signed updates are opt-in via `cmux-win update enable`.
+Choose the install folder and an optional desktop shortcut on first install. Rerun setup to update, repair or uninstall. Use **配置 → 版本与更新** to check for updates and select stable or preview builds. Automatic installation is opt-in for signed releases. Test builds require a manual download. See the [Windows x64 guide](docs/delivery.md) and [Releases](https://github.com/kuun993/cmux-win/releases).
 
 ## Run from source
 

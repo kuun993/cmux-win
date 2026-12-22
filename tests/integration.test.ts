@@ -142,3 +142,19 @@ test(
     assert.equal(run('close', '--surface', surface).closed, true);
   }
 );
+
+test('source builds expose update status but cannot change installed update settings', async (t) => {
+  const { url, api, data } = await start(t);
+  const view = await api('update');
+  assert.equal(view.installed, false);
+  assert.ok(view.version);
+  assert.equal(view.automatic, false);
+  await assert.rejects(api('update', {action: 'enable'}), /400/);
+  await assert.rejects(api('update', {action: 'install'}), /400/);
+  const foreign = await fetch(url + '/api/update', {
+    method: 'POST', headers: {origin: 'https://example.org', 'content-type': 'application/json'},
+    body: JSON.stringify({action: 'enable'}),
+  });
+  assert.equal(foreign.status, 403);
+  assert.equal(existsSync(join(data, 'auto-update.enabled')), false);
+});

@@ -10,11 +10,20 @@ export function installerName(version: string): string {
   return `cmux-win-${version}-windows-x64.exe`;
 }
 
+// Keep the numeric Windows directory and file version separate from the
+// release channel. The channel suffix is covered by the signed filename.
+export function releaseVersion(build: string) {
+  const version = build.replace(/-preview$/, '');
+  const filename = installerName(version);
+  const preview = build !== version;
+  return {version, preview, filename: preview ? filename.replace('-windows-', '-preview-windows-') : filename};
+}
+
 export function findInstaller(folder: string): {path: string, version: string} {
   const names = readdirSync(folder).filter(name => /^cmux-win-.*-windows-x64\.exe$/i.test(name));
   if (names.length !== 1) throw new Error('Expected exactly one Windows installer');
-  const version = names[0].split('-')[2];
-  if (installerName(version) !== names[0]) throw new Error('Invalid installer filename');
+  const {version, filename} = releaseVersion(names[0].slice('cmux-win-'.length, -'-windows-x64.exe'.length));
+  if (filename !== names[0]) throw new Error('Invalid installer filename');
   return {version, path: join(folder, names[0])};
 }
 

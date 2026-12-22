@@ -48,6 +48,135 @@ async function repository(data: string) {
   return repo;
 }
 
+const updateStatus = {
+  installed: true, version: '1.0.0', current: '1.0.0', install_dir: 'C:/Program Files/cmux-win',
+  channel: 'stable', automatic: false, manual_only: false, report: '上次结果 <b>测试</b>',
+};
+
+test('settings preserve edits and install only the checked version after confirmation', options, async t => {
+  const { page, errors } = await desktop(t);
+  const status = { ...updateStatus };
+  const calls: unknown[] = [];
+  const available = '1.2.0-preview';
+  await page.route('**/api/update', route => {
+    const req = route.request();
+    if (req.method() === 'GET') return route.fulfill({ json: status });
+    const body = req.postDataJSON();
+    calls.push(body);
+    switch (body.action) {
+      case 'channel': status.channel = body.channel; break;
+      case 'enable': status.automatic = true; break;
+      case 'disable': status.automatic = false; break;
+      case 'check': return route.fulfill({ json: { ...status, available, report: '发现可用更新 ' + available } });
+      case 'install': status.current = '1.2.0'; break;
+    }
+    return route.fulfill({ json: status });
+  });
+
+  await page.click('#btn-config');
+  const field = page.locator('#config-form [data-key=remote_host]');
+  await field.fill('unsaved.example');
+  await page.getByRole('button', { name: '版本与更新' }).click();
+  const updates = page.locator('#config-updates');
+  await updates.getByText(updateStatus.report, { exact: false }).waitFor();
+  assert.equal(await updates.locator('b').count(), 0);
+  assert.match(await updates.innerText(), /C:\/Program Files\/cmux-win/);
+  assert.match(await updates.innerText(), /卸载/);
+  const automatic = updates.getByLabel('自动检查并安装更新');
+  await automatic.click();
+  await updates.getByText('已开启自动更新。').waitFor();
+  assert.ok(await automatic.isChecked());
+  await automatic.click();
+  await updates.getByText('已关闭自动更新。').waitFor();
+  assert.ok(!await automatic.isChecked());
+  await updates.getByLabel('更新通道').selectOption('preview');
+  await updates.getByText(/已切换到预览版/).waitFor();
+  await updates.getByRole('button', { name: '检查更新' }).click();
+  await updates.getByText('发现可用更新 ' + available).waitFor();
+  const install = updates.getByRole('button', { name: '下载并安装' });
+  await install.click();
+  await page.waitForSelector('#dialog-cancel:focus');
+  assert.ok((await page.innerText('#dialog-title')).includes(available));
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#modal-dialog', { state: 'hidden' });
+  assert.deepEqual(calls, [{ action: 'enable' }, { action: 'disable' },
+    { action: 'channel', channel: 'preview' }, { action: 'check' }]);
+  await install.click();
+  await page.click('#dialog-confirm');
+  await updates.getByText(/请先保存工作.*停止服务.*重新打开/).waitFor();
+  assert.equal(calls.length, 5);
+  assert.deepEqual(calls.at(-1), { action: 'install', version: available });
+  assert.deepEqual(await updates.locator('.update-versions strong').allTextContents(), ['1.0.0', '1.2.0']);
+  assert.equal(await install.count(), 0);
+  assert.ok(await updates.getByRole('button', { name: '检查更新' }).isDisabled());
+  await updates.getByRole('button', { name: '返回配置' }).click();
+  assert.equal(await field.inputValue(), 'unsaved.example');
+  assert.deepEqual(errors, []);
+});
+
+test('update settings limit source builds and send test builds to the official releases page', options, async t => {
+  const { page, errors } = await desktop(t);
+  let source = true;
+  let failRead = true;
+  let failCheck = true;
+  const calls: unknown[] = [];
+  await page.route('**/api/update', route => {
+    const req = route.request();
+    if (source) return route.fulfill({ json: { ...updateStatus, installed: false, current: '', install_dir: null } });
+    if (failRead) {
+      failRead = false;
+      return route.fulfill({ status: 503, json: { error: '暂时不可用' } });
+    }
+    const status = { ...updateStatus, manual_only: true, install_dir: 'C:/' + 'a'.repeat(150) };
+    if (req.method() === 'GET') return route.fulfill({ json: status });
+    const body = req.postDataJSON();
+    calls.push(body);
+    if (body.action === 'channel') return route.fulfill({ json: { ...status, channel: body.channel } });
+    if (failCheck) {
+      failCheck = false;
+      return route.fulfill({ status: 400, json: { error: '网络错误 <b>请重试</b>' } });
+    }
+    return route.fulfill({ json: { ...status, channel: 'preview', available: '1.1.0-preview', report: '' } });
+  });
+  await page.click('#btn-config');
+  const entry = page.getByRole('button', { name: '版本与更新' });
+  await entry.click();
+  const updates = page.locator('#config-updates');
+  await updates.getByText(/当前为源码版/).waitFor();
+  const check = updates.getByRole('button', { name: '检查更新' });
+  const automatic = updates.getByLabel('自动检查并安装更新');
+  const channel = updates.getByLabel('更新通道');
+  assert.ok(await check.isDisabled() && await automatic.isDisabled() && await channel.isDisabled());
+  const releases = 'https://github.com/kuun993/cmux-win/releases';
+  assert.equal(await updates.getByRole('link', { name: '官方发布页' }).getAttribute('href'), releases);
+  await page.keyboard.press('Escape');
+  source = false;
+  await entry.click();
+  await updates.getByText(/暂时不可用/).waitFor();
+  assert.equal(await check.count(), 0);
+  await updates.getByRole('button', { name: '重新读取' }).click();
+  await updates.getByText(/临时公钥/).waitFor();
+  assert.ok(await automatic.isDisabled());
+  await channel.selectOption('preview');
+  await updates.getByText(/已切换到预览版/).waitFor();
+  await check.click();
+  await updates.getByRole('alert').filter({ hasText: /网络错误/ }).waitFor();
+  assert.equal(await updates.locator('b').count(), 0);
+  await check.click();
+  await updates.getByText('发现新版本 1.1.0-preview').waitFor();
+  assert.equal(await updates.getByRole('button', { name: '下载并安装' }).count(), 0);
+  await page.setViewportSize({ width: 390, height: 540 });
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    assert.ok(await updates.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  }
+  await page.evaluate('window.cmuxDesktop={api:{open_external:async url=>{window.openedUrl=url;return true}}}');
+  await updates.getByRole('link', { name: '前往发布页手动下载' }).click();
+  assert.equal(await page.evaluate('window.openedUrl'), releases);
+  assert.deepEqual(calls, [{ action: 'channel', channel: 'preview' }, { action: 'check' }, { action: 'check' }]);
+  assert.deepEqual(errors, []);
+});
+
 test('desktop task creation, live feedback, escaped diff and review cancellation through Rust', options, async t => {
   const folder = await mkdtemp(join(tmpdir(), 'cmux-agent-'));
   t.after(() => rm(folder, { force: true, recursive: true }));

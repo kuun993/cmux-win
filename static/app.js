@@ -1322,6 +1322,7 @@ async function openConfigModal() {
     configPayloadData = await api('/api/config');
     renderConfigForm(configPayloadData);
     showConfigMsg('', null);
+    els.modalConfig.classList.remove('show-updates');
     openModal(els.modalConfig);
     if (configPayloadData.restart_required) {
       showConfigMsg(`配置已修改，${configPayloadData.restart_fields.join('、')} 需重启服务后生效。`, 'warn');
@@ -2028,7 +2029,7 @@ function boot() {
     });
   }
   document.addEventListener('keydown', (ev) => {
-    if (document.querySelector('dialog[open], #workspace-tasks:not(.hidden)')) return;
+    if (document.querySelector('dialog[open], #workspace-tasks:not(.hidden), #modal-config.show-updates:not(.hidden)')) return;
     const el = document.activeElement;
     if (!els.modalDialog.classList.contains('hidden')) {
       if (ev.key === 'Escape') closeDialog(null);

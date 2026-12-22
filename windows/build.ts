@@ -5,7 +5,7 @@ import {copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writ
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {parseArgs} from 'node:util';
-import {installerName, rawKey} from './release.ts';
+import {rawKey, releaseVersion} from './release.ts';
 
 const root = resolve(import.meta.dirname, '..');
 const dist = join(root, 'dist');
@@ -18,13 +18,19 @@ function run(command: string, ...args: string[]) {
   execFileSync(command, args, {cwd: root, stdio: 'inherit'});
 }
 
-async function installCompiler(work: string) {
-  const response = await fetch(inno, {signal: AbortSignal.timeout(90_000)});
-  if (!response.ok) throw new Error(`Inno Setup download returned HTTP ${response.status}`);
+async function download(url: string, digest: string, path: string) {
+  const response = await fetch(url, {signal: AbortSignal.timeout(120_000)});
+  if (!response.ok) throw new Error(`Download of ${path} returned HTTP ${response.status}`);
   const data = Buffer.from(await response.arrayBuffer());
-  if (hash('sha256', data) !== innoSha) throw new Error('Unexpected Inno Setup SHA-256');
+  if (hash('sha256', data) !== digest) throw new Error(`Unexpected SHA-256 for ${path}`);
+  writeFileSync(path, data, {flag: 'wx'});
+}
+
+async function installCompiler(work: string) {
   const setup = join(work, 'inno.exe');
-  writeFileSync(setup, data, {flag: 'wx'});
+  await download(inno, innoSha, setup);
+  await download('https://raw.githubusercontent.com/jrsoftware/issrc/is-6_7_4/Files/Languages/Unofficial/ChineseSimplified.isl',
+    '7d544b9bb1d142cfa11f2e5d3cc8abe2e55f8e066c5124e3772675aa236e1278', join(work, 'ChineseSimplified.isl'));
   run(setup, '/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-', '/NORESTART', '/CURRENTUSER', '/PORTABLE=1',
     `/DIR=${join(work, 'inno')}`);
   return join(work, 'inno', 'ISCC.exe');
@@ -72,8 +78,8 @@ function stage(work: string) {
 
 export async function build(tag: string, preview: boolean, testUpgrade: boolean) {
   if (!tag.startsWith('v')) throw new Error('Expected vX.Y.Z');
-  const version = tag.slice(1);
-  installerName(version);
+  const build = tag.slice(1);
+  const {version} = releaseVersion(build);
   if (testUpgrade && (!preview || version === '0.0.0')) {
     throw new Error('--test-upgrade requires --preview and a newer version');
   }
@@ -93,18 +99,23 @@ export async function build(tag: string, preview: boolean, testUpgrade: boolean)
     const compiler = await installCompiler(work);
     const launcherHash = hash('sha256', readFileSync(join(work, 'launcher.exe')));
     const desktopHash = hash('sha256', readFileSync(join(work, 'desktop.exe')));
-    function compile(release: string, folder: string) {
+    function compile(label: string, folder: string) {
+      const {version: release, filename} = releaseVersion(label);
       mkdirSync(folder, {recursive: true});
       writeFileSync(index, stampIndex(html, release));
       writeFileSync(join(work, 'current.txt'), release, 'ascii');
-      writeFileSync(join(app, 'installed.json'), JSON.stringify({version: release, public_key: publicKey}));
-      const filename = installerName(release);
+      writeFileSync(join(app, 'installed.json'), JSON.stringify({version: release, public_key: publicKey, manual_only: preview}));
       run(compiler, '/Qp', `/DStage=${work}`, `/DVersion=${release}`, `/O${folder}`,
         `/DLauncherHash=${launcherHash}`, `/DDesktopHash=${desktopHash}`, `/F${filename.slice(0, -4)}`, join(import.meta.dirname, 'installer.iss'));
       console.log(join(folder, filename));
     }
     if (testUpgrade) compile('0.0.0', join(dist, 'previous'));
-    compile(version, dist);
+    compile(build, dist);
+    if (testUpgrade) {
+      // Exercise a failed runtime check before the installer switches the active version.
+      rmSync(join(app, 'node_modules/playwright-core/cli.js'));
+      compile(build, join(dist, 'broken'));
+    }
   } finally {
     rmSync(work, {recursive: true, force: true, maxRetries: 3});
   }

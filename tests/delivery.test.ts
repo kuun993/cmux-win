@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test, type TestContext} from 'node:test';
 import {build, stampIndex} from '../windows/build.ts';
-import {findInstaller, installerName, rawKey} from '../windows/release.ts';
+import {findInstaller, installerName, rawKey, releaseVersion} from '../windows/release.ts';
 import {signInstaller} from '../windows/sign.ts';
 import {exercise} from '../windows/soak.ts';
 
@@ -61,6 +61,21 @@ test('release uses raw Ed25519 signature over SHA-256 and exact versioned filena
   }
   signature[0] ^= 1;
   assert.ok(!verify(null, checksum, publicKey, signature));
+});
+
+test('signed previews bind their channel to the filename without changing the Windows version', t => {
+  const {dir, name, data, pub, seed, publicKey} = fixture(t);
+  const preview = releaseVersion('1.10.0-preview');
+  assert.equal(preview.filename, 'cmux-win-1.10.0-preview-windows-x64.exe');
+  assert.throws(() => releaseVersion('1.10.0-preview-preview'));
+  rmSync(join(dir, name));
+  writeFileSync(join(dir, preview.filename), data);
+  assert.equal(findInstaller(dir).version, '1.10.0');
+  signInstaller(dir, seed, pub);
+  const manifest = readFileSync(join(dir, 'SHA256SUMS'));
+  const signature = readFileSync(join(dir, 'SHA256SUMS.sig'));
+  assert.ok(verify(null, manifest, publicKey, signature));
+  assert.ok(!verify(null, Buffer.from(manifest.toString().replace('-preview', '')), publicKey, signature));
 });
 
 test('incorrect release key or ambiguous artifact fails before writing either file', t => {
