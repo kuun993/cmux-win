@@ -43,7 +43,7 @@ cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进�
 
 ### Windows 安装包
 
-[Windows x64 安装、升级与发布指南](docs/delivery.zh-CN.md)介绍安装位置、源码迁移和回退方法。正式版发布后可从 [Releases](https://github.com/kuun993/cmux-win/releases) 下载安装包。安装后在新终端执行 `cmux-win --version` 和 `cmux status`。自动更新默认关闭，运行 `cmux-win update enable` 可启用签名校验后的升级。
+首次安装可选目录和桌面快捷方式，重新运行安装包可升级、修复或卸载。在 **配置 → 版本与更新** 查看版本、检查更新或切换稳定版与预览版。正式签名包可开启自动安装，临时密钥测试包需手动下载。详见 [Windows 安装与迁移指南](docs/delivery.zh-CN.md) 和 [发布页](https://github.com/kuun993/cmux-win/releases)。
 
 ### 从源码运行
 

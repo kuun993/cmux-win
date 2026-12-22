@@ -2,10 +2,11 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
-import {appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync} from 'node:fs';
+import {appendFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
 import {createConnection, createServer} from 'node:net';
 import {join, resolve} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
+import {checkInstalled, checkUninstalled, setup} from './maintenance-smoke.ts';
 import {findInstaller, installerName, rawKey} from './release.ts';
 import {exercise} from './soak.ts';
 
@@ -51,78 +52,129 @@ function processExited(pid: number) {
   }
 }
 
-async function waitFor(condition: () => boolean | Promise<boolean>) {
+async function waitFor(condition: () => boolean | Promise<boolean>, description = 'the installed service') {
   const deadline = performance.now() + 30_000;
   while (performance.now() < deadline) {
     if (await condition()) return;
     await sleep(200);
   }
-  throw new Error('Timed out waiting for the installed service');
-}
-
-function registry() {
-  const result = execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', String.raw`
-    $ErrorActionPreference = 'Stop'
-    $user = [Microsoft.Win32.Registry]::CurrentUser
-    $record = @{path = $user.OpenSubKey('Environment').GetValue('Path', '')}
-    foreach ($prefix in @('', 'Background\')) {
-      $key = $user.OpenSubKey('Software\Classes\Directory\' + $prefix + 'shell\cmux-win\command')
-      if ($key) { $record['menu' + $prefix] = $key.GetValue('') }
-    }
-    $record | ConvertTo-Json -Compress
-  `], {encoding: 'utf8', timeout: 15_000});
-  const values: Record<string, string> = JSON.parse(result);
-  return {path: values.path.toLowerCase().split(';'), values};
+  throw new Error('Timed out waiting for ' + description);
 }
 
 async function main() {
-  const {LOCALAPPDATA: local, APPDATA: roaming} = process.env;
-  assert.ok(process.platform === 'win32' && process.env.GITHUB_ACTIONS === 'true' && local && roaming,
+  const {LOCALAPPDATA: local, APPDATA: roaming, GITHUB_EVENT_NAME: event} = process.env;
+  assert.ok(process.platform === 'win32' && process.env.GITHUB_ACTIONS === 'true' && local && roaming &&
+    (event === 'push' || event === 'pull_request' || event === 'merge_group'),
     'Use a fresh Windows GitHub Actions runner');
-  const install = join(local, 'Programs', 'cmux-win');
+  const disposable = event !== 'push';
+  const standard = join(local, 'Programs', 'cmux-win');
+  const install = disposable ? join(local, 'Programs', 'cmux 安装测试') : standard;
+  const other = join(local, 'Programs', 'cmux other');
   const data = join(local, 'cmux-win');
-  assert.ok(!existsSync(install) && !existsSync(data), 'Existing installation or data directory');
+  for (const dir of [standard, install, other, data]) {
+    assert.ok(!existsSync(dir), `Existing directory: ${dir}`);
+  }
+  checkUninstalled(install, []);
   const {path: installer, version} = findInstaller(resolve('dist'));
   const bin = join(install, 'bin');
   const app = join(install, version);
-  const shortcut = join(roaming, 'Microsoft/Windows/Start Menu/Programs/cmux-win.lnk');
   const [port, proxyPort] = await freePorts();
+  const endpoint = `http://127.0.0.1:${port}`;
   const config = JSON.stringify({port, proxy_port: proxyPort, shell_profile: 'cmd'});
   const templates = '{"templates":[]}';
   const state = join(data, 'state.json');
+  const ready = join(data, 'server.ready');
+  const flag = join(data, 'auto-update.enabled');
   mkdirSync(data);
   writeFileSync(join(data, 'config.json'), config);
   writeFileSync(join(data, 'templates.json'), templates);
   writeFileSync(state, '{"workspaces":[]}');
 
-  function call(command: string, ...args: string[]) {
-    return execFileSync(join(bin, command + '.exe'), args, {
+  function assertData(expectedState: string) {
+    assert.equal(read(join(data, 'config.json')), config);
+    assert.equal(read(join(data, 'templates.json')), templates);
+    assert.equal(read(state), expectedState);
+  }
+  function cli(dir: string, command: string, ...args: string[]) {
+    return execFileSync(join(dir, 'bin', command + '.exe'), args, {
       cwd: local, encoding: 'utf8', timeout: 45_000, env: {...process.env, CMUX_WIN_NO_OPEN: '1'},
     }).trim();
   }
-  const options = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-', '/NORESTART'];
-  const previous = resolve('dist/previous', installerName('0.0.0'));
-  if (existsSync(previous)) {
-    execFileSync(previous, options, {timeout: 180_000});
+  function rejectUpdate(action: string) {
+    const result = spawnSync(join(bin, 'cmux-win.exe'), ['update', action], {
+      cwd: local, encoding: 'utf8', timeout: 40_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    return result.stderr;
+  }
+  async function uninstall(dir: string, versions: string[]) {
+    const before = read(state);
+    const exe = join(dir, 'unins000.exe');
+    setup(exe);
+    // Inno's second process removes the executable after its parent exits.
+    await waitFor(() => !existsSync(exe), 'uninstaller cleanup');
+    checkUninstalled(dir, versions);
+    assertData(before);
+  }
+  const call = cli.bind(null, install);
+  if (disposable) {
+    // The actual Python release uses a different launcher and update key.
+    const legacy = resolve('dist/legacy', installerName('0.0.1'));
+    const previous = resolve('dist/previous', installerName('0.0.0'));
+    const broken = resolve('dist/broken', installerName(version));
+    for (const file of [legacy, previous, broken]) assert.ok(statSync(file).isFile(), file);
+    setup(legacy);
+    assert.equal(cli(standard, 'cmux-win', '--version'), '0.0.1');
+    const note = {id: 'upgrade', title: '来自 0.0.1'};
+    const saved = JSON.stringify({workspaces: [], notifications: [note]});
+    writeFileSync(state, saved);
+    assert.ok(!existsSync(ready) && await stopped(port));
+    setup(installer);
+    checkInstalled(standard, version, false);
+    assert.equal(read(join(standard, 'bin', 'previous.txt')).trim(), '0.0.1');
+    assertData(saved);
+    cli(standard, 'cmux-win');
+    const pid = Number(read(ready));
+    try {
+      assert.equal(JSON.parse(cli(standard, 'cmux', 'status')).version, version);
+      const response = await fetch(endpoint + '/api/state', {signal: AbortSignal.timeout(10_000)});
+      assert.ok(response.ok);
+      assert.deepEqual((await response.json() as {notifications: unknown[]}).notifications, [note]);
+    } finally {
+      cli(standard, 'cmux-win', 'stop');
+    }
+    await waitFor(() => processExited(pid) && stopped(port));
+    await uninstall(standard, ['0.0.1', version]);
+    console.log('Upgraded the published 0.0.1 installation and restored its saved notification');
+
+    writeFileSync(state, '{"workspaces":[]}');
+    setup(previous, [`/DIR=${install}`, '/TASKS=desktopicon']);
+    checkInstalled(install, '0.0.0', true);
     assert.equal(call('cmux-win', '--version'), '0.0.0');
+    setup(broken, [], 'refusal');
+    checkInstalled(install, '0.0.0', true);
+    assert.equal(call('cmux-win', '--version'), '0.0.0');
+    assertData('{"workspaces":[]}');
     // A pre-migration launcher must be replaced even though it already exists.
     writeFileSync(join(bin, 'cmux.exe'), 'stale launcher');
   }
-  const log = installer + '.log';
-  try {
-    execFileSync(installer, [...options, `/LOG=${log}`], {timeout: 180_000});
-  } catch (error) {
-    if (existsSync(log)) console.error(read(log).slice(-3000));
-    throw error;
-  }
-  const registered = registry();
-  assert.ok(registered.path.includes(bin.toLowerCase()));
-  for (const [prefix, folder] of [['', '%1'], ['Background\\', '%V']]) {
-    assert.equal(registered.values['menu' + prefix], `"${join(bin, 'cmux-desktop.exe')}" --folder "${folder}\\."`);
-  }
-  assert.ok(existsSync(join(bin, 'cmux-desktop.exe')) && existsSync(shortcut));
-  assert.equal(read(state), '{"workspaces":[]}');
-  assert.equal(read(join(data, 'templates.json')), templates);
+
+  setup(installer);
+  checkInstalled(install, version, disposable);
+  assert.match(call('cmux', '--help'), /cmux status/);
+  assertData('{"workspaces":[]}');
+  setup(installer, [`/DIR=${other}`], 'refusal');
+  assert.ok(!existsSync(other));
+  const panels = join(app, 'static/build/panels.js');
+  const originalPanels = readFileSync(panels);
+  unlinkSync(panels);
+  setup(installer);
+  assert.deepEqual(readFileSync(panels), originalPanels);
+  checkInstalled(install, version, disposable);
+  if (disposable) assert.equal(read(join(bin, 'previous.txt')).trim(), '0.0.0');
+  assertData('{"workspaces":[]}');
+  console.log('Same-version repair restored the missing application file in place');
   for (const file of ['cmux-win.exe', 'cmux-desktop-host.exe', 'cmux-pty.exe', 'node.exe', 'node-LICENSE.txt',
     'worker.mjs', 'node_modules/playwright-core/cli.js', 'static/build/runtime.js', 'static/build/panels.js',
     'static/build/licenses.txt']) {
@@ -132,13 +184,28 @@ async function main() {
   const meta = JSON.parse(read(join(app, 'installed.json')));
   assert.equal(meta.version, version);
   rawKey(meta.public_key);
+  assert.equal(meta.manual_only, disposable);
   assert.equal(call('cmux-win', '--version'), version);
   assert.match(call('cmux-win', 'update', 'status'), /automatic updates: off/);
-  assert.match(call('cmux-win', 'update', 'enable'), /automatic updates: on/);
+  if (disposable) {
+    for (const action of ['enable', 'install']) {
+      assert.match(rejectUpdate(action), /手动安装/);
+      assert.ok(!existsSync(flag));
+    }
+  } else {
+    assert.match(call('cmux-win', 'update', 'enable'), /automatic updates: on/);
+  }
   assert.match(call('cmux-win', 'update', 'disable'), /automatic updates: off/);
 
-  const endpoint = `http://127.0.0.1:${port}`;
-  const ready = join(data, 'server.ready');
+  async function checkUpdate(channel: string) {
+    const response = await fetch(endpoint + '/api/update', {signal: AbortSignal.timeout(10_000)});
+    assert.ok(response.ok);
+    const info = await response.json() as Record<string, unknown>;
+    assert.partialDeepStrictEqual(info, {
+      installed: true, version, current: version, channel, automatic: false, manual_only: disposable, install_dir: install,
+    });
+    assert.equal(typeof info.report, 'string');
+  }
   const start = performance.now();
   call('cmux-win');
   const cold = Math.round(performance.now() - start);
@@ -148,6 +215,18 @@ async function main() {
     const pid = read(ready);
     const status = JSON.parse(call('cmux', 'status'));
     assert.ok(status.ready && status.version === version && status.port === port);
+    setup(join(install, 'unins000.exe'), [], 'refusal');
+    assert.equal(read(ready), pid);
+    checkInstalled(install, version, disposable);
+    await checkUpdate('stable');
+    call('cmux-win', 'update', 'channel', 'preview');
+    await checkUpdate('preview');
+    const change = await fetch(endpoint + '/api/update', {
+      method: 'POST', body: JSON.stringify({action: 'channel', channel: 'stable'}),
+      headers: {'Content-Type': 'application/json'}, signal: AbortSignal.timeout(10_000),
+    });
+    assert.ok(change.ok, await change.text());
+    await checkUpdate('stable');
     assert.equal(status.pty_backend, 'rust');
     assert.equal(status.config_file, join(data, 'config.json'));
     assert.equal(JSON.parse(call('cmux-win', 'cli', 'status')).version, version);
@@ -203,40 +282,32 @@ async function main() {
     call('cmux-win', 'stop');
   }
   await waitFor(() => processExited(restartedPid) && stopped(port));
-  if (existsSync(previous)) {
+  if (disposable) {
     const before = readFileSync(state);
-    call('cmux-win', 'update', 'enable');
+    // Simulate an opt-in inherited from a previous installation.
+    writeFileSync(flag, '');
+    assert.match(call('cmux-win', 'update', 'status'), /automatic updates: off/);
     // Even an existing, runnable older installation must have the same update key.
     const oldMetadata = join(install, '0.0.0', 'installed.json');
     const original = read(oldMetadata);
     assert.equal(JSON.parse(original).public_key, meta.public_key);
     try {
-      writeFileSync(oldMetadata, JSON.stringify({version: '0.0.0', public_key: '0'.repeat(64)}));
-      const rejected = spawnSync(join(bin, 'cmux-win.exe'), ['update', 'rollback'], {
-        cwd: local, encoding: 'utf8', timeout: 40_000,
-      });
-      assert.ifError(rejected.error);
-      assert.equal(rejected.status, 1);
+      writeFileSync(oldMetadata, JSON.stringify({...JSON.parse(original), public_key: '0'.repeat(64)}));
+      rejectUpdate('rollback');
       assert.equal(call('cmux-win', '--version'), version);
-      assert.match(call('cmux-win', 'update', 'status'), /automatic updates: on/);
+      assert.ok(existsSync(flag));
     } finally {
       writeFileSync(oldMetadata, original);
     }
     assert.match(call('cmux-win', 'update', 'rollback'), /Selected 0\.0\.0/);
     assert.equal(call('cmux-win', '--version'), '0.0.0');
     assert.match(call('cmux-win', 'update', 'status'), /automatic updates: off/);
+    assert.ok(!existsSync(flag));
     assert.deepEqual(readFileSync(state), before);
     console.log('In-place upgrade and rollback preserved workspaces');
   }
 
-  execFileSync(join(install, 'unins000.exe'), options, {timeout: 120_000});
-  const unregistered = registry();
-  assert.ok(!unregistered.path.includes(bin.toLowerCase()));
-  assert.ok(!Object.keys(unregistered.values).some(name => name.startsWith('menu')));
-  assert.ok(!existsSync(shortcut));
-  assert.equal(read(join(data, 'config.json')), config);
-  assert.equal(read(join(data, 'templates.json')), templates);
-  assert.ok(existsSync(state));
+  await uninstall(install, disposable ? ['0.0.0', version] : [version]);
   console.log('Windows installer, service, CLI, restart and uninstall passed for', version);
 }
 

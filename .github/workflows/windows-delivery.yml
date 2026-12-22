@@ -6,7 +6,7 @@ on:
   merge_group:
     branches: [main]
   push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-preview']
 
 permissions:
   contents: read
@@ -30,7 +30,17 @@ jobs:
         run: node --test tests/delivery.test.ts
       - name: Build preview using a disposable update key
         if: github.event_name != 'push'
-        run: node windows/build.ts v0.0.2 --preview --test-upgrade
+        run: node windows/build.ts v0.0.3 --preview --test-upgrade
+      - name: Verify the actual 0.0.1 installer for the migration test
+        if: github.event_name != 'push'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist/legacy | Out-Null
+          $file = 'cmux-win-0.0.1-windows-x64.exe'
+          Invoke-WebRequest "https://github.com/kuun993/cmux-win/releases/download/v0.0.1-preview.1/$file" -OutFile "dist/legacy/$file"
+          if ((Get-FileHash "dist/legacy/$file").Hash -ne '9286eafb855d043175baba026a900b8f962776b5c238ab0d35470ad6435d932b') {
+            throw 'Unexpected legacy installer SHA-256'
+          }
       - name: Build tagged version with the release public key
         if: github.event_name == 'push'
         env:
@@ -49,7 +59,7 @@ jobs:
           retention-days: 7
 
   publish:
-    name: Sign and publish stable release
+    name: Sign and publish protected release
     needs: package
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'kuun993/cmux-win'
     permissions:
@@ -84,4 +94,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $installer = "dist/cmux-win-$($env:GITHUB_REF_NAME.Substring(1))-windows-x64.exe"
-          gh release create "$env:GITHUB_REF_NAME" --verify-tag --generate-notes "$installer" dist/SHA256SUMS dist/SHA256SUMS.sig
+          $flags = @('--verify-tag', '--generate-notes')
+          if ($env:GITHUB_REF_NAME.EndsWith('-preview')) { $flags += '--prerelease' }
+          gh release create "$env:GITHUB_REF_NAME" @flags "$installer" dist/SHA256SUMS dist/SHA256SUMS.sig

@@ -114,6 +114,17 @@ interface Doctor {
 interface Resources {
   total: number; alive: number; reconnecting: number; forwards: number; memory?: number; buffers: number;
 }
+export interface UpdateStatus {
+  installed: boolean;
+  version: string;
+  current: string;
+  install_dir: string | null;
+  channel: 'stable' | 'preview';
+  automatic: boolean;
+  manual_only: boolean;
+  report: string;
+  available?: string;
+}
 type Responses = {
   '/api/state': Snapshot;
   '/api/workspaces': {workspace: Workspace; terminal: TerminalInfo};
@@ -121,6 +132,7 @@ type Responses = {
   '/api/doctor/ssh': Record<string, boolean>;
   '/api/resources': Resources;
   '/api/config': {ok: boolean};
+  '/api/update': UpdateStatus;
 };
 interface Options { method?: 'GET' | 'POST' | 'DELETE'; body?: unknown; signal?: AbortSignal }
 

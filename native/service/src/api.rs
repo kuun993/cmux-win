@@ -152,6 +152,20 @@ async fn handle(
     ensure!(body.is_object(), "需要 JSON 对象");
     let v = match (method, parts.as_slice()) {
         ("GET", ["ready"]) => json!({"app":"cmux-win","version":app.paths.version}),
+        ("GET", ["update"]) => update::status(&app.paths),
+        ("POST", ["update"]) => {
+            ensure!(
+                headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(';').next())
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json")),
+                "需要 application/json"
+            );
+            let paths = app.paths.clone();
+            // Keep the installer and its exclusive lock alive if the UI closes.
+            tokio::spawn(async move { update::request(&paths, &body).await }).await??
+        }
         ("GET", ["status"]) => {
             let mut v = app.remote.status().await;
             let b = app.book.lock().await;

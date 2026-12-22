@@ -203,8 +203,11 @@
   </div>
 
   <div class="modal-backdrop hidden" id="modal-config">
-    <div class="modal wide">
-      <div class="modal-title">默认服务器与本机设置</div>
+    <div class="modal wide" id="config-main">
+      <div class="config-heading">
+        <div class="modal-title">默认服务器与本机设置</div>
+        <div id="update-entry"></div>
+      </div>
       <div class="modal-desc">本机端口修改后需重启服务。在侧栏的「管理服务器」中添加其他连接。</div>
       <div id="config-form" class="config-form"></div>
       <div id="config-msg" class="config-msg hidden"></div>
@@ -215,6 +218,7 @@
         <button class="btn primary" id="config-save">保存配置</button>
       </div>
     </div>
+    <section id="config-updates" class="modal wide" role="dialog" aria-modal="true" aria-labelledby="update-title"></section>
   </div>
 
   <div class="modal-backdrop hidden" id="modal-profiles" role="dialog" aria-modal="true" aria-labelledby="profiles-title">
