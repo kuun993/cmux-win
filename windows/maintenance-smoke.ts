@@ -29,6 +29,27 @@ export function launchStartShortcut() {
   `], {stdio: 'ignore', timeout: 20_000});
 }
 
+// The desktop shim launches a second process which polls /api/ready. The
+// service writes server.ready *before* that process observes the response.
+// Keep it running until the launcher has seen readiness and exited normally.
+export function waitForLauncher(app: string, servicePid: number) {
+  assert.ok(Number.isSafeInteger(servicePid) && servicePid > 0);
+  execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', String.raw`
+    $ErrorActionPreference = 'Stop'
+    $instances = @(Get-Process -Name cmux-win -ErrorAction SilentlyContinue |
+      Where-Object { $_.Path -eq $env:CMUX_TEST_BINARY })
+    if ([int]$env:CMUX_TEST_PID -notin $instances.Id) { throw 'The shortcut service exited prematurely' }
+    foreach ($instance in $instances) {
+      if ($instance.Id -ne [int]$env:CMUX_TEST_PID -and !$instance.WaitForExit(15000)) {
+        throw "The shortcut launcher is still running (PID $($instance.Id))"
+      }
+    }
+  `], {
+    timeout: 25_000,
+    env: {...process.env, CMUX_TEST_BINARY: join(app, 'cmux-win.exe'), CMUX_TEST_PID: String(servicePid)},
+  });
+}
+
 // Read the targets without invoking any shortcut or registry command.
 function registration() {
   const result = execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', String.raw`

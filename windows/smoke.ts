@@ -6,7 +6,7 @@ import {appendFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSyn
 import {createConnection, createServer} from 'node:net';
 import {join, resolve} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {checkInstalled, checkUninstalled, launchStartShortcut, setup} from './maintenance-smoke.ts';
+import {checkInstalled, checkUninstalled, launchStartShortcut, setup, waitForLauncher} from './maintenance-smoke.ts';
 import {findInstaller, installerName, rawKey} from './release.ts';
 import {exercise} from './soak.ts';
 
@@ -288,6 +288,7 @@ async function main() {
     await waitFor(() => existsSync(ready), 'Start menu shortcut');
     const launched = Number(read(ready));
     try {
+      waitForLauncher(app, launched);
       assert.equal(JSON.parse(call('cmux', 'status')).version, version);
       console.log('Started the service through the Start menu shortcut in a Unicode path');
     } finally {
