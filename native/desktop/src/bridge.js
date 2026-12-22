@@ -16,7 +16,7 @@
     notify: (title, message) => call('notify', {title, message}),
     close: () => call('close'),
   });
-  Object.defineProperty(window, 'pywebview', {value: Object.freeze({api})});
+  Object.defineProperty(window, 'cmuxDesktop', {value: Object.freeze({api})});
 
   // app.js otherwise requests a second, browser-level notification channel.
   Object.defineProperty(window, 'Notification', {value: undefined});
@@ -26,7 +26,7 @@
   }, {once: true});
   document.addEventListener('mousedown', event => {
     if (event.isTrusted && event.button === 0 && event.detail === 1 &&
-        event.target.closest('.pywebview-drag-region') &&
+        event.target.closest('.cmux-drag-region') &&
         !event.target.closest('button, a, input, select, textarea')) {
       call('drag').catch(() => {});
     }
@@ -41,7 +41,7 @@
       if (!window.studio || !project?.offsetWidth || !project.offsetHeight ||
           document.getElementById('win-controls') ||
           !frame?.hasAttribute('sandbox') || frame.sandbox.contains('allow-same-origin') ||
-          typeof window.pywebview.api.choose_directory !== 'function' ||
+          typeof window.cmuxDesktop.api.choose_directory !== 'function' ||
           typeof (await api.is_maximized()).maximized !== 'boolean') {
         throw new Error('Workbench or desktop bridge unavailable');
       }

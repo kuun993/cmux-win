@@ -25,8 +25,8 @@ export class TerminalView {
     });
     this.fitAddon = new FitAddon.FitAddon();
     this.term.loadAddon(this.fitAddon);
-    const desktop = window as Window & {pywebview?: {api?: {open_external(url: string): Promise<unknown>}}};
-    const openLink = desktop.pywebview?.api?.open_external;
+    const desktop = window as Window & {cmuxDesktop?: {api?: {open_external(url: string): Promise<unknown>}}};
+    const openLink = desktop.cmuxDesktop?.api?.open_external;
     this.term.loadAddon(new WebLinksAddon.WebLinksAddon(openLink ? (_event, uri) => {
       if (/^https?:\/\//i.test(uri)) void openLink(uri);
     } : undefined));

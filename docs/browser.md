@@ -6,19 +6,14 @@ Run `cmux browser` from a **Windows terminal on the machine running cmux-win**. 
 
 ## Setup
 
-Start cmux-win first. The Windows package includes Playwright and tries the installed Microsoft Edge first. If Edge is unavailable, install Chromium once under the same Windows account. For the default installation, use PowerShell.
+Start cmux-win first. The Windows package bundles Node.js 24 and `playwright-core`. Browser automation tries the installed Microsoft Edge first. If you need Chromium, install it under the Windows account that runs the service. For the default installation, run these commands in PowerShell.
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\cmux-win\$(cmux-win --version)\python.exe" -m playwright install chromium
+$app = "$env:LOCALAPPDATA\Programs\cmux-win\$(cmux-win --version)"
+& "$app\node.exe" "$app\node_modules\playwright-core\cli.js" install chromium
 ```
 
-For a source checkout, install the [regular dependencies](../README.md) and run the following commands with the Python interpreter that starts the service. Replace `cmux` in the examples with `python cli.py` or `python launch.py cli`.
-
-```powershell
-python -m pip install playwright==1.66.1
-python -m playwright install chromium  # optional on Windows with Edge
-python launch.py
-```
+For a source checkout, follow the [source build instructions](../README.md#run-from-source). Install Chromium with `node node_modules/playwright-core/cli.js install chromium` if Edge is unavailable. With the service running, use `npm --silent start -- cli browser` in place of `cmux browser` in the examples below.
 
 ## Watch and take over
 
@@ -70,4 +65,4 @@ cmux browser goto --profile demo http://localhost:5173/details
 
 The CLI asks `/api/port-forward` for a local port and keeps the path, query and fragment. The server needs a working file-service tunnel or SSH forwarding setup. Same-origin HTTP and WebSocket requests traverse this port. An absolute URL pointing to another port needs its own forwarding setup. HTTPS still requires a valid certificate for the rewritten hostname. The resulting `127.0.0.1` URL only works on the local machine.
 
-To run the optional real-browser regression in a source checkout, set `$env:CMUX_WIN_BROWSER_TEST = '1'` in PowerShell and run `python -m unittest -v tests.test_browser`. It checks cross-process commands, the visible panel, takeover, resume and stop using a temporary local page and a simulated port allocation response. Check real SSH connections and Windows WebView2 separately on the target machine.
+For local browser regression tests, build the service and UI, then run `node node_modules/playwright-core/cli.js install --only-shell chromium`. In PowerShell set `$env:CMUX_BROWSER_TEST = '1'` and run `npm run test:integration`. Test real SSH connections and Windows WebView2 separately on the target machine.

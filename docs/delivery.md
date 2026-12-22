@@ -4,9 +4,9 @@ English | [简体中文](delivery.zh-CN.md)
 
 ## Install
 
-Download `cmux-win-X.Y.Z-windows-x64.exe` from the [project releases](https://github.com/kuun993/cmux-win/releases). Compare the result of `Get-FileHash .\cmux-win-X.Y.Z-windows-x64.exe -Algorithm SHA256` with `SHA256SUMS`. For a first installation, obtain the installer from a trusted release. Check the publisher in Windows file properties. Stable builds require an Authenticode signature and timestamp. PR previews are unsigned.
+When a stable version is available, download `cmux-win-X.Y.Z-windows-x64.exe` from the [project releases](https://github.com/kuun993/cmux-win/releases). Compare the result of `Get-FileHash .\cmux-win-X.Y.Z-windows-x64.exe -Algorithm SHA256` with `SHA256SUMS`. For a first installation, obtain the installer from a trusted release. Check the publisher in Windows file properties. Stable builds require an Authenticode signature and timestamp. PR previews are unsigned.
 
-Run the installer as the current user on Windows 10 1809+ or Windows 11 x64. It includes the Tauri desktop, Rust terminal helper, compiled TypeScript and React assets, CPython, pywinpty, pywebview, Playwright and its driver, the static UI and both CLI commands. Use WebView2 or Edge for the window. The browser, Codex CLI and optional shells are separate prerequisites for their respective features.
+Run the installer as the current user on Windows 10 1809+ or Windows 11 x64. The package includes the Rust service, CLI, ConPTY helper and Tauri host, along with the UI, Node.js 24, `playwright-core` and a compiled TypeScript worker for tasks, files and browser automation. Use WebView2 or Edge for the window. The browser, Codex CLI and optional shells are separate prerequisites for their respective features.
 
 Open **cmux-win** from Start. In a **new terminal** try the following.
 
@@ -21,7 +21,7 @@ cmux browser --help
 
 - Installed files live in `%LOCALAPPDATA%\Programs\cmux-win\<version>`. The installer adds the sibling `bin` directory to the user PATH.
 - Settings, workspaces, templates and logs live in `%LOCALAPPDATA%\cmux-win`. Updating and uninstalling preserve this directory. The configured token file stays in its original location.
-- A source checkout still uses its own directory. To migrate, stop the source service and copy your chosen `config.json`, `state.json` and `templates.json` into the data directory before first launch. Review paths and avoid running both copies on the same port.
+- A source checkout uses its own directory unless you set `CMUX_WIN_DATA_DIR`. To migrate, save your work and stop the source service with `npm start -- stop`. Back up both data directories. Before the first installed launch, copy the desired settings, templates and workspace files. Keep `state.json`, `state.backup` and `state.history.sqlite3` together for saved scrollback. The original Windows user must decrypt that history. Review any local paths and task records before reuse.
 
 ## Updates
 
@@ -37,25 +37,26 @@ Automatic updates are **off by default**. Only installed copies support these co
 
 The updater checks the public stable release of `kuun993/cmux-win`. It verifies the Ed25519 signature of `SHA256SUMS` using the embedded key, then checks the exact versioned filename and the downloaded SHA-256 digest. It skips drafts, previews, the current version and downgrades. Network or verification failures leave the running copy untouched. See `update.log` in the data directory.
 
-Setup installs into a separate version directory and checks the new runtime before switching the launchers. It never requests a forced shutdown or reboot. Existing windows and servers keep running. When convenient, close windows, save work, run `cmux-win stop` and open the app again. Compare `cmux-win --version` with `cmux status` to distinguish installed and running versions. To roll back, back up the data directory, run `cmux-win update rollback`, then stop and reopen the app. This disables automatic updates and selects the previous installed version with the same update key. Data files remain unchanged. If no version is available, reinstall a trusted earlier release. Old versions remain on disk until uninstall.
+Setup installs into a separate version directory and checks the new runtime before switching launchers. Running windows and services keep using the old version until restarted. Compare `cmux-win --version` and `cmux status` to see the installed and running versions. Save your work, close the windows, run `cmux-win stop` and reopen the app.
+
+**Rollback** requires a complete, earlier native installation with the same update public key. Back up the entire data directory first. Run `cmux-win update rollback`, then stop and reopen the app. This switches the launcher and disables automatic updates. It leaves user data at its current version. For older installation layouts or an unavailable previous version, reinstall a trusted earlier package and use a matching backup. Older readers may skip history stored in SQLite.
 
 ## Windows checks
 
 Open a folder from Explorer or run `cmux-win --folder "D:\Source Code"`. Check `cmux doctor` and `cmux resources`. Installer CI checks the WebView2 home screen, tray and hotkey. It also rehearses upgrade and rollback using two versions built from the same source with a shared disposable key.
 
-CI runs one round of CMD checks across 20 temporary Git worktrees. For an extended test, run `python windows/soak.py --port 18791 --count 20 --hours 72` against an empty disposable Windows instance with Git installed. Adjust the port as needed. The script checks isolation every minute, reports service memory and activation API p95, and removes its temporary trees. Archived test records remain in the data directory. This uses manual tasks without paid models. API timing excludes UI rendering.
+CI runs one round of CMD checks across 20 temporary Git worktrees. For an extended test, run `node windows/soak.ts --port 18791 --count 20 --hours 72` against an empty disposable Windows instance with Git installed. Adjust the port as needed. The script checks isolation every minute, reports service memory and activation API p95, and removes its temporary trees. Archived test records remain in the data directory. This uses manual tasks without paid models. API timing excludes UI rendering.
 
 ## Build and release
 
-From a clean Windows x64 checkout with Git, Node.js 24, stable Rust MSVC, Visual C++ build tools, the Windows SDK, CPython 3.13 x64, pip and the .NET Framework 4.x compiler, build a test installer with a disposable update key.
+Use a clean Windows x64 checkout with Git, Node.js 24 x64, stable Rust MSVC, Visual C++ Build Tools and the Windows SDK. These commands build two unsigned previews with a shared disposable key for upgrade and rollback tests.
 
 ```powershell
-python -m pip install --require-hashes --only-binary=":all:" -r windows/build-requirements.txt -r windows/sign-requirements.txt
-python -m unittest discover -s tests -p test_delivery.py -v
-python -m windows.build v0.0.0 --preview
+node --test tests/delivery.test.ts
+node windows/build.ts v0.0.2 --preview --test-upgrade
 ```
 
-The builder uses the npm and Cargo lockfiles to build the UI and both native programs. It downloads hash-pinned CPython and portable Inno Setup and verifies dependency hashes. Output goes to `dist`. The [Windows workflow](../.github/workflows/windows-delivery.yml) builds on PRs and merge groups, installs silently on a fresh runner and tests startup without a visible window, both CLI entry points, browser navigation and snapshot, static files, service restart, uninstall and data preservation. Preview packages cannot authenticate production updates.
+The builder uses npm and Cargo lockfiles to build the UI, worker, service, desktop, PTY and launchers. It verifies the portable Inno Setup download against a pinned SHA-256 digest. The new installer is in `dist` and the earlier test package is in `dist/previous`. These builds are test fixtures. The [Windows workflow](../.github/workflows/windows-delivery.yml) builds on PRs and merge groups, installs silently on a fresh runner and tests startup without a visible window, both CLI entry points, browser navigation and snapshot, static files, service restart, uninstall and data preservation. Preview packages cannot authenticate production updates.
 
 Before the first authorized release, maintainers must configure the following.
 

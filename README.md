@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A Windows workspace for local, WSL and SSH terminals, Git worktrees and coding agents. The installer pairs Tauri 2 and WebView2 with a Rust ConPTY helper. Closing the window leaves the Python workspace service and its terminals running.
+A Windows workspace for local, WSL and SSH terminals, Git worktrees and coding agents. The installer pairs Tauri 2 and WebView2 with a Rust ConPTY helper. Closing the window leaves the Rust workspace service and its terminals running.
 
 ## Work on Windows
 
@@ -16,10 +16,11 @@ Open a folder from Explorer, choose a WSL distribution, connect to an SSH host o
 
 | Component | Implementation | Compatibility |
 |---|---|---|
-| Desktop | Tauri 2 with native frame, notifications, tray and global shortcut | Set `CMUX_WIN_WINDOW=webview` for pywebview or `edge` for Edge |
-| Terminal | Rust ConPTY helper per terminal with TypeScript and xterm.js | Set `CMUX_WIN_PTY=winpty` to use pywinpty |
+| Desktop | Tauri 2 with native frame, notifications, tray and global shortcut | Edge opens the workspace if the desktop host is unavailable. Set `CMUX_WIN_WINDOW=edge` to select Edge directly |
+| Terminal | Rust ConPTY helper per terminal with TypeScript and xterm.js | Build `native/pty` with the service when running from source |
 | UI | TypeScript workspace layout, transport, onboarding and diagnostics. React task panel | File, browser and some workspace controls still use JavaScript |
-| Service | Python for HTTP, WebSocket, SSH forwarding, tasks and Playwright | Existing CLI and service endpoints remain available |
+| Service | Rust CLI, HTTP and WebSocket APIs, SSH forwarding and Codex proxy | Existing profiles, layouts and CLI entry points remain available |
+| Worker | TypeScript handles tasks, file operations and browser automation on demand | The Windows package bundles Node.js 24 and `playwright-core` |
 | Storage | JSON workspaces and tasks, optional encrypted scrollback in SQLite | Reads legacy inline history. Back up the data directory before downgrading |
 
 See the [runtime guide](docs/runtime.md) for build, testing and rollback instructions.
@@ -36,7 +37,7 @@ See the [runtime guide](docs/runtime.md) for build, testing and rollback instruc
 - [Browser automation](docs/browser.md) gives each `cmux browser open` page an isolated context. Use `snapshot`, `click`, `fill`, `eval` and `screenshot` on the same surface across commands. Add `--profile ID` for a forwarded remote page.
 - **Built-in browser**: right-side browser panel; `localhost:<port>` on the remote host is forwarded over a raw TCP tunnel and rendered inline, with refresh and open-in-system-browser
 - **File upload**: drag files into the window or use the upload button to push local files to the remote upload directory; the remote path is inserted into the active terminal
-- **UI**: light/dark themes, command palette (`Ctrl+K`), collapsible sidebar, custom dialogs, frameless window with draggable title area and window controls
+- **UI**: light/dark themes, command palette (`Ctrl+K`), collapsible sidebar, custom dialogs, native Windows title bar and window controls
 - **Persistence**: restore the active workspace, layout, notifications and each Codex tab’s own session from `state.json`. Templates are stored separately in `templates.json`.
 - **Automation**: HTTP/WS API and `cmux-win cli` commands
 
@@ -44,40 +45,26 @@ See the [runtime guide](docs/runtime.md) for build, testing and rollback instruc
 
 See the [Windows x64 guide](docs/delivery.md) for installation, migration, updates and rollback. When a stable build is available, get the installer from [Releases](https://github.com/kuun993/cmux-win/releases). In a new terminal run `cmux-win --version` and `cmux status`. Signed updates are opt-in via `cmux-win update enable`.
 
-## Requirements for running from source
+## Run from source
 
-- Windows 10/11 and Node.js 24 to build the UI
-- Python 3.11+ with:
-  ```bash
-  python -m pip install aiohttp pywinpty pywebview
-  ```
-  `pywebview` is optional; if unavailable the launcher falls back to an Edge app window.
-- Node.js + `@openai/codex` for remote Codex workspaces. Use a CLI that supports `--remote-auth-token-env` for both new and resumed sessions (tested with 0.178.0).
-- Optional: Git Bash (for the `gitbash` shell profile) and WSL (for the `wsl` profile)
-- Optional remote side:
-  - A remote Linux host with `codex app-server` listening on a WebSocket port, reachable through an HTTP/WS reverse proxy
-  - `remote/remotefiles.py` running on the remote host for file upload and port tunneling
+On Windows 10 or 11 x64, install Git, Node.js 24, stable Rust with the MSVC toolchain, Visual C++ Build Tools and the Windows SDK. Use Edge for the browser window or build the Tauri host with WebView2. Local terminals work without a remote connection.
 
-## Quick start
+From the repository root, run these commands in PowerShell.
 
-A source checkout uses the compatibility window and PTY until you build the two Rust executables. Remote configuration is optional for local work.
-
-```bash
-git clone https://github.com/kuun993/cmux-win.git
-cd cmux-win
-python -m pip install aiohttp pywinpty pywebview
+```powershell
 npm ci --ignore-scripts
 npm run build
-python launch.py
+npm run build:native
+npm start
 ```
 
-`launch.py` starts the background server if needed and opens the desktop window. To stop the server:
+`npm start` starts the background service if needed and opens a window. The launcher automatically detects the optional desktop host after `cargo build --locked --manifest-path native/desktop/Cargo.toml`. In another terminal use `npm start -- cli status` or substitute `npm start -- cli` for `cmux` in the installed CLI examples. Save your work before running `npm start -- stop`, which ends local terminal processes.
 
-```bash
-python launch.py stop
-```
+Install optional tools for the features you use.
 
-`static/vendor/` ships the `xterm.js` browser assets. `npm install` is only needed if you want to regenerate them from `package.json`.
+- SSH terminals need OpenSSH. The SSH file panel also needs `node` on the remote host. For the optional upload and tunnel service, use Node.js 24 on the remote host.
+- Remote Codex workspaces need a local Codex CLI supporting `--remote-auth-token-env` for both new and resumed sessions, plus a reachable remote `codex app-server`.
+- Git Bash and WSL each need their own installation.
 
 ## Configuration
 
@@ -116,17 +103,17 @@ For SSH, install the OpenSSH client on Windows and verify the host key using `ss
 }
 ```
 
-- Opt into `integration: true` to update `~/.local/share/cmux-win/bin/cmux` on SSH login. The helper adjusts PATH for that session only, needs no sudo and leaves login scripts alone. Try `cmux notify "Build complete"` or `cmux browser open http://localhost:5173/demo` for a preview hint. Multiplexers may filter OSC notifications. Install tmux or Python 3 separately as needed.
+- Opt into `integration: true` to update `~/.local/share/cmux-win/bin/cmux` on SSH login. The helper adjusts PATH for that session only, needs no sudo and leaves login scripts alone. Try `cmux notify "Build complete"` or `cmux browser open http://localhost:5173/demo` for a preview hint. Multiplexers may filter OSC notifications. Install tmux on the remote host to enable persistent sessions.
 - Leave the working directory empty for the SSH home directory. With tmux installed on the remote Unix host, each tab gets a separate session. Closing a tab detaches it. Use `exit` inside the shell to end it, or `tmux ls` on the host to find detached sessions. New tabs from a template always get new sessions.
 - On SSH exit code 255 the app retries after 1, 2, 4, 8 and 16 seconds. Plain SSH starts a fresh shell. Login or host-key failures can also return 255. Correct those first, then retry manually. Codex can resume a recorded thread if its upstream WebSocket drops unexpectedly and the CLI exits.
 - SSH preview uses `ssh -W` with noninteractive authentication and requires forwarding on the remote host. For the legacy upload button, set `remote_host`, `files_host` and a separate `token_file` path. The file service then handles previews too.
 - A named Codex profile uses its own `remote_host`, `remote_port` (443), `remote_ingress_host` and `token_file`. TLS defaults to enabled for named servers. Set `tls` to `true` on the legacy default to enable WSS, HTTPS and TLS tunnels. The certificate must match `remote_host`. Keep plaintext routes on a trusted local transport.
 
 ```bash
-python launch.py cli profiles
-python launch.py cli profiles dev
-python launch.py cli new ssh dev /work
-python launch.py cli new codex /work --profile default
+npm start -- cli profiles
+npm start -- cli profiles dev
+npm start -- cli new ssh dev /work
+npm start -- cli new codex /work --profile default
 ```
 
 The workspace, tab, split, template and port-forward endpoints accept `profile_id`. For uploads use the same query parameter. Select a server with `POST /api/profiles/select` and a JSON body such as `{"profile_id":"dev"}`.
@@ -145,12 +132,12 @@ The workspace, tab, split, template and port-forward endpoints accept `profile_i
 
 2. **Expose WebSocket over your reverse proxy** (Traefik, Nginx, Caddy, etc.) on `remote_host:remote_port`, matching `remote_ingress_host`, forwarding to the app-server port. The local proxy rewrites `Host` and injects `Authorization: Bearer <token>`.
 
-3. **Optional: file upload and port tunneling** — run `remote/remotefiles.py` on the remote host as the user that owns the workspace:
+3. **Optional: file upload and port tunneling** — run the standalone service as the workspace owner on the remote host using Node.js 24.
 
    ```bash
    CMUX_FILES_TOKEN_FILE=~/.codex/ws-token \
    CMUX_FILES_ROOTS=/home,/tmp,/apps,/workspace \
-   python3 remote/remotefiles.py
+   node remote/remotefiles.ts
    ```
 
    It listens on `0.0.0.0:18793` by default (override with `CMUX_FILES_HOST` / `CMUX_FILES_PORT`) and requires the same bearer token. Reverse-proxy it on `files_host`. Endpoints: `PUT /upload?path=...`, `GET /download?path=...`, `GET /tunnel?port=...`, `GET /health`.
@@ -233,7 +220,7 @@ When `restore_sessions` is enabled, the local proxy correlates successful Codex 
 
 ## Tests
 
-Run `python -m unittest discover -s tests -v` with Python 3.11+ and `aiohttp`. On Windows, also install `pywinpty`. No Codex account or remote service is needed.
+After the source build, run `npm test`, `cargo test --locked --manifest-path native/service/Cargo.toml` and `npm run test:integration`. See the [runtime guide](docs/runtime.md) for browser setup, Windows PTY checks and the remaining Rust tests.
 
 ## Pull requests
 
@@ -255,8 +242,8 @@ Branch from the latest `main` and open a PR targeting `main`. The [branch rulese
 
 If `main` advances, update the PR branch and wait for both [GitHub Actions checks](.github/workflows/pr-checks.yml) to pass on the latest revision. These checks also run on documentation-only changes.
 
-- **cmux-win regression** checks the merge diff, Python compilation, JavaScript syntax and JSON files, then runs the regression suite on Linux, including real Chromium browser actions.
-- **cmux-win Windows PTY** checks CMD with both Rust ConPTY and pywinpty, as well as Windows DPAPI. This test is skipped outside Windows.
+- **cmux-win regression** checks the merge diff, TypeScript, JavaScript and JSON, builds the UI and Rust components, then runs Linux regression tests including real Chromium browser actions.
+- **cmux-win Windows PTY** checks real Windows shells with Rust ConPTY, the service, launcher and Windows DPAPI.
 
 Keep these job names in sync with the required checks in the `main` ruleset. A workflow alone does not prevent merging.
 

@@ -1,0 +1,225 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Tasks } from './tasks.ts';
+import { serviceArgv } from './task-commands.ts';
+import type { Service } from './types.ts';
+import type { Task } from '../frontend/tasks/api.ts';
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test',
+    '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args],
+  { cwd, encoding: 'utf8' }).trim();
+}
+
+interface Term {
+  id: string;
+  workspace_id: string;
+  alive: boolean;
+  kind: string;
+  state: string;
+  exitstatus?: number;
+  spec: { role: string; task_id: string };
+}
+
+async function fixture(t: TestContext) {
+  const folder = await mkdtemp(path.join(tmpdir(), 'cmux-tasks-'));
+  const repo = path.join(folder, '项目 源');
+  await mkdir(repo);
+  git(repo, 'init', '-q', '-b', 'main');
+  await writeFile(path.join(repo, 'index.txt'), 'baseline\n');
+  await writeFile(path.join(repo, '.gitignore'), 'private/\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'initial');
+  await writeFile(path.join(repo, 'index.txt'), 'unrelated\n');
+  const oldCodex = process.env.CMUX_WIN_CODEX_JS;
+  const codex = path.join(folder, 'agent.js');
+  await writeFile(codex, '');
+  process.env.CMUX_WIN_CODEX_JS = codex;
+  const terminals: Record<string, Term> = {};
+  const argv: Record<string, string[]> = {};
+  const inputs: { terminal_id: string; data: string }[] = [];
+  const checks: string[] = [];
+  const notices: string[] = [];
+  const service: Service = {
+    dataDir: folder, port: 8001,
+    async call(method, body) {
+      switch (method) {
+        case 'state': return { terminals, workspaces: [] };
+        case 'broadcast': return;
+        case 'notify': notices.push(body.state); return;
+        case 'input':
+          inputs.push(body);
+          terminals[body.terminal_id].state = 'working';
+          return;
+        case 'launch': case 'attach': {
+          const task = body.task as Task;
+          const role = body.service ? 'service' : 'agent';
+          const id = role + '-' + task.id;
+          const workspace_id = 'w-' + task.id;
+          if (method === 'launch' && terminals[id]?.alive) throw new Error('终端已在运行');
+          if (method === 'launch') argv[id] = body.argv;
+          if (!terminals[id] || method === 'launch') {
+            terminals[id] = {
+              id, workspace_id, alive: method === 'launch', kind: 'task',
+              state: method === 'launch' ? 'idle' : 'paused', spec: { role, task_id: task.id },
+            };
+          }
+          return { workspace_id, terminal_id: id };
+        }
+        case 'stop': case 'finish':
+          for (const term of Object.values(terminals)) {
+            if (term.spec.task_id !== body.task.id) continue;
+            term.alive = false;
+            term.state = 'paused';
+            if (method === 'finish') delete terminals[term.id];
+          }
+          return;
+        default: throw new Error('Unexpected RPC: ' + method);
+      }
+    },
+  };
+  const browser = {
+    async openTask(url: string) {
+      checks.push(url);
+      return { url, title: 'Works', http_status: 200, ready_state: 'complete', surface: 'surface:1' };
+    },
+  };
+  const manager = new Tasks(service, browser);
+  t.after(async () => {
+    manager.shutdown();
+    if (oldCodex === undefined) delete process.env.CMUX_WIN_CODEX_JS;
+    else process.env.CMUX_WIN_CODEX_JS = oldCodex;
+    await rm(folder, { recursive: true, force: true });
+  });
+  const input = { method: 'POST', path: '/api/tasks', headers: { 'content-type': 'application/json' }, body: {} };
+  const prompt = '--option "字" & more\nsecond line';
+  function create(extra = {}) {
+    const body = { repo, prompt, jobs: [{ agent: 'codex' }], ...extra };
+    return manager.handle({ ...input, body }) as Promise<{ tasks: Task[] }>;
+  }
+  function call(id: string, action: string, body = {}) {
+    return manager.handle({ ...input, body }, id, action) as Promise<{ task: Task }>;
+  }
+  async function list(source = manager) {
+    const result = await source.handle({ ...input, method: 'GET' }) as { tasks: Task[] };
+    return result.tasks;
+  }
+  return {
+    folder, repo, manager, list, create, call, prompt, argv, terminals, inputs, service, browser, checks, notices,
+  };
+}
+
+test('task validation happens before worktree creation and command tokens stay separate', async t => {
+  const { create, repo } = await fixture(t);
+  for (const data of [{ jobs: [{ agent: 'codex' }, { agent: 'missing' }] }, { route: '//host/path' },
+    { jobs: [] }, { auto: true }, { prompt: '\0' }, { mode: 'batch', jobs: [{ agent: 'manual' }] }]) {
+    await assert.rejects(create(data));
+  }
+  assert.equal(git(repo, 'worktree', 'list').split('\n').length, 1);
+  assert.deepEqual(serviceArgv('git "one two" \'three four\' "" --port={port} && echo', 1234).slice(1),
+    ['one two', 'three four', '', '--port=1234', '&&', 'echo']);
+  assert.throws(() => serviceArgv('git "oops', 1234));
+});
+
+test('parallel tasks keep prompts, ports and terminal input isolated and never relaunch on restore', async t => {
+  const { create, argv, prompt, manager, call, list, service, browser, terminals, inputs, repo } = await fixture(t);
+  const [first, second] = (await create({ jobs: [{ agent: 'codex' }, { agent: 'codex', prompt: 'other' }] })).tasks;
+  for (const key of ['port', 'path', 'branch', 'terminal_id', 'workspace_id'] as const) assert.notEqual(first[key], second[key]);
+  assert.equal(git(first.path, 'branch', '--show-current'), first.branch);
+  assert.equal((await readFile(path.join(first.path, 'index.txt'), 'utf8')).trim(), 'baseline');
+  assert.ok(argv[first.terminal_id!].at(-1)?.endsWith(prompt));
+  assert.ok(!argv[first.terminal_id!].at(-1)?.startsWith('-'));
+  assert.ok(argv[second.terminal_id!].at(-1)?.endsWith('other'));
+  const restored = new Tasks(service, browser);
+  t.after(() => restored.shutdown());
+  assert.ok((await list(restored)).every(task => task.state === 'paused'));
+  await assert.rejects(call(first.id, 'review', { text: 'bad\x1b[201~\r' }));
+  await assert.rejects(call(first.id, 'start'));
+  const term = terminals[first.terminal_id!];
+  term.state = 'done';
+  await manager.tick();
+  await call(first.id, 'review', { text: '改一处\n请复测' });
+  assert.deepEqual(inputs, [{ terminal_id: first.terminal_id, data: '审阅意见，请修改并复测：改一处 请复测\r' }]);
+  term.state = 'done';
+  await manager.tick();
+  assert.equal((await list()).find(task => task.id === first.id)?.state, 'review');
+  delete terminals[first.terminal_id!];
+  assert.equal((await call(first.id, 'open')).task.alive, false);
+  assert.equal((await call(first.id, 'start')).task.alive, true);
+  assert.equal(await readFile(path.join(repo, 'index.txt'), 'utf8'), 'unrelated\n');
+});
+
+test('manual diff and conservative cleanup preserve unrelated edits, ignored files and committed branches', async t => {
+  const { repo, create, call, manager, folder } = await fixture(t);
+  const [task] = (await create({ jobs: [{ agent: 'manual' }] })).tasks;
+  const confirm = { confirm: task.branch };
+  const dir = task.path;
+  await assert.rejects(call(task.id, 'review', { text: 'no shell input' }));
+  await assert.rejects(call(task.id, 'finish', confirm));
+  await call(task.id, 'stop');
+  await assert.rejects(call(task.id, 'finish', { confirm: 'wrong' }));
+  await writeFile(path.join(dir, 'index.txt'), 'delta\n');
+  await writeFile(path.join(dir, '新文件'), 'untracked file content');
+  const response = await manager.handle({
+    method: 'POST', path: '', headers: { 'content-type': 'application/json' }, body: {},
+  }, task.id, 'diff');
+  assert.ok('diff' in response && response.diff.includes('+delta') && response.changes.includes('新文件'));
+  assert.ok(!JSON.stringify(response).includes('untracked file content'));
+  assert.ok(!(await readFile(path.join(folder, 'tasks.json'), 'utf8')).includes('delta'));
+  await assert.rejects(call(task.id, 'finish', confirm));
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-qm', 'done');
+  await mkdir(path.join(dir, 'private'));
+  await writeFile(path.join(dir, 'private', 'important'), 'retain');
+  await assert.rejects(call(task.id, 'finish', confirm));
+  await rm(path.join(dir, 'private'), { recursive: true });
+  git(dir, 'switch', '-qc', 'foreign');
+  await assert.rejects(call(task.id, 'finish', confirm));
+  git(dir, 'switch', '-q', task.branch);
+  assert.equal((await call(task.id, 'finish', confirm)).task.state, 'archived');
+  assert.equal(git(repo, 'show', task.branch + ':index.txt'), 'delta');
+  assert.equal(await readFile(path.join(repo, 'index.txt'), 'utf8'), 'unrelated\n');
+});
+
+test('only successful batch exit starts a service and requires both HTTP and browser checks', async t => {
+  const { create, checks, notices, manager, list, terminals } = await fixture(t);
+  const [task, failed] = (await create({
+    mode: 'batch', auto: true, service: 'git --version', route: '/health',
+    jobs: [{ agent: 'codex' }, { agent: 'codex' }],
+  })).tasks;
+  const agent = terminals[task.terminal_id!];
+  agent.state = 'done';
+  Object.assign(terminals[failed.terminal_id!], { alive: false, state: 'exited', exitstatus: 1 });
+  await manager.tick();
+  assert.equal(Object.keys(terminals).length, 2);
+  assert.equal((await list()).find(item => item.id === failed.id)?.state, 'failed');
+  Object.assign(agent, { state: 'exited', exitstatus: 0, alive: false });
+  await manager.tick();
+  assert.equal(Object.keys(terminals).length, 3);
+  const http = createServer((request, response) => {
+    response.writeHead(request.url === '/health' ? 200 : 404).end('ok');
+  }).listen(task.port, '127.0.0.1');
+  t.after(() => { http.close(); });
+  await once(http, 'listening');
+  for (let i = 0; i < 100 && !notices.length; i++) await delay(50);
+  assert.deepEqual(checks, [task.url]);
+  assert.deepEqual(notices, ['done']);
+  assert.equal((await list()).find(row => row.id === task.id)?.verification?.title, 'Works');
+});
+
+test('corrupt tasks file remains untouched', async t => {
+  const { folder, service, browser, list } = await fixture(t);
+  const file = path.join(folder, 'tasks.json');
+  await writeFile(file, '[{}]');
+  const restored = new Tasks(service, browser);
+  t.after(() => restored.shutdown());
+  await assert.rejects(list(restored), /任务记录损坏/);
+  assert.equal(await readFile(file, 'utf8'), '[{}]');
+});

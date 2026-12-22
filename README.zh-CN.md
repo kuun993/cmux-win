@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进同一个工作台。新安装包使用 Tauri 2、WebView2 和 Rust ConPTY。独立的 Python 服务管理工作区与自动化，关掉桌面窗口后终端继续运行。
+cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进同一个工作台。桌面宿主使用 Tauri 2 和 WebView2。Rust 服务管理工作区和 ConPTY 终端，关闭窗口后终端继续运行。
 
 ### Windows 工作台
 
@@ -16,10 +16,11 @@ cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进�
 
 | 部分 | 当前实现 | 兼容方式 |
 |---|---|---|
-| 桌面 | [Tauri 2 原生窗口](native/desktop/README.md)、托盘、通知、快捷键 | `CMUX_WIN_WINDOW=webview` 使用 pywebview，`edge` 使用 Edge |
-| 终端 | Rust 子进程持有 ConPTY，TypeScript 和 xterm.js 渲染 | `CMUX_WIN_PTY=winpty` 使用原后端 |
+| 桌面 | [Tauri 2 原生窗口](native/desktop/README.md)、托盘、通知、快捷键 | 宿主不可用时尝试 Edge，可用 `CMUX_WIN_WINDOW=edge` 指定 Edge |
+| 终端 | Rust 子进程持有 ConPTY，TypeScript 和 xterm.js 渲染 | 源码版需同时构建 `native/pty` 和服务 |
 | 工作台 | TypeScript 处理工作区树、连接、启动与诊断，React 负责任务面板 | 文件面板、浏览器面板和部分工作区控件保留 JavaScript |
-| 服务 | Python 管理本机 API、任务、SSH 转发和 Playwright | 现有 CLI、HTTP 和 WebSocket 接口继续使用 |
+| 服务 | Rust 提供 CLI、HTTP、WebSocket、SSH 转发和 Codex 代理 | 沿用现有服务器配置、工作区布局及命令入口 |
+| 后台任务 | TypeScript 按需处理任务、文件操作和浏览器自动化 | Windows 安装包随附 Node.js 24 和 `playwright-core` |
 | 数据 | 工作区和任务保留 JSON，启用的加密输出单独写入 SQLite | 可读取旧版内嵌历史。回退旧版前请备份整个数据目录 |
 
 [开发、验证和迁移说明](docs/runtime.md)包含启动参数、回退办法和测试范围。
@@ -36,7 +37,7 @@ cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进�
 - [浏览器自动化](docs/browser.zh-CN.md) 支持 `cmux browser open` 创建隔离页面，通过页面 ID 跨命令执行 `snapshot`、`click`、`fill`、`eval` 和 `screenshot`。加 `--profile ID` 可打开远端预览。
 - **内置浏览器**：右侧浏览器面板，输入 `localhost:<端口>` 可通过原始 TCP 隧道访问远端本地服务，支持刷新和在系统浏览器打开
 - **文件上传**：拖拽文件或点击上传按钮，把本地文件传到远端 `upload_dir`，并自动把远端路径填入当前终端
-- **界面**：深浅主题、命令面板（`Ctrl+K`）、侧栏折叠、自绘弹窗、Windows 原生窗口或兼容模式的自绘标题栏
+- **界面**：深浅主题、命令面板（`Ctrl+K`）、侧栏折叠、自绘弹窗、Windows 原生标题栏和窗口控件
 - **持久化**：`state.json` 保存当前工作区、布局、通知和每个 Codex 标签的会话 ID，模板单独保存在 `templates.json`。
 - **自动化**：HTTP/WS API 与 `cmux-win cli`
 
@@ -46,18 +47,18 @@ cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进�
 
 ### 从源码运行
 
-使用 Windows、Python 3.11+ 和 Node.js 24。只使用本机终端时可省略远端配置。以下命令使用兼容后端，构建两个 Rust 程序后会自动优先使用它们。
+在 Windows 10 或 11 x64 准备 Git、Node.js 24、Rust stable MSVC、Visual C++ Build Tools 和 Windows SDK。可直接使用 Edge 打开工作台，使用 Tauri 桌面宿主还需 WebView2。只使用本机终端时可省略远端配置。
 
-```bash
-git clone https://github.com/kuun993/cmux-win.git
-cd cmux-win
-python -m pip install aiohttp pywinpty pywebview
+在仓库根目录打开 PowerShell，依次执行以下命令。
+
+```powershell
 npm ci --ignore-scripts
 npm run build
-python launch.py
+npm run build:native
+npm start
 ```
 
-`python launch.py` 会在需要时启动后台服务并打开窗口；`python launch.py stop` 停止服务。
+`npm start` 按需启动后台服务并打开窗口。可选的桌面宿主通过 `cargo build --locked --manifest-path native/desktop/Cargo.toml` 构建，启动器会自动查找。另开终端运行 `npm start -- cli status` 检查服务。下文安装版命令中的 `cmux` 可替换为 `npm start -- cli`。`npm start -- stop` 会停止服务并结束本机终端，请先保存工作。
 
 ### 配置
 
@@ -94,16 +95,16 @@ python launch.py
 ```
 
 - 目录留空时进入 SSH 主目录。远端 Unix 主机装有 tmux 时可以启用会话保留。每个标签各有一个会话，关闭标签只会断开连接。在终端执行 `exit` 可结束会话，远端执行 `tmux ls` 可查看保留的会话。通过模板新建时会分配新会话。
-- 可选的 `integration: true` 在 SSH 登录时更新远端用户的 `~/.local/share/cmux-win/bin/cmux`，只调整当前会话的 PATH。支持 `cmux notify "构建完成"` 和 `cmux browser open http://localhost:5173/demo` 预览提示。无需 sudo，不修改登录脚本。远端需另装所需的 tmux、Python 3。终端复用器可能过滤 OSC 通知。
+- 可选的 `integration: true` 在 SSH 登录时更新远端用户的 `~/.local/share/cmux-win/bin/cmux`，只调整当前会话的 PATH。支持 `cmux notify "构建完成"` 和 `cmux browser open http://localhost:5173/demo` 预览提示。无需 sudo，不修改登录脚本。SSH 文件面板需要远端可以执行 `node`。终端复用器可能过滤 OSC 通知。
 - SSH 返回 255 后会间隔 1、2、4、8、16 秒重试。普通 SSH 重连会启动新 shell。认证和主机密钥错误也可能返回 255，请修复后手动重试。Codex 上游 WebSocket 意外断开且 CLI 退出时，可按已记录的会话 ID 恢复。
 - SSH 预览通过 `ssh -W` 连接，需要非交互式认证，且服务器允许转发。原有上传按钮需额外配置 `remote_host`、`files_host` 和独立的 `token_file` 路径，配置后预览也使用文件服务。
 - 每个 Codex 服务器单独填写 `remote_host`、`remote_port`（默认 443）、`remote_ingress_host` 和 `token_file`。新增服务器默认开启 TLS。旧版默认服务器可设置 `tls` 为 `true`，对 WebSocket、上传和预览隧道启用 TLS。证书需匹配 `remote_host`。明文连接只适用于受信任的本地传输。
 
 ```bash
-python launch.py cli profiles
-python launch.py cli profiles dev
-python launch.py cli new ssh dev /work
-python launch.py cli new codex /work --profile default
+npm start -- cli profiles
+npm start -- cli profiles dev
+npm start -- cli new ssh dev /work
+npm start -- cli new codex /work --profile default
 ```
 
 工作区、标签、分屏、模板和端口转发接口可传 `profile_id`，上传时用同名查询参数。向 `POST /api/profiles/select` 发送 `{"profile_id":"dev"}` 可切换默认选择。
@@ -112,13 +113,13 @@ python launch.py cli new codex /work --profile default
 
 1. 远端启动 `codex app-server --listen ws://0.0.0.0:18790 --ws-auth capability-token --ws-token-file ~/.codex/ws-token`，token 文件不能有末尾换行。
 2. 用 Nginx/Traefik/Caddy 等把 WebSocket 暴露到 `remote_host:remote_port`，Host 对应 `remote_ingress_host`；本机代理会自动改写 Host 并注入 `Authorization: Bearer <token>`。
-3. 可选：运行 `remote/remotefiles.py` 提供 `/upload`、`/download`、`/tunnel`、`/health`，监听 18793，鉴权复用同一个 token，根目录由 `CMUX_FILES_ROOTS` 控制。
+3. 如需上传和隧道服务，在远端以工作区所属用户执行 `node remote/remotefiles.ts`，需要 Node.js 24。服务提供 `/upload`、`/download`、`/tunnel` 和 `/health`，默认监听 `0.0.0.0:18793`。用 `CMUX_FILES_HOST`、`CMUX_FILES_PORT` 修改监听地址，`CMUX_FILES_ROOTS` 限制可访问目录，`CMUX_FILES_TOKEN_FILE` 指定令牌文件。将 `files_host` 的请求转发到该服务。
 
 ### 恢复会话
 
 服务读取会话失败时尝试上一次可用的 `state.backup`，诊断页显示恢复结果。恢复输出需要使用原 Windows 用户，历史可能包含敏感内容。该加密仅覆盖终端回显。任务需求、命令、通知、工作目录与布局仍存入本机数据目录，避免在这些位置填写敏感信息。恢复的任务和服务需手动启动。
 
-远程 Codex 需要本机 CLI 在新建和恢复会话时都支持 `--remote-auth-token-env`，已用 0.178.0 版本验证。每个进程通过临时标识关联标签。本机代理只向上游发送配置的服务令牌，两者均不写入工作区状态。
+远程 Codex 需要本机 CLI 在新建和恢复会话时都支持 `--remote-auth-token-env`。每个进程通过临时标识关联标签。本机代理只向上游发送配置的服务令牌，两者均不写入工作区状态。
 
 开启 `restore_sessions` 后，重启服务时按以下方式恢复：
 
@@ -129,7 +130,7 @@ python launch.py cli new codex /work --profile default
 
 ### 回归测试
 
-使用 Python 3.11+ 和 `aiohttp`，在 Windows 上还需安装 `pywinpty`。运行 `python -m unittest discover -s tests -v`，无需 Codex 账号或远程服务。
+按上文构建后，运行 `npm test`、`cargo test --locked --manifest-path native/service/Cargo.toml` 和 `npm run test:integration`。浏览器准备方式、Windows 终端检查和其他 Rust 测试见[运行指南](docs/runtime.md)。
 
 ### PR 规范
 
@@ -151,8 +152,8 @@ python launch.py cli new codex /work --profile default
 
 如果 `main` 有新提交，先将最新变更同步到 PR 分支，再等待最新版本通过以下两项 [GitHub Actions 检查](.github/workflows/pr-checks.yml)。仅修改文档的 PR 也要通过这两项检查。
 
-- **cmux-win regression** 在 Linux 上检查合并差异、Python 编译、TypeScript 类型、React 构建、JavaScript 语法、Rust 组件和 JSON 文件，再运行回归测试，包括真实 Chromium 页面交互。
-- **cmux-win Windows PTY** 分别通过 Rust ConPTY 和 pywinpty 启动 CMD，并验证命令输出、退出状态和 Windows DPAPI。非 Windows 环境会跳过此测试。
+- **cmux-win regression** 在 Linux 上检查合并差异、TypeScript 类型、React 构建、JavaScript 语法、Rust 组件和 JSON 文件，再运行回归测试，包括真实 Chromium 页面交互。
+- **cmux-win Windows PTY** 通过 Rust ConPTY 启动 Windows 终端，并验证本机服务、启动器、命令输出、退出状态和 Windows DPAPI。
 
 修改任务名称时需同步更新 `main` 规则集中的必需检查。仅添加工作流无法阻止合并。
 

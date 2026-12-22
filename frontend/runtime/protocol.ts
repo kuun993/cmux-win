@@ -1,4 +1,4 @@
-// Version 1 is the existing Python service protocol. Keep the wire names stable
+// Version 1 is the existing local service protocol. Keep the wire names stable
 // so that an open window can reconnect during a side-by-side upgrade.
 export interface Workspace {
   id: string;
