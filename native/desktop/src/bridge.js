@@ -23,6 +23,13 @@
   document.addEventListener('DOMContentLoaded', () => {
     // The system frame owns the caption buttons and native snap behavior.
     document.getElementById('win-controls')?.remove();
+    const root = document.documentElement;
+    const syncTheme = () => {
+      const theme = root.dataset.theme === 'light' ? 'light' : 'dark';
+      call('set_theme', {theme}).catch(() => {});
+    };
+    syncTheme();
+    new MutationObserver(syncTheme).observe(root, {attributeFilter: ['data-theme']});
   }, {once: true});
   document.addEventListener('mousedown', event => {
     if (event.isTrusted && event.button === 0 && event.detail === 1 &&

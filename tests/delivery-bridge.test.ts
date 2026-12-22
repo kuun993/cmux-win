@@ -16,12 +16,20 @@ test('desktop bridge scopes IPC to the main workbench and preserves file drops',
   page.on('pageerror', err => errors.push(err.message));
   page.setDefaultTimeout(6000);
   await page.routeWebSocket('**/*', () => {});
+  let clearAttempts = 0;
   await page.route('**/*', async route => {
     const request = route.request();
     const {pathname} = new URL(request.url());
     if (request.frame() === page.mainFrame()) {
       if (request.url() === url) return route.fulfill({path: join(root, 'static/index.html')});
       if (pathname.startsWith('/static/')) return route.fulfill({path: join(root, pathname)});
+      if (pathname === '/api/doctor') {
+        return route.fulfill({json: {checks: [], history_supported: true, restore_history: true}});
+      }
+      if (pathname === '/api/config' && request.method() === 'POST') {
+        assert.equal(request.postDataJSON().restore_history, false);
+        return route.fulfill({json: {ok: true, history_cleared: ++clearAttempts > 1}});
+      }
       if (pathname.startsWith('/api/')) {
         return route.fulfill({json: {shell_profiles: [], wsl_distros: [], checks: []}});
       }
@@ -43,12 +51,24 @@ test('desktop bridge scopes IPC to the main workbench and preserves file drops',
   await page.goto(url);
   await page.waitForFunction("calls.some(x => x.op === 'smoke')");
   assert.equal(await page.locator('#win-controls').count(), 0);
+  await page.waitForFunction("calls.some(x => x.op === 'set_theme' && x.theme === 'dark')");
+  await page.click('#btn-theme');
+  await page.waitForFunction("calls.some(x => x.op === 'set_theme' && x.theme === 'light')");
+  await page.click('#btn-theme');
   await page.locator('.brand').click();
   await page.locator('#first-run [data-tool=project]').click();
   await page.locator('#studio-pick').click();
   assert.equal(await page.locator('#studio-path').inputValue(), 'C:/test project');
   await page.keyboard.press('Escape');
   await page.locator('#first-run [data-tool=doctor]').click();
+  const close = page.locator('#studio-doctor [data-dismiss]');
+  assert.equal(await close.evaluate(e => getComputedStyle(e).backgroundColor), 'rgba(0, 0, 0, 0)');
+  await page.locator('#studio-keep').uncheck();
+  await page.waitForSelector('#studio-message.warning');
+  await page.click('#studio-retry-clear');
+  await page.getByText('已关闭保存，并已清除历史记录').waitFor();
+  assert.equal(await page.locator('#studio-keep').isChecked(), false);
+  assert.equal(clearAttempts, 2);
   await page.locator('#studio-hotkey').check();
   await page.locator('#studio-tray').click();
   await page.evaluate(`(() => {

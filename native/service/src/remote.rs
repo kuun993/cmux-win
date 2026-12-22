@@ -6,9 +6,10 @@ mod shell;
 mod tests;
 mod transport;
 
+use crate::api::SharedBook;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, State},
     http::StatusCode,
     routing::{get, post},
@@ -138,6 +139,7 @@ struct StateData {
     forwards: HashMap<(String, u16), Forward>,
     proxy_error: Option<String>,
     recovered: String,
+    history_clear_failed: bool,
 }
 impl StateData {
     fn profile(&self, id: &Value) -> Result<&Profile> {
@@ -215,6 +217,7 @@ impl Remote {
                 forwards: HashMap::new(),
                 proxy_error: None,
                 recovered: String::new(),
+                history_clear_failed: false,
             })),
             events: broadcast::channel(128).0,
         })
@@ -338,12 +341,8 @@ impl Remote {
                 .is_some_and(|p| list.contains(p))
         });
         state.profiles = list;
-        let clear = state.cfg["restore_history"] == true && cfg["restore_history"] == false;
         state.cfg = cfg.clone();
         drop(state);
-        if clear {
-            let _ = self.events.send(json!({"type":"clear_history"}));
-        }
         let mut result = self.payload(&cfg);
         let _ = self.events.send(json!({"type":"config","config":result}));
         if select {
@@ -392,9 +391,12 @@ impl Remote {
             "shell_profile":cfg["shell_profile"],"shell_profiles":shell::shells()})
     }
 
-    pub fn routes(&self) -> Router {
+    pub fn routes(&self, book: SharedBook) -> Router {
         Router::new()
-            .route("/api/config", get(config_get).post(config_post))
+            .route(
+                "/api/config",
+                get(config_get).post(config_post).layer(Extension(book)),
+            )
             .route("/api/profiles/select", post(select_profile))
             .route("/api/doctor", get(shell::doctor))
             .route("/api/doctor/ssh", post(shell::ssh_check))
@@ -411,8 +413,41 @@ async fn config_get(State(remote): State<Remote>) -> Json<Value> {
     Json(remote.payload(&remote.config()))
 }
 
-async fn config_post(State(remote): State<Remote>, Json(body): Json<Value>) -> Reply {
-    remote.save(&body, false)
+async fn config_post(
+    State(remote): State<Remote>,
+    Extension(book): Extension<SharedBook>,
+    Json(body): Json<Value>,
+) -> Reply {
+    // Serialize history toggles with snapshots, taking the book before remote
+    // state. The blocking task owns the guard even if the client disconnects.
+    let mut guard = if body["restore_history"].is_boolean() {
+        Some(book.lock_owned().await)
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        let Json(mut result) = remote.save(&body, false)?;
+        let mut cleared = false;
+        if body["restore_history"] == false
+            && let Some(book) = guard.as_mut()
+        {
+            for t in book.terms.values_mut() {
+                t.encrypted = None;
+                t.dirty = true;
+            }
+            cleared = crate::history::clear(&remote.file.with_file_name("state.json")).is_ok();
+            remote.state.lock().unwrap().history_clear_failed = !cleared;
+        }
+        result["history_cleared"] = json!(cleared);
+        Ok(Json(result))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"保存配置时发生内部错误"})),
+        )
+    })?
 }
 
 async fn select_profile(State(remote): State<Remote>, Json(body): Json<Value>) -> Reply {

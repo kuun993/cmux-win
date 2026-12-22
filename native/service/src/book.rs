@@ -58,16 +58,32 @@ fn keep(node: &mut Value, test: &mut impl FnMut(&str) -> bool) {
             *node = node["a"].take()
         }
     } else if node["type"] == "leaf" {
-        let active = node["active"].as_u64().unwrap_or(0);
+        let active = node["active"].as_u64().unwrap_or(0) as usize;
         let Some(tabs) = node["tabs"].as_array_mut() else {
             *node = Value::Null;
             return;
         };
-        tabs.retain(|tid| tid.as_str().is_some_and(&mut *test));
+        let selected = tabs.get(active).cloned().unwrap_or_default();
+        let mut left = 0;
+        let mut index = 0;
+        tabs.retain(|tid| {
+            let retain = tid.as_str().is_some_and(&mut *test);
+            if retain && index < active {
+                left += 1;
+            }
+            index += 1;
+            retain
+        });
         if tabs.is_empty() {
             *node = Value::Null;
         } else {
-            node["active"] = json!(active.min(tabs.len() as u64 - 1));
+            // After removal, the first surviving tab to the right follows the
+            // surviving tabs on the left. At the end, select the last tab.
+            let pos = tabs
+                .iter()
+                .position(|id| id == &selected)
+                .unwrap_or_else(|| left.min(tabs.len() - 1));
+            node["active"] = json!(pos);
         }
     }
 }
@@ -630,6 +646,27 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn filtering_tabs_keeps_selection_or_uses_next_then_previous_tab() {
+        for (active, removed, selected) in [
+            (1, &["a"][..], "b"),
+            (1, &["c"][..], "b"),
+            (1, &["b"][..], "c"),
+            (3, &["d"][..], "c"),
+            (2, &["a", "b"][..], "c"),
+            (1, &["a", "b"][..], "c"),
+        ] {
+            let mut pane = json!({"type":"leaf","tabs":["a","b","c","d"],"active":active});
+            keep(&mut pane, &mut |id| !removed.contains(&id));
+            let index = pane["active"].as_u64().unwrap() as usize;
+            assert_eq!(pane["tabs"][index], selected, "{active} {removed:?}");
+        }
+        let mut pane = json!({"type":"leaf","tabs":["a","b","a","c"],"active":2});
+        let mut seen = HashSet::new();
+        keep(&mut pane, &mut |id| seen.insert(id.to_string()));
+        assert_eq!(pane["active"], 0);
+    }
+
     #[test]
     fn layout_lifecycle() {
         let mut n = leaf("t1");

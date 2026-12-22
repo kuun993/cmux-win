@@ -30,7 +30,7 @@ jobs:
         run: node --test tests/delivery.test.ts
       - name: Build preview using a disposable update key
         if: github.event_name != 'push'
-        run: node windows/build.ts v0.0.3 --preview --test-upgrade
+        run: node windows/build.ts v0.0.4 --preview --test-upgrade
       - name: Verify the actual 0.0.1 installer for the migration test
         if: github.event_name != 'push'
         run: |

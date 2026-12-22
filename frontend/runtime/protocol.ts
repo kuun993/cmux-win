@@ -108,6 +108,7 @@ interface Doctor {
   wsl_distros: string[];
   history_supported: boolean;
   restore_history: boolean;
+  history_clear_failed?: boolean;
   recovered: string;
   checks: {id: string; name: string; ok: boolean; help: string}[];
 }
@@ -131,7 +132,7 @@ type Responses = {
   '/api/doctor': Doctor;
   '/api/doctor/ssh': Record<string, boolean>;
   '/api/resources': Resources;
-  '/api/config': {ok: boolean};
+  '/api/config': {ok: boolean; history_cleared?: boolean};
   '/api/update': UpdateStatus;
 };
 interface Options { method?: 'GET' | 'POST' | 'DELETE'; body?: unknown; signal?: AbortSignal }

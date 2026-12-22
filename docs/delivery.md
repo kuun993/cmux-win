@@ -62,7 +62,7 @@ Use a clean Windows x64 checkout with Git, Node.js 24 x64, stable Rust MSVC, Vis
 
 ```powershell
 node --test tests/delivery.test.ts
-node windows/build.ts v0.0.3 --preview --test-upgrade
+node windows/build.ts v0.0.4 --preview --test-upgrade
 ```
 
 The builder checks SHA-256 digests for Inno Setup and its Simplified Chinese translation. Use the main installer under `dist`. Never distribute the old and deliberately incomplete fixtures in `dist/previous` or `dist/broken`. The [Windows workflow](../.github/workflows/windows-delivery.yml) also verifies the published 0.0.1 artifact before testing migration, a custom path with Chinese characters, repair, shortcut targets, uninstall registration, data retention and rollback.

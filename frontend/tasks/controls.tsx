@@ -1,4 +1,6 @@
 import type { ReactNode } from 'react';
+import {trapTab} from '../runtime/focus';
+export {trapTab};
 import { labels, type TaskState } from './api';
 
 export type Run = (operation: () => Promise<void>) => void;
@@ -18,19 +20,6 @@ export function Button({ action, children, variant, disabled, onClick }: ButtonP
 
 export function Pill({ state }: { state: TaskState }) {
   return <span className="task-pill" data-status={state}>{labels[state] || state}</span>;
-}
-
-export function trapTab(container: HTMLElement, event: KeyboardEvent) {
-  if (event.key !== 'Tab') return;
-  const selector = 'button, input, select, textarea, summary, [tabindex="0"]';
-  const targets = Array.from(container.querySelectorAll<HTMLElement>(selector))
-    .filter(el => !el.matches(':disabled') && el.getClientRects().length);
-  const first = targets[0];
-  const last = targets.at(-1);
-  if (event.target === (event.shiftKey ? first : last)) {
-    event.preventDefault();
-    (event.shiftKey ? last : first)?.focus();
-  }
 }
 
 declare function confirmDialog(title: string, description: string, confirmText: string, danger?: boolean): Promise<boolean>;

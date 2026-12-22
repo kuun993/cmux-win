@@ -232,34 +232,65 @@ pub fn save(path: &Path, mut state: Value) -> Result<()> {
     let _ = prune(path, &state, &previous);
     Ok(())
 }
-pub fn clear(path: &Path) -> Result<()> {
-    for file in [path.to_owned(), path.with_extension("backup")] {
-        if !file.exists() {
-            continue;
-        }
-        if let Ok(mut v) = read_json(&file)
-            && let Some(terms) = v["terminals"].as_object_mut()
-        {
-            for t in terms.values_mut() {
-                if let Some(obj) = t.as_object_mut() {
-                    obj.remove("history_ref");
-                    obj.remove("history");
-                }
-            }
-            atomic(&file, &serde_json::to_vec(&v)?)?;
-        }
+fn clear_snapshot(file: &Path) -> Result<()> {
+    if !file.try_exists()? {
+        return Ok(());
     }
-    for ext in ["sqlite3", "sqlite3-shm", "sqlite3-wal", "sqlite3-journal"] {
-        let file = path.with_extension(format!("history.{ext}"));
-        if file.exists() {
-            fs::remove_file(file)?;
-        }
+    let mut v = read_json(file)?;
+    ensure!(v.is_object(), "会话记录损坏");
+    if v["terminals"].is_null() {
+        return Ok(());
+    }
+    let terms = v["terminals"].as_object_mut().context("终端记录损坏")?;
+    let mut changed = false;
+    for t in terms.values_mut() {
+        let obj = t.as_object_mut().context("终端记录损坏")?;
+        changed |= obj.remove("history_ref").is_some();
+        changed |= obj.remove("history").is_some();
+    }
+    if changed {
+        atomic(file, &serde_json::to_vec(&v)?)?;
     }
     Ok(())
+}
+pub fn clear(path: &Path) -> Result<()> {
+    // Try each store even if another snapshot is unreadable.
+    let mut result = clear_snapshot(path).and(clear_snapshot(&path.with_extension("backup")));
+    for ext in ["sqlite3", "sqlite3-shm", "sqlite3-wal", "sqlite3-journal"] {
+        let file = path.with_extension(format!("history.{ext}"));
+        if let Err(e) = fs::remove_file(file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            result = result.and(Err(e.into()));
+        }
+    }
+    result
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clearing_reports_unreadable_snapshots_and_still_removes_other_history() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("state.json");
+        let backup = path.with_extension("backup");
+        let db = path.with_extension("history.sqlite3");
+        fs::write(&path, "invalid snapshot").unwrap();
+        fs::write(
+            &backup,
+            r#"{"terminals":{"t":{"history":"cipher","history_ref":"ref","spec":{}}}}"#,
+        )
+        .unwrap();
+        fs::write(&db, "placeholder").unwrap();
+        assert!(clear(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "invalid snapshot");
+        assert_eq!(
+            read_json(&backup).unwrap()["terminals"]["t"],
+            json!({"spec":{}})
+        );
+        assert!(!db.exists());
+    }
+
     #[test]
     fn fallback_and_recovery() {
         let d = tempfile::tempdir().unwrap();
