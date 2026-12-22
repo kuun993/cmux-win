@@ -274,6 +274,7 @@ procedure PrepareBackup;
 var
   Bin, Previous: String;
   Current: AnsiString;
+  Parsed: Int64;
 begin
   Backups := TStringList.Create;
   Bin := ExpandConstant('{app}\bin\');
@@ -283,7 +284,9 @@ begin
   if LauncherChanged('cmux.exe', '{#LauncherHash}') then Backup(Bin + 'cmux.exe', True);
   if LauncherChanged('cmux-desktop.exe', '{#DesktopHash}') then Backup(Bin + 'cmux-desktop.exe', True);
   Backup(Bin + 'current.txt', False);
-  if LoadStringFromFile(Bin + 'current.txt', Current) and (Trim(String(Current)) <> '{#Version}') then
+  { A damaged pointer must not destroy a valid rollback selection during repair. }
+  if LoadStringFromFile(Bin + 'current.txt', Current) and StrToVersion(Trim(String(Current)), Parsed) and
+      (Trim(String(Current)) <> '{#Version}') then
   begin
     Backup(Previous, False);
     CreatedPrevious := not FileExists(Previous);
@@ -360,7 +363,9 @@ begin
   try
     repeat
       if (Entry.Attributes and (FILE_ATTRIBUTE_DIRECTORY or ReparsePoint) = FILE_ATTRIBUTE_DIRECTORY) and
-          StrToVersion(Entry.Name, Version) and RuntimeBusy(Root + Entry.Name) then
+          StrToVersion(Entry.Name, Version) and
+          (RuntimeBusy(Root + Entry.Name) or InUse(Root + Entry.Name + '\python.exe') or
+           InUse(Root + Entry.Name + '\pythonw.exe')) then
       begin
         Result := True;
         Exit;

@@ -20,6 +20,15 @@ export function setup(exe: string, args: string[] = [], expected: 'success' | 'r
   }
 }
 
+export function launchStartShortcut() {
+  execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', String.raw`
+    $ErrorActionPreference = 'Stop'
+    $env:CMUX_WIN_NO_OPEN = '1'
+    $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'cmux-win.lnk'
+    Start-Process -FilePath $shortcut
+  `], {stdio: 'ignore', timeout: 20_000});
+}
+
 // Read the targets without invoking any shortcut or registry command.
 function registration() {
   const result = execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', String.raw`
@@ -42,10 +51,14 @@ function registration() {
       uninstall = Join-Path ([Environment]::GetFolderPath('Programs')) 'Uninstall cmux-win.lnk'
       desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'cmux-win.lnk'
     }
-    $shell = New-Object -ComObject WScript.Shell
+    # WScript.Shell.TargetPath can replace Chinese characters with '?' on
+    # en-US runners. Resolve the link through Explorer's Unicode shell API.
+    $shell = New-Object -ComObject Shell.Application
     foreach ($link in $links.GetEnumerator()) {
       if (Test-Path -LiteralPath $link.Value) {
-        $record[$link.Key] = $shell.CreateShortcut($link.Value).TargetPath
+        $folder = $shell.NameSpace([IO.Path]::GetDirectoryName($link.Value))
+        $item = $folder.ParseName([IO.Path]::GetFileName($link.Value))
+        $record[$link.Key] = $item.GetLink.Path
       }
     }
     $record | ConvertTo-Json -Compress

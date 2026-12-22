@@ -6,7 +6,7 @@ import {appendFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSyn
 import {createConnection, createServer} from 'node:net';
 import {join, resolve} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {checkInstalled, checkUninstalled, setup} from './maintenance-smoke.ts';
+import {checkInstalled, checkUninstalled, launchStartShortcut, setup} from './maintenance-smoke.ts';
 import {findInstaller, installerName, rawKey} from './release.ts';
 import {exercise} from './soak.ts';
 
@@ -169,6 +169,7 @@ async function main() {
   const panels = join(app, 'static/build/panels.js');
   const originalPanels = readFileSync(panels);
   unlinkSync(panels);
+  if (disposable) writeFileSync(join(bin, 'current.txt'), 'corrupt pointer');
   setup(installer);
   assert.deepEqual(readFileSync(panels), originalPanels);
   checkInstalled(install, version, disposable);
@@ -283,6 +284,16 @@ async function main() {
   }
   await waitFor(() => processExited(restartedPid) && stopped(port));
   if (disposable) {
+    launchStartShortcut();
+    await waitFor(() => existsSync(ready), 'Start menu shortcut');
+    const launched = Number(read(ready));
+    try {
+      assert.equal(JSON.parse(call('cmux', 'status')).version, version);
+      console.log('Started the service through the Start menu shortcut in a Unicode path');
+    } finally {
+      call('cmux-win', 'stop');
+    }
+    await waitFor(() => processExited(launched) && stopped(port), 'shortcut service exit');
     const before = readFileSync(state);
     // Simulate an opt-in inherited from a previous installation.
     writeFileSync(flag, '');
