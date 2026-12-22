@@ -385,3 +385,102 @@ test('successful batch task starts its local service and opens the verified Chro
   assert.equal((await api('tasks')).tasks[0].serving, false);
   assert.deepEqual(errors, []);
 });
+
+test('closing an earlier tab keeps input on the selected shell and dialogs isolate shortcuts', options, async t => {
+  const { page, api, data, errors } = await desktop(t);
+  const a = await api('workspaces', { kind: 'shell', title: 'A', local_cwd: data });
+  const tab = (title: string) => api('workspaces/' + a.workspace.id + '/terminals', {
+    kind: 'shell', title, local_cwd: data, pane_id: a.workspace.layout.id,
+  });
+  const b = await tab('B');
+  const c = await tab('C');
+  const output = async (id: string) => (await api('terminals/' + id + '/output?strip=1')).text;
+  const selected = () => page.locator('.tab.active').getAttribute('data-tid');
+  const shortcutFrames: string[] = [];
+  page.on('websocket', socket => {
+    if (!socket.url().includes('/ws/terminal/')) return;
+    socket.on('framesent', ({ payload }) => {
+      const msg = JSON.parse(payload.toString());
+      if (msg.type === 'input') shortcutFrames.push(msg.data);
+    });
+  });
+  await page.reload();
+  await page.locator('.tab').nth(1).click();
+  await waitFor(async () => await selected() === b.terminal.id);
+  await page.locator('.tab-close').first().click();
+  await page.waitForFunction('document.querySelectorAll(".tab").length === 2');
+  await page.waitForSelector('.xterm-helper-textarea:focus');
+  assert.equal(await selected(), b.terminal.id);
+  await page.keyboard.type('TAB_TARGET');
+  await waitFor(async () => (await output(b.terminal.id)).includes('TAB_TARGET'));
+  assert.ok(!(await output(c.terminal.id)).includes('TAB_TARGET'));
+
+  await page.keyboard.press('Control+k');
+  await page.waitForSelector('#palette-input:focus');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.xterm-helper-textarea:focus');
+  assert.ok(!shortcutFrames.join('').includes('\x0b'));
+  const deletes: string[] = [];
+  page.on('request', r => { if (r.method() === 'DELETE') deletes.push(r.url()); });
+  await page.click('#btn-config');
+  await page.click('#update-entry button');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#update-entry button:focus');
+  await page.keyboard.press('Control+Shift+w');
+  await page.keyboard.press('Control+Shift+d');
+  await page.keyboard.press('Control+k');
+  await page.waitForSelector('#update-entry button:focus');
+  assert.equal(await page.locator('#modal-palette').isVisible(), false);
+  assert.deepEqual(deletes, []);
+  const layout = (await api('state')).workspaces[0].layout;
+  assert.deepEqual(layout.tabs, [b.terminal.id, c.terminal.id]);
+  assert.deepEqual(errors, []);
+});
+
+test('split creation, workspace focus, terminal zoom and preview width stay scoped', options, async t => {
+  const { page, api, data, errors } = await desktop(t);
+  const left = join(data, 'left'), right = join(data, 'right');
+  await Promise.all([mkdir(left), mkdir(right)]);
+  const a = await api('workspaces', { kind: 'shell', title: 'left', local_cwd: left });
+  const split = await api('workspaces/' + a.workspace.id + '/split', {
+    kind: 'shell', title: 'right', local_cwd: right, dir: 'row', pane_id: a.workspace.layout.id,
+  });
+  const b = await api('workspaces', { kind: 'shell', title: 'other', local_cwd: data });
+  await page.reload();
+  const activate = async (id: string) => {
+    await page.evaluate('activateWorkspace(' + JSON.stringify(id) + ')');
+    await page.waitForSelector('.xterm-helper-textarea:focus');
+  };
+  await activate(a.workspace.id);
+  await page.locator('.term-host').nth(1).click();
+  await page.keyboard.press('Control+=');
+  const optionsOfRight = 'views.get(' + JSON.stringify(split.terminal.id) + ').term.options';
+  assert.equal(await page.evaluate(optionsOfRight + '.fontSize'), 15);
+  const term = 'views.get(' + JSON.stringify(split.terminal.id) + ').term';
+  await api('terminals/' + split.terminal.id + '/input', {
+    data: (process.platform === 'win32' ? 'for /L %i in (1,1,100) do @echo %i' : 'seq 1 100') + '\r',
+  });
+  await page.waitForFunction(term + '.buffer.active.baseY > 30');
+  await page.evaluate(term + '.scrollToLine(10)');
+  await page.waitForFunction(term + '.buffer.active.viewportY === 10');
+  await activate(b.workspace.id);
+  await activate(a.workspace.id);
+  assert.equal(await page.evaluate('focusedTerminalId'), split.terminal.id);
+  await page.waitForFunction(term + '.buffer.active.viewportY === 10');
+  assert.equal(await page.evaluate(optionsOfRight + '.fontSize'), 15);
+  await page.keyboard.press('Control+0');
+  assert.equal(await page.evaluate(optionsOfRight + '.fontSize'), 14);
+  await page.locator('.term-host').first().click();
+  await page.locator('.tab-add').nth(1).click();
+  await page.waitForFunction('document.querySelectorAll(".tab").length === 3');
+  const created = await page.locator('.pane').nth(1).locator('.tab.active').getAttribute('data-tid');
+  assert.ok(created);
+  assert.equal((await api('state')).terminals[created].spec.local_cwd, right);
+  await activate(b.workspace.id);
+  await page.setViewportSize({width: 1024, height: 700});
+  await page.click('#studio-tools [data-tool=browser]');
+  await page.waitForSelector('#browser-panel');
+  await page.waitForFunction(`document.querySelector('.xterm-screen').getBoundingClientRect().right <=
+      document.querySelector('#browser-panel').getBoundingClientRect().left`);
+  assert.deepEqual(errors, []);
+});

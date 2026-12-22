@@ -62,7 +62,7 @@ Windows 安装测试还会创建 20 个临时 Git 工作树，检查 CMD 输出�
 
 ```powershell
 node --test tests/delivery.test.ts
-node windows/build.ts v0.0.3 --preview --test-upgrade
+node windows/build.ts v0.0.4 --preview --test-upgrade
 ```
 
 构建脚本核对 Inno Setup 及简体中文语言文件的 SHA-256。主安装包位于 `dist`，`dist/previous` 和 `dist/broken` 下的测试包分别模拟旧版和缺少关键组件的失败升级，请勿分发。PR 的 [Windows 测试](../.github/workflows/windows-delivery.yml) 还会校验并安装已发布的 `0.0.1`，检查旧版升级、中文自定义路径、修复、快捷方式、卸载注册项、数据保留和回滚。

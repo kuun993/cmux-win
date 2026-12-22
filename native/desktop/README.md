@@ -17,7 +17,7 @@ Start-Process -FilePath $hostExe -ArgumentList $url
 
 ## 窗口和权限
 
-- 原生标题栏提供拖动、最小化、最大化和关闭。工作台仍支持原来的拖动区域。宿主关闭 Tauri 的文件拖放拦截，保留页面已有的 HTML5 文件拖入。
+- 原生标题栏跟随工作台的深浅主题，保留 Windows 拖动、双击最大化、贴靠和窗口按钮。工作台仍支持原来的拖动区域。宿主关闭 Tauri 的文件拖放拦截，保留页面已有的 HTML5 文件拖入。
 - 在“诊断”中可收起到托盘，双击图标或使用菜单恢复窗口。只有用户勾选时才注册 Ctrl+Alt+M。通知点击也会尝试恢复窗口。
 - 入口只接受 `http://127.0.0.1:<port>/?v=X.Y.Z`。主窗口只允许该完整地址的导航，拒绝新窗口。每次启动通过 [Tauri 权限配置](https://v2.tauri.app/security/capabilities/) 将唯一的 `desktop` 命令限定在当前服务来源和工作台 WebView。
 - [WebView2 初始化脚本可能在子框架执行](https://docs.rs/tauri/2/tauri/webview/struct.WebviewWindowBuilder.html#method.initialization_script)。因此 `bridge.js` 只在地址匹配的顶层文档创建 `window.cmuxDesktop.api`。Rust 再核对窗口、完整页面地址和本次启动的随机值。预览 iframe 需要保留 `sandbox` 且不能设置 `allow-same-origin`。外部浏览器只接收 HTTP 和 HTTPS 链接。

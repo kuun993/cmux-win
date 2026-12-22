@@ -460,9 +460,14 @@ pub(super) async fn doctor(State(remote): State<Remote>) -> Json<Value> {
         browser,
         "检查 Node、Playwright 及浏览器",
     );
+    let mut recovered = state.recovered.clone();
+    if state.history_clear_failed {
+        recovered.push_str("未能完全清除旧历史，请检查数据目录。");
+    }
     Json(
-        json!({"checks":checks,"shell_profiles":shells,"wsl_distros":distributions,"home":env::home_dir(),"recovered":state.recovered,
-        "history_supported":cfg!(windows),"restore_history":state.cfg["restore_history"]}),
+        json!({"checks":checks,"shell_profiles":shells,"wsl_distros":distributions,"home":env::home_dir(),"recovered":recovered,
+        "history_supported":cfg!(windows),"history_clear_failed":state.history_clear_failed,
+        "restore_history":state.cfg["restore_history"]}),
     )
 }
 

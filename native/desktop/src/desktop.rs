@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Manager, State, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     ipc::CapabilityBuilder,
     menu::{Menu, MenuItem},
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
@@ -123,6 +123,7 @@ enum Action {
     Minimize,
     ToggleMaximize,
     Drag,
+    SetTheme { theme: Theme },
     ChooseDirectory,
     OpenExternal { url: String },
     ToTray,
@@ -162,6 +163,7 @@ async fn desktop(
         }
         Action::Minimize => window.minimize().map_err(error)?,
         Action::Drag => window.start_dragging().map_err(error)?,
+        Action::SetTheme { theme } => window.set_theme(Some(theme)).map_err(error)?,
         Action::ChooseDirectory => {
             let folder = rfd::AsyncFileDialog::new()
                 .set_parent(&window)
@@ -227,6 +229,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .prevent_overflow()
         .center()
         .decorations(true)
+        .theme(Some(Theme::Dark))
         .devtools(false)
         .disable_drag_drop_handler()
         .initialization_script(bridge)

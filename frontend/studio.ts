@@ -23,8 +23,10 @@ interface Elements {
   'studio-distro': HTMLSelectElement;
   'studio-target': HTMLSelectElement;
   'studio-keep': HTMLInputElement;
+  'studio-retry-clear': HTMLButtonElement;
   'studio-hotkey': HTMLInputElement;
   'studio-check': HTMLButtonElement;
+  'studio-recheck': HTMLButtonElement;
   'studio-submit': HTMLButtonElement;
 }
 
@@ -76,27 +78,35 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
         <header><h2 id="studio-title">打开项目</h2><button type="button" class="icon-btn" data-dismiss aria-label="关闭">${iconSvg('close')}</button></header>
         <label>运行环境<select id="studio-shell" class="config-input"></select></label>
         <label id="studio-distro-row" hidden>发行版<select id="studio-distro" class="config-input"></select></label>
-        <label>项目目录<div class="studio-inline"><input class="config-input" id="studio-path" placeholder="留空进入用户目录" />
-        <button type="button" class="btn" id="studio-pick">浏览</button></div></label>
+        <label for="studio-path">项目目录</label>
+        <div class="studio-inline"><input class="config-input" id="studio-path" placeholder="留空进入用户目录" aria-describedby="studio-path-tip" />
+        <button type="button" class="btn" id="studio-pick" hidden>浏览</button></div>
         <p id="studio-path-tip"></p><p role="alert" id="studio-folder-error"></p>
         <footer><button type="button" class="btn" data-dismiss>取消</button><button id="studio-submit" class="btn primary">打开终端</button></footer>
       </form>
     </dialog>
     <dialog id="studio-doctor" class="studio-dialog" aria-labelledby="diagnostics-title">
       <header><h2 id="diagnostics-title">环境与恢复</h2><button class="icon-btn" data-dismiss aria-label="关闭">${iconSvg('close')}</button></header>
-      <p id="studio-stats"></p>
-      <section id="studio-checks"></section>
-      <section id="studio-ssh-row">
+      <p id="studio-stats" aria-label="运行状态"></p>
+      <section class="studio-section" aria-labelledby="studio-checks-title">
+        <h3 id="studio-checks-title">开发环境<span id="studio-summary"></span></h3>
+        <div id="studio-checks"></div>
+      </section>
+      <section id="studio-ssh-row" hidden>
         <div class="studio-inline"><select id="studio-target" class="config-input" aria-label="检查 SSH 服务器"></select>
         <button class="btn" id="studio-check">检查 SSH</button></div><p id="studio-result" role="status"></p>
       </section>
-      <label class="studio-history"><input id="studio-keep" type="checkbox"> 恢复终端输出</label>
-      <p>每个标签保留最后 32,768 个字符，使用 Windows 用户密钥加密。内容可能包含敏感信息，关闭后清除已保存的历史。</p>
+      <section class="studio-section">
+        <label class="config-check studio-history"><input id="studio-keep" type="checkbox" aria-describedby="studio-history-tip" disabled>恢复终端输出</label>
+        <p id="studio-history-tip">每个标签保留最后 32,768 个字符，使用 Windows 用户密钥加密。内容可能包含敏感信息。关闭后停止保存，并尝试清除已保存的历史。</p>
+        <p id="studio-unsupported" hidden>仅 Windows 服务支持加密保存终端输出。</p>
+      </section>
       <div class="studio-inline" id="studio-native" hidden>
+        <label class="config-check"><input type="checkbox" id="studio-hotkey">Ctrl + Alt + M 唤起窗口</label>
         <button class="btn" id="studio-tray">收起到托盘</button>
-        <label><input type="checkbox" id="studio-hotkey"> Ctrl + Alt + M 唤起窗口</label>
       </div>
       <p role="status" id="studio-message"></p>
+      <button class="btn small" id="studio-retry-clear" hidden>重新清除历史</button>
       <footer><button class="btn" data-tool="ssh">管理服务器</button>
       <button class="btn" data-tool="settings">修改配置</button><button id="studio-recheck" class="btn primary">重新检查</button></footer>
     </dialog>`);
@@ -159,27 +169,49 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 
   async function stats() {
     const r = await api('/api/resources');
-    get('studio-stats').textContent = [
-      `运行终端 ${r.alive} / ${r.total}`, `${r.reconnecting} 个重连中`, `${r.forwards} 个转发`,
+    get('studio-stats').replaceChildren(...[
+      `运行终端 ${r.alive} / ${r.total}`, `重连中 ${r.reconnecting}`, `转发 ${r.forwards}`,
       r.memory ? `服务内存 ${Math.ceil(r.memory / 1048576)} MB` : `缓冲区 ${Math.ceil(r.buffers / 1024)} KB`
-    ].join('　');
+    ].map(text => {
+      const item = document.createElement('span');
+      item.textContent = text;
+      return item;
+    }));
+  }
+  function doctorMessage(text: string, warning = false) {
+    const message = get('studio-message');
+    message.classList.toggle('warning', warning);
+    message.textContent = text;
   }
   async function diagnostics() {
     clearInterval(poll);
     if (!doctor.open) doctor.showModal();
-    get('studio-message').textContent = '正在检查环境…';
+    doctorMessage('正在检查环境…');
+    get('studio-summary').textContent = '';
     get('studio-checks').replaceChildren();
     get('studio-keep').disabled = true;
+    get('studio-retry-clear').hidden = true;
+    get('studio-unsupported').hidden = true;
     get('studio-native').hidden = !desktop.cmuxDesktop?.api?.to_tray;
-    const [result] = await Promise.all([api('/api/doctor'), stats()]);
+    get('studio-recheck').disabled = true;
+    const [result] = await Promise.all([api('/api/doctor'), stats()])
+      .finally(() => { get('studio-recheck').disabled = false; });
     if (!doctor.open) return;
+    const ready = result.checks.filter(row => row.ok).length;
+    get('studio-summary').textContent = `${ready} / ${result.checks.length} 项可用`;
     get('studio-checks').replaceChildren(...result.checks.map(row => {
       const line = document.createElement('div');
-      line.className = row.ok ? 'ready' : 'missing';
+      const optional = ['wsl', 'claude', 'gemini'].includes(row.id);
+      line.className = row.ok ? 'ready' : optional ? 'optional' : 'missing';
       const key = document.createElement('strong');
       key.textContent = row.name;
+      if (optional) {
+        const note = document.createElement('small');
+        note.textContent = '可选';
+        key.append(note);
+      }
       const detail = document.createElement('span');
-      detail.textContent = row.help;
+      detail.textContent = optional ? row.help.replace(/^可选，/, '') : row.help;
       line.append(key, detail);
       return line;
     }));
@@ -189,8 +221,10 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
     if (profiles.some(p => p.id === statusInfo.active_profile)) get('studio-target').value = statusInfo.active_profile;
     get('studio-result').textContent = '';
     get('studio-keep').checked = result.restore_history;
+    get('studio-retry-clear').hidden = result.restore_history || !result.history_clear_failed;
     get('studio-keep').disabled = !result.history_supported;
-    get('studio-message').textContent = result.recovered || '';
+    get('studio-unsupported').hidden = result.history_supported;
+    doctorMessage(result.recovered || '', !!result.recovered);
     poll = setInterval(() => stats().catch(() => clearInterval(poll)), 4000);
   }
   doctor.onclose = () => clearInterval(poll);
@@ -208,26 +242,41 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
     finally { get('studio-check').disabled = false; }
   };
   get('studio-target').onchange = () => { get('studio-result').textContent = ''; };
-  get('studio-keep').onchange = async () => {
+  async function saveHistory(retry = false) {
     const input = get('studio-keep');
+    const enabled = input.checked;
+    const retryButton = get('studio-retry-clear');
+    retryButton.disabled = true;
     input.disabled = true;
+    get('studio-recheck').disabled = true;
+    doctorMessage('正在保存…');
     try {
-      await api('/api/config', {method:'POST',body:{restore_history:input.checked}});
-      get('studio-message').textContent = input.checked ? '已启用加密历史' : '已关闭并清除已保存的历史';
+      const {history_cleared: cleared} = await api('/api/config', {method:'POST',body:{restore_history:enabled}});
+      retryButton.hidden = enabled || cleared !== false;
+      if (enabled) doctorMessage('已启用加密历史');
+      else if (cleared === true) doctorMessage('已关闭保存，并已清除历史记录');
+      else if (cleared === false) doctorMessage('已关闭保存，但未能清理历史记录', true);
+      else doctorMessage('已关闭保存');
     } catch (error) {
-      input.checked = !input.checked;
-      get('studio-message').textContent = errorText(error);
-    } finally { input.disabled = false; }
-  };
+      if (!retry) input.checked = !enabled;
+      doctorMessage(errorText(error), true);
+    } finally {
+      input.disabled = false;
+      retryButton.disabled = false;
+      get('studio-recheck').disabled = false;
+    }
+  }
+  get('studio-keep').onchange = () => saveHistory();
+  get('studio-retry-clear').onclick = () => saveHistory(true);
   get('studio-tray').onclick = async () => {
     if (await desktop.cmuxDesktop?.api?.to_tray()) doctor.close();
-    else get('studio-message').textContent = '当前桌面模式无法使用托盘';
+    else doctorMessage('当前桌面模式无法使用托盘', true);
   };
   get('studio-hotkey').onchange = async () => {
     const input = get('studio-hotkey');
     if (!await desktop.cmuxDesktop?.api?.hotkey(input.checked)) {
       input.checked = false;
-      get('studio-message').textContent = '快捷键被占用或不可用';
+      doctorMessage('快捷键被占用或不可用', true);
     }
   };
 
@@ -241,8 +290,8 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
     doctor: diagnostics, palette: () => openPalette(),
   };
   function report(error: unknown) {
-    const target = folder.open ? 'studio-folder-error' : doctor.open ? 'studio-message' : '';
-    if (target) get(target).textContent = errorText(error);
+    if (folder.open) get('studio-folder-error').textContent = errorText(error);
+    else if (doctor.open) doctorMessage(errorText(error), true);
     else showToast(errorText(error), 'error', 5000);
   }
   function run(id: string) {

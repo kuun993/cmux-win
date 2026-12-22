@@ -1,5 +1,5 @@
 const {
-  TerminalView, api, connectState, iterLeaves, findLeaf, findLeafByTerminal, allWorkspaceTerminals, summarize
+  TerminalView, trapTab, api, connectState, iterLeaves, findLeaf, findLeafByTerminal, allWorkspaceTerminals, summarize
 } = CmuxRuntime;
 const state = {
   workspaces: [],
@@ -19,6 +19,8 @@ let seenNotifyIds = new Set();
 let paletteActions = [];
 let paletteIndex = 0;
 const views = new Map();
+const readingPositions = new Map();
+const activePanes = new Map();
 
 const KIND_META = {
   task: { icon: 'code', cls: 'codex', label: '开发任务' },
@@ -30,7 +32,7 @@ const KIND_META = {
 
 const THEME_DARK = {
   background: '#0a0c12',
-  foreground: '#dbe2ec',
+  foreground: '#cbd5e1',
   cursor: '#8fa8ff',
   cursorAccent: '#0a0c12',
   selectionBackground: '#2b4466',
@@ -41,15 +43,15 @@ const THEME_DARK = {
   blue: '#6d8cff',
   magenta: '#c792ea',
   cyan: '#56d4dd',
-  white: '#dbe2ec',
-  brightBlack: '#607086',
+  white: '#cbd5e1',
+  brightBlack: '#8493a8',
   brightRed: '#ff8794',
   brightGreen: '#6ee7b7',
   brightYellow: '#ffd28a',
   brightBlue: '#9d7bff',
   brightMagenta: '#d8a8f0',
   brightCyan: '#7ee3ea',
-  brightWhite: '#ffffff',
+  brightWhite: '#edf2f7',
 };
 
 const THEME_LIGHT = {
@@ -260,7 +262,9 @@ function ensureActivePane() {
   const leaves = iterLeaves(ws.layout);
   if (!leaves.length) return null;
   const activeLf = leaves.find((lf) => lf.id === focusedPaneId)
-    || leaves.find((lf) => lf.tabs.includes(focusedTerminalId)) || leaves[0];
+    || leaves.find((lf) => lf.tabs.includes(focusedTerminalId))
+    || leaves.find((lf) => lf.id === activePanes.get(ws.id)) || leaves[0];
+  activePanes.set(ws.id, activeLf.id);
   focusedPaneId = activeLf.id;
   focusedTerminalId = activeLf.tabs[activeLf.active] || activeLf.tabs[0] || null;
   return activeLf;
@@ -490,13 +494,14 @@ function addTerminalToWorkspace(kind, dir = null) {
   if (!ws) return createWorkspace(kind);
   const payload = terminalPayload(kind);
   if (!payload) return;
+  const pane = ensureActivePane();
   const source = state.terminals[focusedTerminalId];
   if (kind === 'shell' && source && ['shell', 'task'].includes(source.kind)) {
     if (source.spec.shell_profile) payload.shell_profile = source.spec.shell_profile;
     if (source.spec.local_cwd) payload.local_cwd = source.spec.local_cwd;
     if (source.spec.wsl_distro) payload.wsl_distro = source.spec.wsl_distro;
   }
-  payload.pane_id = ensureActivePane()?.id || null;
+  payload.pane_id = pane?.id || null;
   if (dir) payload.dir = dir;
   return wsAction(ws.id, dir ? 'split' : 'terminals', payload);
 }
@@ -521,6 +526,8 @@ function closePane(ws, paneId) {
 function applySnapshot(snap) {
   state.workspaces = snap.workspaces || [];
   state.terminals = snap.terminals || {};
+  for (const id of readingPositions.keys()) if (!state.terminals[id]) readingPositions.delete(id);
+  for (const id of activePanes.keys()) if (!state.workspaces.some(ws => ws.id === id)) activePanes.delete(id);
   state.notifications = snap.notifications || [];
   state.active_workspace = snap.active_workspace || null;
   if (!activeWorkspaceId || !state.workspaces.some((w) => w.id === activeWorkspaceId)) {
@@ -709,6 +716,9 @@ function renderConnectionStatus(pane, term) {
 function disposeView(tid) {
   const v = views.get(tid);
   if (v) {
+    if (state.terminals[tid] && !pendingTerminal(state.terminals[tid])) {
+      readingPositions.set(tid, v.readingPosition());
+    }
     v.dispose();
     views.delete(tid);
   }
@@ -719,7 +729,8 @@ function ensureView(tid, host) {
   if (!v) {
     v = new TerminalView(tid, host, themeFor(), term => {
       if (state.terminals[tid]?.state !== term.state) applyTerminalUpdate(term);
-    });
+    }, readingPositions.get(tid));
+    readingPositions.delete(tid);
     views.set(tid, v);
   } else {
     host.appendChild(v.el);
@@ -1139,7 +1150,7 @@ let dialogResolver = null;
 function closeDialog(result) {
   const resolve = dialogResolver;
   dialogResolver = null;
-  if (els.modalDialog) els.modalDialog.classList.add('hidden');
+  if (els.modalDialog) closeModal(els.modalDialog);
   if (resolve) resolve(result);
 }
 
@@ -1180,9 +1191,7 @@ function showDialog(opts) {
     els.dialogConfirm.className = 'btn ' + (o.danger ? 'danger' : 'primary');
     els.dialogCancel.textContent = o.cancelText === undefined ? '取消' : o.cancelText;
     els.dialogCancel.classList.toggle('hidden', o.cancelText === null);
-    els.modalDialog.classList.remove('hidden');
-    const first = els.dialogFields.querySelector('input');
-    if (first) setTimeout(() => { first.focus(); first.select(); }, 30);
+    openModal(els.modalDialog);
   });
 }
 
@@ -1208,14 +1217,22 @@ function confirmDialog(title, description, confirmText, danger = true) {
   }).then((res) => !!res);
 }
 
+const modalOpeners = new WeakMap();
+
 function openModal(el) {
+  modalOpeners.set(el, document.activeElement);
   el.classList.remove('hidden');
-  const input = el.querySelector('input');
-  if (input) setTimeout(() => { input.focus(); input.select(); }, 20);
+  const input = el.querySelector('input:not([type="hidden"]):enabled');
+  const target = input || el.querySelector('button:not(.hidden):enabled');
+  target?.focus({ preventScroll: true });
+  input?.select();
 }
 
 function closeModal(el) {
+  const opener = modalOpeners.get(el);
+  modalOpeners.delete(el);
   el.classList.add('hidden');
+  if (opener?.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
 }
 
 let editableProfiles = [];
@@ -2029,77 +2046,73 @@ function boot() {
     });
   }
   document.addEventListener('keydown', (ev) => {
-    if (document.querySelector('dialog[open], #workspace-tasks:not(.hidden), #modal-config.show-updates:not(.hidden)')) return;
-    const el = document.activeElement;
-    if (!els.modalDialog.classList.contains('hidden')) {
-      if (ev.key === 'Escape') closeDialog(null);
-      return;
-    }
-    const typing = el && (el.tagName === 'INPUT' || el.tagName === 'SELECT' ||
-      (el.tagName === 'TEXTAREA' && !el.classList.contains('xterm-helper-textarea')));
-    if ((typing && el !== els.paletteInput) || !els.modalProfiles.classList.contains('hidden')) {
-      if (ev.key === 'Escape') document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach(closeModal);
-      return;
-    }
-    if (ev.ctrlKey && (ev.key === 'k' || ev.key === 'K')) {
+    if (ev.isComposing) return;
+    if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'w' &&
+        document.querySelector('dialog[open], .modal-backdrop:not(.hidden), #workspace-tasks:not(.hidden)')) {
       ev.preventDefault();
-      if (els.modalPalette.classList.contains('hidden')) openPalette();
-      else closeModal(els.modalPalette);
+      ev.stopPropagation();
       return;
     }
-    if (ev.ctrlKey && ev.shiftKey && (ev.key === 'T' || ev.key === 't')) {
+    if (document.querySelector('dialog[open]')) return;
+    // React panels manage Tab, Escape and their own nested confirmations.
+    if (document.querySelector('#workspace-tasks:not(.hidden), #modal-config.show-updates:not(.hidden)')) return;
+    const key = ev.key.toLowerCase();
+    const paletteKey = ev.ctrlKey && !ev.altKey && key === 'k';
+    const consume = () => {
       ev.preventDefault();
-      createWorkspace(els.splitKind.value);
-      return;
-    }
-    if (ev.ctrlKey && ev.shiftKey && (ev.key === 'D' || ev.key === 'd')) {
-      ev.preventDefault();
-      splitActive('row');
-      return;
-    }
-    if (ev.ctrlKey && ev.shiftKey && (ev.key === 'E' || ev.key === 'e')) {
-      ev.preventDefault();
-      splitActive('col');
-      return;
-    }
-    if (ev.ctrlKey && ev.shiftKey && (ev.key === 'W' || ev.key === 'w')) {
-      ev.preventDefault();
-      const ws = activeWorkspace();
-      const pane = ensureActivePane();
-      if (ws && pane && focusedTerminalId && pane.tabs.includes(focusedTerminalId)) closeTab(ws, pane, focusedTerminalId);
-      return;
-    }
-    if (ev.ctrlKey && ev.shiftKey && (ev.key === 'B' || ev.key === 'b')) {
-      ev.preventDefault();
-      toggleSidebar();
-      return;
-    }
-    if (ev.altKey && !ev.ctrlKey && !ev.shiftKey && ev.key >= '1' && ev.key <= '9') {
-      const idx = Number(ev.key) - 1;
-      if (state.workspaces[idx]) {
-        ev.preventDefault();
-        activateWorkspace(state.workspaces[idx].id);
+      ev.stopPropagation(); // Capture handled shortcuts before xterm forwards them to the shell.
+    };
+    const modal = !els.modalDialog.classList.contains('hidden')
+      ? els.modalDialog : document.querySelector('.modal-backdrop:not(.hidden)');
+    if (modal) {
+      trapTab(modal, ev);
+      if (ev.key === 'Escape') {
+        consume();
+        if (modal === els.modalDialog) closeDialog(null);
+        else closeModal(modal);
+      } else if (modal === els.modalPalette) {
+        if (paletteKey) {
+          consume();
+          closeModal(modal);
+        } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+          consume();
+          const step = ev.key === 'ArrowDown' ? 1 : -1;
+          paletteIndex = Math.max(0, Math.min(paletteActions.length - 1, paletteIndex + step));
+          drawPaletteList();
+        } else if (ev.key === 'Enter') {
+          consume();
+          runPaletteItem(paletteIndex);
+        }
       }
       return;
     }
-    if (ev.key === 'Escape') {
-      if (!els.modalPalette.classList.contains('hidden')) { closeModal(els.modalPalette); return; }
-      document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach(closeModal);
-      if (!els.notifyPanel.classList.contains('hidden')) toggleNotifyPanel(false);
-    }
-    if (!els.modalPalette.classList.contains('hidden')) {
-      if (ev.key === 'ArrowDown') {
-        ev.preventDefault();
-        paletteIndex = Math.min(paletteActions.length - 1, paletteIndex + 1);
-        drawPaletteList();
-      } else if (ev.key === 'ArrowUp') {
-        ev.preventDefault();
-        paletteIndex = Math.max(0, paletteIndex - 1);
-        drawPaletteList();
-      } else if (ev.key === 'Enter') {
-        ev.preventDefault();
-        runPaletteItem(paletteIndex);
+    if (document.activeElement?.matches('input, select, textarea:not(.xterm-helper-textarea), [contenteditable=true]')) return;
+    if (paletteKey) {
+      consume();
+      openPalette();
+    } else if (ev.ctrlKey && ev.shiftKey && !ev.altKey) {
+      switch (key) {
+        case 't': consume(); createWorkspace(els.splitKind.value); break;
+        case 'd': consume(); splitActive('row'); break;
+        case 'e': consume(); splitActive('col'); break;
+        case 'b': consume(); toggleSidebar(); break;
+        case 'w': {
+          consume();
+          const ws = activeWorkspace();
+          const pane = ensureActivePane();
+          if (ws && pane && focusedTerminalId) closeTab(ws, pane, focusedTerminalId);
+          break;
+        }
       }
+    } else if (ev.altKey && !ev.ctrlKey && !ev.shiftKey && /^[1-9]$/.test(key)) {
+      const ws = state.workspaces[Number(key) - 1];
+      if (ws) {
+        consume();
+        activateWorkspace(ws.id);
+      }
+    } else if (ev.key === 'Escape' && !els.notifyPanel.classList.contains('hidden')) {
+      consume();
+      toggleNotifyPanel(false);
     }
   }, true);
   els.paletteInput.addEventListener('input', renderPalette);
@@ -2111,7 +2124,7 @@ function boot() {
     try { window.close(); } catch (e) {}
   });
 
-  window.addEventListener('resize', () => { requestAnimationFrame(fitAllViews); });
+  new ResizeObserver(() => requestAnimationFrame(fitAllViews)).observe(els.root);
 }
 
 boot();

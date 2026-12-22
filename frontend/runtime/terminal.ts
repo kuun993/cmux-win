@@ -8,6 +8,13 @@ declare const Terminal: typeof XTerm;
 declare const FitAddon: typeof import('@xterm/addon-fit');
 declare const WebLinksAddon: typeof import('@xterm/addon-web-links');
 
+const defaultSize = 14;
+interface ReadingPosition {
+  fontSize: number;
+  // null follows live output, including output produced while this view is closed.
+  line: number | null;
+}
+
 export class TerminalView {
   readonly el = document.createElement('div');
   readonly term: XTerm;
@@ -15,12 +22,13 @@ export class TerminalView {
   private readonly channel: Channel;
   private lastSize = '';
 
-  constructor(tid: string, host: HTMLElement, theme: ITheme, onInit: (terminal: TerminalInfo) => void) {
+  constructor(tid: string, host: HTMLElement, theme: ITheme, onInit: (terminal: TerminalInfo) => void,
+    saved?: ReadingPosition) {
     this.el.className = 'term-view';
     host.appendChild(this.el);
     this.term = new Terminal({
-      cursorBlink: true, cursorStyle: 'bar', fontSize: 13,
-      fontFamily: '"Cascadia Mono", Consolas, "Courier New", monospace',
+      cursorBlink: true, cursorStyle: 'bar', fontSize: saved?.fontSize ?? defaultSize, lineHeight: 1.2,
+      fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei UI", "Microsoft YaHei", monospace',
       scrollback: 8000, convertEol: false, allowProposedApi: true, theme,
     });
     this.fitAddon = new FitAddon.FitAddon();
@@ -31,6 +39,7 @@ export class TerminalView {
       if (/^https?:\/\//i.test(uri)) void openLink(uri);
     } : undefined));
     this.term.open(this.el);
+    let restoreLine = saved?.line;
     this.channel = new Channel('/ws/terminal/' + encodeURIComponent(tid), {
       ready: reconnected => {
         if (reconnected) this.term.reset();
@@ -39,7 +48,10 @@ export class TerminalView {
       },
       receive: data => {
         if (typeof data !== 'string') {
-          this.term.write(new Uint8Array(data));
+          // The service sends buffered output as the first binary frame on attach.
+          const line = restoreLine;
+          restoreLine = null;
+          this.term.write(new Uint8Array(data), line == null ? undefined : () => this.term.scrollToLine(line));
           return;
         }
         const init = parseInit(data, tid);
@@ -49,8 +61,9 @@ export class TerminalView {
     this.term.onData(data => this.input(data));
     this.term.onResize(({cols, rows}) => this.resize(cols, rows));
     this.term.attachCustomKeyEventHandler(event => {
-      if (!event.ctrlKey || event.type !== 'keydown' || !['=', '+', '-'].includes(event.key)) return true;
-      const size = (this.term.options.fontSize ?? 13) + (event.key === '-' ? -1 : 1);
+      if (!event.ctrlKey || event.altKey || event.type !== 'keydown' || !['=', '+', '-', '0'].includes(event.key)) return true;
+      event.preventDefault();
+      const size = event.key === '0' ? defaultSize : (this.term.options.fontSize ?? defaultSize) + (event.key === '-' ? -1 : 1);
       this.term.options.fontSize = Math.max(10, Math.min(24, size));
       this.fit();
       return false;
@@ -71,6 +84,11 @@ export class TerminalView {
   }
 
   focus() { this.term.focus(); }
+
+  readingPosition(): ReadingPosition {
+    const {viewportY, baseY} = this.term.buffer.active;
+    return {fontSize: this.term.options.fontSize ?? defaultSize, line: viewportY < baseY ? viewportY : null};
+  }
 
   dispose() {
     this.channel.dispose();

@@ -20,9 +20,10 @@ use tokio::{
 };
 use tower_http::services::{ServeDir, ServeFile};
 pub type App = Arc<Server>;
+pub type SharedBook = Arc<Mutex<Book>>;
 pub struct Server {
     pub paths: Paths,
-    pub book: Mutex<Book>,
+    pub book: SharedBook,
     pub remote: Remote,
     pub retry: mpsc::UnboundedSender<(String, u64, u64)>,
     events: broadcast::Sender<String>,
@@ -404,17 +405,6 @@ async fn reconnect(app: App, tid: String, generation: u64, delay: u64) {
 async fn remote_event(app: &App, event: Value) {
     match s(&event, "type") {
         "session" => app.book.lock().await.save(app),
-        "clear_history" => {
-            let mut book = app.book.lock().await;
-            for t in book.terms.values_mut() {
-                t.encrypted = None;
-                t.dirty = true;
-            }
-            if history::clear(&app.paths.data.join("state.json")).is_err() {
-                app.remote
-                    .set_recovered("未能完全清除旧历史，请检查数据目录");
-            }
-        }
         _ => app.emit(event),
     }
 }
@@ -475,7 +465,7 @@ pub async fn serve(paths: Paths) -> Result<()> {
         remote,
         retry,
         quit,
-        book: Mutex::default(),
+        book: SharedBook::default(),
         worker: Worker::default(),
         events: broadcast::channel(128).0,
         start: Instant::now(),
@@ -496,7 +486,7 @@ pub async fn serve(paths: Paths) -> Result<()> {
         .route_service("/", ServeFile::new(static_dir.join("index.html")))
         .fallback(route)
         .with_state(app.clone())
-        .merge(app.remote.routes())
+        .merge(app.remote.routes(app.book.clone()))
         .layer(middleware::from_fn_with_state(app.remote.port(), local));
     let ready = app.paths.data.join("server.ready");
     atomic(&ready, std::process::id().to_string().as_bytes())?;

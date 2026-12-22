@@ -205,7 +205,9 @@ cmux-win cli close <workspace_id>
 | `Ctrl+Shift+W` | Close current tab |
 | `Ctrl+Shift+B` | Toggle sidebar |
 | `Alt+1..9` | Switch workspace |
-| `Ctrl+` / `Ctrl-` | Terminal font size |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase, decrease or reset terminal font size (14 px) |
+
+Switching workspaces in the same window remembers the focused pane and each terminal’s zoom. Scroll position is restored within the available output buffer.
 
 ## Session restore
 

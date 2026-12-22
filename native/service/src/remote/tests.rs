@@ -174,6 +174,71 @@ fn shell_helper_is_private_idempotent_and_respects_quoted_paths() {
 }
 
 #[tokio::test]
+async fn disabling_history_reports_cleanup_and_allows_retry_after_partial_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state.json");
+    let db = path.with_extension("history.sqlite3");
+    fs::write(
+        root.path().join("config.json"),
+        r#"{"restore_history":true}"#,
+    )
+    .unwrap();
+    let remote = Remote::load(root.path(), "test").unwrap();
+    let book = SharedBook::default();
+    let mut term = crate::terminal::Term::new("w", json!({}));
+    term.encrypted = Some("cipher".to_owned());
+    term.buffer = b"live".to_vec();
+    book.lock().await.terms.insert("t".into(), term);
+    let endpoint = format!(
+        "http://127.0.0.1:{}/api/config",
+        serve(remote.routes(book.clone())).await
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let disable = || async {
+        client
+            .post(&endpoint)
+            .json(&json!({"restore_history": false}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    fs::create_dir(&db).unwrap();
+    let result = disable().await;
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["history_cleared"], false);
+    assert!(remote.state.lock().unwrap().history_clear_failed);
+    {
+        let book = book.lock().await;
+        let term = &book.terms["t"];
+        assert!(term.encrypted.is_none() && term.dirty);
+        assert_eq!(term.buffer, b"live");
+    }
+    assert_eq!(
+        Remote::load(root.path(), "test").unwrap().config()["restore_history"],
+        false
+    );
+    fs::remove_dir(&db).unwrap();
+    let snapshot = json!({"workspaces":[],"terminals":{"t":{"spec":{},"history":"cipher"}}});
+    crate::history::save(&path, snapshot.clone()).unwrap();
+    crate::history::save(&path, snapshot).unwrap();
+    assert!(db.is_file());
+    assert_eq!(disable().await["history_cleared"], true);
+    assert!(!remote.state.lock().unwrap().history_clear_failed);
+    assert!(!db.exists());
+    for file in [path.clone(), path.with_extension("backup")] {
+        assert_eq!(
+            crate::read_json(file).unwrap()["terminals"]["t"],
+            json!({"spec":{}})
+        );
+    }
+}
+
+#[tokio::test]
 async fn diagnostics_and_config_api() {
     let root = tempfile::tempdir().unwrap();
     let remote = fixture(root.path(), 8123);
@@ -182,7 +247,10 @@ async fn diagnostics_and_config_api() {
     assert!(status["remote_ok"].is_null());
     assert!(!status.to_string().contains("fixture"));
     assert!(!remote.profiles().to_string().contains("token_file"));
-    let base = format!("http://127.0.0.1:{}", serve(remote.routes()).await);
+    let base = format!(
+        "http://127.0.0.1:{}",
+        serve(remote.routes(SharedBook::default())).await
+    );
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let doctor = client
         .get(format!("{base}/api/doctor"))
@@ -216,6 +284,7 @@ async fn diagnostics_and_config_api() {
         .await
         .unwrap();
     assert_eq!(result["running_port"], remote.port());
+    assert_eq!(result["history_cleared"], false);
     assert_eq!(result["restart_fields"], json!(["port"]));
     assert_eq!(events.try_recv().unwrap()["type"], "config");
 }
@@ -310,7 +379,7 @@ async fn upload_uses_files_host_and_profile() {
     let remote = fixture(root.path(), serve(upstream).await);
     let url = format!(
         "http://127.0.0.1:{}/api/upload",
-        serve(remote.routes()).await
+        serve(remote.routes(SharedBook::default())).await
     );
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let request = || {
@@ -334,7 +403,7 @@ async fn port_forward_reuse_and_tunnel_handshake() {
     let remote = fixture(root.path(), listener.local_addr().unwrap().port());
     let web = format!(
         "http://127.0.0.1:{}/api/port-forward",
-        serve(remote.routes()).await
+        serve(remote.routes(SharedBook::default())).await
     );
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let forward = async |id: &str| {
