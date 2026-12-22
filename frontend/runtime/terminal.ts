@@ -1,3 +1,4 @@
+import {NativeLayer} from './native-renderer.ts';
 import {parseInit, type TerminalInfo} from './protocol.ts';
 import {Channel} from './socket.ts';
 import type {ITheme, Terminal as XTerm} from '@xterm/xterm';
@@ -21,6 +22,7 @@ export class TerminalView {
   private readonly fitAddon: Fit;
   private readonly channel: Channel;
   private lastSize = '';
+  private native?: NativeLayer;
 
   constructor(tid: string, host: HTMLElement, theme: ITheme, onInit: (terminal: TerminalInfo) => void,
     saved?: ReadingPosition) {
@@ -39,10 +41,21 @@ export class TerminalView {
       if (/^https?:\/\//i.test(uri)) void openLink(uri);
     } : undefined));
     this.term.open(this.el);
+    const attach = () => NativeLayer.attach(this.el, this.term, reason => {
+      this.native = undefined;
+      this.el.dataset.renderer = 'fallback';
+      window.dispatchEvent(new CustomEvent('cmux-renderer-error', {detail: reason}));
+      this.fit();
+    });
+    this.native = attach();
     let restoreLine = saved?.line;
     this.channel = new Channel('/ws/terminal/' + encodeURIComponent(tid), {
       ready: reconnected => {
-        if (reconnected) this.term.reset();
+        if (reconnected) {
+          this.native?.dispose();
+          this.term.reset();
+          this.native = attach();
+        }
         this.lastSize = '';
         this.fit();
       },
@@ -51,7 +64,9 @@ export class TerminalView {
           // The service sends buffered output as the first binary frame on attach.
           const line = restoreLine;
           restoreLine = null;
-          this.term.write(new Uint8Array(data), line == null ? undefined : () => this.term.scrollToLine(line));
+          const bytes = new Uint8Array(data);
+          this.native?.write(bytes);
+          this.term.write(bytes, line == null ? undefined : () => this.term.scrollToLine(line));
           return;
         }
         const init = parseInit(data, tid);
@@ -79,7 +94,8 @@ export class TerminalView {
 
   fit() {
     if (!this.el.isConnected || !this.el.clientWidth || !this.el.clientHeight) return;
-    this.fitAddon.fit();
+    if (this.native) this.native.schedule();
+    if (!this.native || this.el.dataset.renderer !== 'windows') this.fitAddon.fit();
     this.resize(this.term.cols, this.term.rows);
   }
 
@@ -91,6 +107,7 @@ export class TerminalView {
   }
 
   dispose() {
+    this.native?.dispose();
     this.channel.dispose();
     this.term.dispose();
     this.el.remove();

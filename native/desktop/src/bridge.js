@@ -6,6 +6,7 @@
   const invoke = window.__TAURI_INTERNALS__.invoke;
   const call = (op, args = {}) => invoke('desktop', { nonce, action: {op, ...args} });
   const api = Object.freeze({
+    render: request => call('render', {request}),
     is_maximized: () => call('is_maximized'),
     minimize: () => call('minimize'),
     toggle_maximize: () => call('toggle_maximize'),
@@ -52,6 +53,14 @@
           typeof (await api.is_maximized()).maximized !== 'boolean') {
         throw new Error('Workbench or desktop bridge unavailable');
       }
+      // Exercise the actual HWND and packaged DLL on the Windows installer runner.
+      const layout = {x: 10, y: 20, width: 320, height: 160, dpi: 96, font: 11,
+        palette: [0x120c0a, 0xe1d5cb, 0x66442b, ...Array(16).fill(0xdddddd)]};
+      const grid = await api.render({kind: 'layout', id: 0, layout});
+      if (!(grid.cols > 1 && grid.rows > 1)) throw new Error('Invalid native terminal dimensions');
+      await api.render({kind: 'output', id: 0, data: 'Windows Terminal · 中文 \x1b[32mOK\x1b[0m'});
+      await api.render({kind: 'hide', id: 0});
+      await api.render({kind: 'close', id: 0});
       await call('smoke');
     } catch {
       await api.close();

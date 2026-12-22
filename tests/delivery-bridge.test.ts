@@ -42,6 +42,7 @@ test('desktop bridge scopes IPC to the main workbench and preserves file drops',
     window.__TAURI_INTERNALS__ = {invoke: async (cmd, {nonce, action}) => {
       if (cmd !== 'desktop' || nonce !== 'fixture') throw new Error('wrong transport');
       window.calls.push(action);
+      if (action.op === 'render' && action.request.kind === 'layout') return {cols: 42, rows: 10};
       if (action.op === 'choose_directory') return 'C:/test project';
       if (action.op === 'is_maximized') return {maximized: false};
       return true;
@@ -76,7 +77,7 @@ test('desktop bridge scopes IPC to the main workbench and preserves file drops',
     document.getElementById('browser-external').click();
     showBrowserNotification({workspace_name: 'project', title: 'ready'});
   })()`);
-  const calls = await page.evaluate<Array<{op: string}>>('calls');
+  const calls = await page.evaluate<Array<{op: string; request?: {kind: string}}>>('calls');
   for (const action of [
     {op: 'open_external', url: 'https://example.org/'},
     {op: 'notify', title: 'project', message: 'ready'},
@@ -85,6 +86,8 @@ test('desktop bridge scopes IPC to the main workbench and preserves file drops',
     assert.deepEqual(calls.find(call => call.op === action.op), action);
   }
   assert.ok(!calls.some(call => call.op === 'close'));
+  assert.deepEqual(calls.filter(c => c.op === 'render').map(c => c.request?.kind),
+    ['layout', 'output', 'hide', 'close']);
 
   await page.evaluate(() => {
     const dataTransfer = new DataTransfer();

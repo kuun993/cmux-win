@@ -1,5 +1,5 @@
 const {
-  TerminalView, trapTab, api, connectState, iterLeaves, findLeaf, findLeafByTerminal, allWorkspaceTerminals, summarize
+  TerminalView, rendererMode, saveRenderer, hasNativeRenderer, trapTab, api, connectState, iterLeaves, findLeaf, findLeafByTerminal, allWorkspaceTerminals, summarize
 } = CmuxRuntime;
 const state = {
   workspaces: [],
@@ -167,12 +167,32 @@ const CONFIG_FIELDS = [
   { key: 'tls', label: '使用 TLS', type: 'checkbox', hint: '默认服务器的远程服务连接' },
   { key: 'token_file', label: '令牌文件', type: 'text', hint: '本机 Bearer token 文件路径' },
   { key: 'shell_profile', label: '默认本地终端', type: 'select', hint: '本地终端与自定义命令使用' },
+  { key: 'terminal_renderer', label: '终端渲染引擎', type: 'select', hint: '适用于本地、SSH 和 Codex', local: true },
   { key: 'files_host', label: '文件上传 Host', type: 'text', hint: '远端文件服务 Ingress Host' },
   { key: 'upload_dir', label: '远端上传目录', type: 'text', hint: '上传文件保存到远端的目录' },
   { key: 'port', label: '本地服务端口', type: 'number', hint: '修改后需重启服务' },
   { key: 'proxy_port', label: '本机 WS 代理端口', type: 'number', hint: '修改后需重启服务' },
   { key: 'restore_sessions', label: '启动时恢复会话', type: 'checkbox', hint: '重启后自动拉起终端' },
 ];
+const RENDERERS = [
+  { id: 'xterm', label: 'xterm.js（兼容）' },
+  { id: 'auto', label: '自动选择' },
+  { id: 'windows', label: 'Windows Terminal（原生 · 实验性）' },
+];
+let fallbackReason = '';
+window.addEventListener('cmux-renderer-error', event => {
+  const reason = String(event.detail).slice(0, 100);
+  if (fallbackReason !== reason) showToast(reason + '，已使用 xterm.js。', 'warn', 5000);
+  fallbackReason = reason;
+});
+
+function rendererHint(value) {
+  if (value === 'xterm') return '兼容模式，保存后立即生效';
+  if (!hasNativeRenderer()) return '当前窗口仅支持 xterm.js';
+  if (fallbackReason && value === rendererMode()) return fallbackReason + '，已回退';
+  return value === 'auto' ? '优先原生显示，不可用时使用 xterm.js' : '原生显示，沿用现有输入方式';
+}
+
 let configPayloadData = null;
 let templatesCache = [];
 
@@ -1371,9 +1391,10 @@ function renderConfigForm(payload) {
       const sel = document.createElement('select');
       sel.className = 'config-input';
       sel.dataset.key = f.key;
+      sel.setAttribute('aria-label', f.label);
       const opts = f.key === 'shell_profile'
         ? (profiles.length ? profiles : [{ id: 'powershell', label: 'PowerShell' }])
-        : [];
+        : RENDERERS;
       for (const o of opts) {
         if (o.available === false) continue;
         const opt = document.createElement('option');
@@ -1382,6 +1403,13 @@ function renderConfigForm(payload) {
         sel.appendChild(opt);
       }
       sel.value = cfg[f.key] !== undefined ? cfg[f.key] : (opts[0] ? opts[0].id : '');
+      if (f.key === 'terminal_renderer') {
+        sel.value = rendererMode();
+        const hint = keyBox.querySelector('small');
+        const update = () => { hint.textContent = rendererHint(sel.value); };
+        sel.addEventListener('change', update);
+        update();
+      }
       row.appendChild(sel);
     } else if (f.type === 'checkbox') {
       const wrap = document.createElement('label');
@@ -1412,6 +1440,7 @@ function renderConfigForm(payload) {
 function collectConfigForm() {
   const out = {};
   for (const f of CONFIG_FIELDS) {
+    if (f.local) continue;
     const input = els.configForm.querySelector(`[data-key="${f.key}"]`);
     if (!input) continue;
     if (f.type === 'checkbox') out[f.key] = !!input.checked;
@@ -1434,6 +1463,7 @@ function showConfigMsg(text, kind) {
 
 async function saveConfigForm(restart) {
   const body = collectConfigForm();
+  const renderer = els.configForm.querySelector('[data-key="terminal_renderer"]').value;
   for (const key of ['port', 'proxy_port', 'remote_port']) {
     const v = body[key];
     if (!Number.isInteger(v) || v < 1 || v > 65535) {
@@ -1445,6 +1475,12 @@ async function saveConfigForm(restart) {
     const res = await api('/api/config', { method: 'POST', body });
     if (configPayloadData.config.default_remote_cwd !== res.config.default_remote_cwd) {
       localStorage.removeItem(remoteCwdKey('default'));
+    }
+    // Change the view only after Save succeeds. The service owns the live PTY.
+    if (saveRenderer(renderer)) {
+      fallbackReason = '';
+      for (const tid of [...views.keys()]) disposeView(tid);
+      renderLayout();
     }
     configPayloadData = res;
     if (res.shell_profiles) shellProfiles = res.shell_profiles;
@@ -1783,7 +1819,7 @@ function applyTheme(theme) {
   if (use) use.setAttribute('href', theme === 'light' ? '#i-moon' : '#i-sun');
   els.btnTheme.title = theme === 'light' ? '切换深色主题' : '切换浅色主题';
   for (const v of views.values()) {
-    try { v.term.options.theme = themeFor(); } catch (e) {}
+    try { v.term.options.theme = themeFor(); v.fit(); } catch (e) {}
   }
 }
 

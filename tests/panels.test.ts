@@ -484,3 +484,56 @@ test('split creation, workspace focus, terminal zoom and preview width stay scop
       document.querySelector('#browser-panel').getBoundingClientRect().left`);
   assert.deepEqual(errors, []);
 });
+
+test('renderer preference keeps the shell, handles overlays and falls back on control errors', options, async t => {
+  const {page, api, data, errors} = await desktop(t);
+  const {terminal} = await api('workspaces', {kind: 'shell', title: 'renderer', local_cwd: data});
+  await page.addInitScript(`window.framesSent = [];
+    window.cmuxDesktop = {api: {render: async r => {
+      window.framesSent.push(r);
+      if (window.rejectRender && r.kind === 'layout') throw Error('控件加载失败');
+      if (r.kind === 'layout') return {cols: 76, rows: 24};
+    }}};`);
+  await page.reload();
+  await page.waitForSelector('.xterm-helper-textarea', {state: 'attached'});
+  const select = page.getByLabel('终端渲染引擎');
+  await page.click('#btn-config');
+  assert.equal(await select.inputValue(), 'xterm');
+  await select.selectOption('windows');
+  await page.click('[data-close=modal-config]');
+  await page.locator('#modal-config').waitFor({state: 'hidden'});
+  await page.click('#btn-config');
+  await select.waitFor({state: 'visible'});
+  assert.equal(await select.inputValue(), 'xterm');
+  await select.selectOption('windows');
+  const saved = page.waitForRequest(r => r.url().endsWith('/api/config') && r.method() === 'POST');
+  await page.click('#config-save');
+  assert.ok(!('terminal_renderer' in (await saved).postDataJSON()));
+  await page.waitForSelector('#config-msg.ok');
+  await page.keyboard.press('Escape');
+  const native = '.term-view[data-renderer=windows]';
+  await page.waitForSelector(native);
+  const layout = await page.evaluate<{width: number; height: number; palette: number[]}>(
+    'framesSent.find(r => r.kind === "layout").layout');
+  assert.ok(layout.width > 0 && layout.height > 0);
+  assert.equal(layout.palette[0], 0x120c0a);
+  assert.equal(layout.palette.length, 19);
+  await page.locator('.term-host').click();
+  await page.keyboard.type('WT_UNIQUE');
+  await waitFor(async () => (await api('terminals/' + terminal.id + '/output?strip=1')).text.includes('WT_UNIQUE'));
+  await page.waitForFunction('framesSent.filter(r=>r.kind==="output").map(r=>r.data).join("").includes("WT_UNIQUE")');
+  await page.click('#btn-config');
+  await page.waitForFunction('framesSent.some(r=>r.kind==="hide")');
+  assert.equal(await select.inputValue(), 'windows');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector(native);
+  await page.evaluate('window.rejectRender = true');
+  await page.setViewportSize({width: 1100, height: 750});
+  await page.waitForSelector('.term-view[data-renderer=fallback]');
+  await page.waitForFunction('framesSent.some(r=>r.kind==="close")');
+  assert.ok((await api('state')).terminals[terminal.id].alive);
+  await page.locator('.term-host').click();
+  await page.keyboard.type('STILL_HERE');
+  await waitFor(async () => (await api('terminals/' + terminal.id + '/output?strip=1')).text.includes('STILL_HERE'));
+  assert.deepEqual(errors, []);
+});

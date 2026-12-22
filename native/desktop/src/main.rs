@@ -4,6 +4,8 @@
 mod desktop;
 #[cfg(any(windows, test))]
 mod policy;
+#[cfg(windows)]
+mod renderer;
 
 #[cfg(windows)]
 fn main() {
@@ -11,6 +13,9 @@ fn main() {
         .skip(1)
         .map(|arg| arg.into_string())
         .collect::<Result<Vec<_>, _>>();
+    if matches!(args.as_deref(), Ok([arg]) if arg == "--check-renderer") {
+        std::process::exit(if renderer::probe().is_ok() { 0 } else { 1 });
+    }
     let Some(options) = args.ok().and_then(|args| policy::Options::parse(&args)) else {
         eprintln!("Usage: cmux-desktop-host.exe [--smoke] http://127.0.0.1:PORT/?v=X.Y.Z");
         std::process::exit(2);

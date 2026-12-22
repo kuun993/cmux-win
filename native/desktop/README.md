@@ -41,3 +41,13 @@ if ($result.ExitCode -ne 0) { throw "Desktop smoke failed ($($result.ExitCode))"
 ```
 
 `--smoke` 在页面完成布局后检查首次启动面板、预览隔离和真实 IPC 响应，注册并注销快捷键，创建托盘图标，确认窗口隐藏和恢复，然后关闭窗口。成功退出码为 0，参数错误为 2，30 秒超时为 124，其他非零值表示失败。安装包测试 `windows/smoke.ts` 另行核对服务 PID 和就绪状态。目录选择框、外部浏览器、实际按键唤起和系统通知展示仍需 Windows 交互验收。
+
+## Windows Terminal 显示实验
+
+在 **配置 → 默认本地终端** 下方选择 **终端渲染引擎**，保存配置，关闭弹窗。首选项保存在当前窗口所属的本地站点，切换服务端口后需要重新选择。默认使用 xterm.js。自动选择会在桌面宿主支持时尝试原生控件，手动指定 Windows Terminal 时还会在不支持的窗口显示回退提示。
+
+标签栏显示 **WT 原生** 时，桌面宿主使用独立的子窗口显示当前终端内容。键盘、输入法和终端协议应答始终由 xterm.js 处理。选择文字、翻阅历史或打开弹窗时暂时露出 xterm.js，回到底部后恢复原生显示。切换设置会重新连接现有终端，不重启 Shell。重连时只能重放服务保留的缓冲区。此实验不启动 wt.exe，也不读取 Windows Terminal 的个人配置。
+
+Windows 安装包从 [CI.Microsoft.Terminal.Wpf 1.25.260303002](https://www.nuget.org/packages/CI.Microsoft.Terminal.Wpf/1.25.260303002) 提取微软签名的 x64 控件。构建时检查压缩包、DLL 哈希和发布者，运行时仅加载与宿主同目录且匹配固定哈希的 DLL。[原生接口](https://github.com/microsoft/terminal/blob/9ae724aa5b080aafbeea2bbf88db630b182cc802/src/cascadia/TerminalControl/HwndTerminal.hpp) 版本与 Rust 声明须一起核对。仅编译宿主的开发环境需要把同一份控件放在宿主旁，否则自动使用兼容显示。
+
+首次启用时，宿主在独立进程里预检控件，最长等待 8 秒。初始化、布局或输出返回错误后会回退到 xterm.js。预检通过后控件在桌面进程内运行，仍需在目标 Windows 设备上确认显卡驱动、不同显示缩放、中文输入、分屏焦点和关闭窗口等行为。服务独立保留运行中的会话。

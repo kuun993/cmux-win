@@ -119,6 +119,7 @@ fn notify(app: &AppHandle, title: &str, message: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Render { request: crate::renderer::Request },
     IsMaximized,
     Minimize,
     ToggleMaximize,
@@ -151,6 +152,7 @@ async fn desktop(
     let app = window.app_handle();
     let error = |e: tauri::Error| e.to_string();
     match action {
+        Action::Render { request } => return crate::renderer::dispatch(&window, request).await,
         Action::IsMaximized | Action::ToggleMaximize => {
             if matches!(action, Action::ToggleMaximize) {
                 if window.is_maximized().map_err(error)? {
@@ -233,6 +235,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .devtools(false)
         .disable_drag_drop_handler()
         .initialization_script(bridge)
+        .on_page_load(|window, event| {
+            if matches!(event.event(), tauri::webview::PageLoadEvent::Started) {
+                let _ = window.run_on_main_thread(crate::renderer::clear);
+            }
+        })
         .on_navigation(move |url| *url == page)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build()?;
