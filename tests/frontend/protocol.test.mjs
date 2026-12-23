@@ -72,6 +72,23 @@ test('disconnects never replay input, and disposal cancels stale callbacks', t =
   broadcast.dispose();
   t.mock.timers.tick(5000);
   assert.equal(sockets.length, 3);
+  const slow = new Channel('/ws/terminal/slow', {receive: data => received.push(data)});
+  sockets[3].onopen();
+  slow.pause();
+  sockets[3].onmessage({data:'after pause'});
+  t.mock.timers.tick(10000);
+  assert.equal(sockets.length, 4);
+  assert.equal(slow.send(frame), false);
+  assert.deepEqual(received.at(-1), {type:'wake'});
+  slow.resume();
+  slow.resume();
+  sockets[4].onopen();
+  assert.equal(sockets.length, 5);
+  assert.deepEqual(sockets[4].sent, []);
+  slow.pause();
+  slow.dispose();
+  slow.resume();
+  assert.equal(sockets.length, 5);
 });
 
 import {findLeafByTerminal, iterLeaves, summarize} from '../../frontend/runtime/layout.ts';
@@ -87,5 +104,15 @@ test('nested workspaces preserve visual order, active pane and state priority', 
   assert.deepEqual(summarize(ws, terms), {count: 3, state: 'blocked'});
   terms['c-t'].state = 'failed';
   assert.equal(summarize(ws, terms).state, 'failed');
+  assert.equal(summarize(ws, {'a-t':{state:'restoring'}}).state, 'restoring');
+  const child = {state:'working', activity_source:'process'};
+  const program = {state:'idle', activity_source:'program'};
+  assert.equal(summarize(ws, {'a-t': child}).state, 'process');
+  assert.equal(summarize(ws, {'b-t': program}).state, 'ready');
+  for (const state of ['working', 'blocked', 'done', 'error']) {
+    program.state = state;
+    assert.equal(summarize(ws, {'a-t': child, 'b-t': program}).state, state);
+  }
+  assert.equal(summarize(ws, {'a-t': {state:'working'}}).state, 'working');
   assert.deepEqual(iterLeaves(null), []);
 });

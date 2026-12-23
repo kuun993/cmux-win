@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { start, waitFor } from './harness.ts';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -37,6 +39,84 @@ test('real terminal reports shell-expanded values and keeps tabs and splits isol
   cli('close', w.id);
   assert.equal((await api('resources')).alive, 0);
 });
+test('an interactive shell tracks a quiet child until exit, even in an inactive workspace', async t => {
+  const { api, cli, data } = await start(t);
+  writeFileSync(join(data, 'quiet.cjs'), [
+    "const fs = require('node:fs');",
+    "fs.writeFileSync('started', 'ok');",
+    "setInterval(() => { if (fs.existsSync('finish')) process.exit(0); }, 60);",
+  ].join('\n'));
+  const {terminal} = await api('workspaces', {kind:'shell', shell_profile:'powershell', local_cwd:data});
+  const {terminal:other} = await api('workspaces', {kind:'shell', local_cwd:data});
+  const state = async (id: string) => (await api('state')).terminals[id].state;
+  cli('send', terminal.id, 'node quiet.cjs');
+  await delay(600);
+  assert.equal(await state(terminal.id), 'idle');
+  cli('send', terminal.id, '\\r');
+  await waitFor(() => existsSync(join(data, 'started')));
+  await waitFor(async () => await state(terminal.id) === 'working', 4);
+  assert.equal((await api('state')).terminals[terminal.id].activity_source, 'process');
+  await delay(900);
+  assert.equal(await state(terminal.id), 'working');
+  assert.equal(await state(other.id), 'idle');
+  writeFileSync(join(data, 'finish'), '');
+  await waitFor(async () => await state(terminal.id) === 'idle', 4);
+});
+test('a shell routes real hook commands to its own tab and keeps payloads out of state', async t => {
+  const { api, cli, data } = await start(t);
+  const {terminal} = await api('workspaces', {kind:'shell', shell_profile:'powershell', local_cwd:data});
+  const {terminal:other} = await api('workspaces', {kind:'shell', local_cwd:data});
+  const events = [
+    ['claude', 'SessionStart', 'idle'],
+    ['claude', 'UserPromptSubmit', 'working'],
+    ['claude', 'PermissionRequest', 'blocked'],
+    ['claude', 'SubagentStop', 'blocked'],
+    ['claude', 'PostToolUse', 'working'],
+    ['claude', 'Stop', 'done'],
+    ['claude', 'Stop', 'done'],
+    ['claude', 'SessionEnd', 'idle'],
+    ['gemini', 'BeforeAgent', 'working'],
+    ['gemini', 'AfterAgent', 'done'],
+    ['codex', 'UserPromptSubmit', 'working'],
+    ['codex', 'Interrupt', 'idle'],
+    ['kimi', 'TurnStarted', 'working'],
+    ['kimi', 'StopFailure', 'error'],
+    ['kimi', 'SessionEnd', 'idle'],
+  ];
+  writeFileSync(join(data, 'events.cjs'), [
+    "const fs = require('node:fs');",
+    "const {execFileSync} = require('node:child_process');",
+    "const events = " + JSON.stringify(events) + ";",
+    "let index = 0;",
+    "require('node:readline').createInterface({input:process.stdin}).on('line',()=>{",
+    "  if(index === events.length) process.exit(0);",
+    "  const [app, hook_event_name] = events[index];",
+    "  const input = JSON.stringify({hook_event_name, prompt:'private-hook-content'});",
+    "  const output = execFileSync(process.env.CMUX_WIN_EXE, ['cli','agent-hook',app], {input});",
+    "  if(output.length) throw Error('unexpected hook output');",
+    "  fs.writeFileSync('step' + ++index, 'ok');",
+    "});",
+    "fs.writeFileSync('step0', 'ok');",
+  ].join('\n'));
+  cli('send', terminal.id, 'node events.cjs\\r');
+  await waitFor(() => existsSync(join(data, 'step0')));
+  for (const [i, [app, event, expected]] of events.entries()) {
+    await api('terminals/' + terminal.id + '/input', {data:'next\r'});
+    await waitFor(() => existsSync(join(data, 'step' + (i + 1))));
+    const snapshot = await api('state');
+    const current = snapshot.terminals[terminal.id];
+    assert.equal(current.state, expected, app + ' ' + event);
+    assert.equal(current.activity_source, event === 'SessionEnd' ? 'terminal' : 'program');
+    assert.equal(current.alive, true);
+    assert.equal(snapshot.terminals[other.id].state, 'idle');
+    assert.doesNotMatch(JSON.stringify(snapshot), /private-hook-content/);
+  }
+  assert.deepEqual((await api('state')).notifications.map((n: any) => [n.program, n.state]), [
+    ['claude-code', 'blocked'], ['claude-code', 'done'], ['gemini-cli', 'done'], ['kimi-code', 'error'],
+  ]);
+  await api('terminals/' + terminal.id + '/input', {data:'exit\r'});
+});
+
 test('terminal websocket reads initial metadata, applies sizes, supports binary and JSON input', async (t) => {
   const { api, url } = await start(t);
   const { terminal } = await api('workspaces', { kind: 'shell' });
@@ -140,4 +220,164 @@ test('capturing launcher output returns while the detached service stays ready',
     call('stop');
     await waitFor(() => !existsSync(join(data, 'server.ready')));
   }
+});
+
+// The Windows test profile uses cmd /K, which stays open after echo.
+function echoAndExit(marker: string) {
+  return win ? `echo ${marker} & exit 0` : `echo ${marker}`;
+}
+
+test('a late terminal reply after exit keeps the output socket open and never enters a restarted process', async t => {
+  const { api, url } = await start(t);
+  const { terminal } = await api('workspaces', { kind: 'custom', command: echoAndExit('cmux_gone') });
+  await waitFor(async () => (await api('state')).terminals[terminal.id].state === 'exited');
+  const endpoint = url.replace('http', 'ws') + '/ws/terminal/' + terminal.id;
+  const ws = new WebSocket(endpoint);
+  t.after(() => ws.close());
+  const [init] = await once(ws, 'message');
+  const info = JSON.parse(init.data).terminal;
+  assert.equal(info.alive, false);
+  ws.send(JSON.stringify({ type: 'input', data: '\x1b[1;1R' }));
+  ws.send(Buffer.from('late input'));
+  await assert.rejects(api('terminals/' + terminal.id + '/input', { data: 'late input' }), /409/);
+  await delay(180);
+  assert.equal(ws.readyState, WebSocket.OPEN);
+  assert.ok(info.output_stream);
+  assert.equal(info.buffer_start, 0);
+  assert.ok(info.buffer_length > 0);
+  await api('terminals/' + terminal.id + '/restart', {});
+  await waitFor(() => ws.readyState === WebSocket.CLOSED);
+  await waitFor(async () => (await api('state')).terminals[terminal.id].state === 'exited');
+  const next = new WebSocket(endpoint);
+  t.after(() => next.close());
+  const [again] = await once(next, 'message');
+  const now = JSON.parse(again.data).terminal;
+  assert.equal(now.output_stream, info.output_stream);
+  assert.ok(now.buffer_length > info.buffer_length);
+  assert.doesNotMatch((await api('terminals/' + terminal.id + '/output')).text, /late input/);
+});
+
+test('short SSH attempts stay reconnecting until a process survives startup', { skip: win }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cmux-ssh-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  writeFileSync(join(dir, 'ssh'), '#!/bin/sh\nif test -e "$0.ready"; then echo connected; exec cat; fi\nexit 255\n', {mode: 0o700});
+  const path = process.env.PATH;
+  process.env.PATH = dir + ':' + path;
+  const app = await start(t, { profiles: [{id:'local', name:'test', ssh_target:'fixture.invalid'}] })
+    .finally(() => { process.env.PATH = path; });
+  const {terminal} = await app.api('workspaces', {kind:'ssh', profile_id:'local'});
+  await waitFor(async () => (await app.api('state')).terminals[terminal.id].state === 'reconnecting');
+  const ws = new WebSocket(app.url.replace('http', 'ws') + '/ws/state');
+  t.after(() => ws.close());
+  const events: any[] = [];
+  ws.onmessage = event => {
+    const data = JSON.parse(event.data);
+    if (data.terminal?.id === terminal.id) events.push(data.terminal);
+  };
+  await waitFor(() => events.some(e => !e.alive && e.state_detail.includes('2/5')));
+  assert.ok(events.every(e => e.state === 'reconnecting'));
+  writeFileSync(join(dir, 'ssh.ready'), '');
+  await waitFor(() => events.some(e => e.alive && e.state === 'idle'));
+});
+
+test('a multiline kimi resume launcher survives tab removal and service restart without running again', async t => {
+  const {api, data, stop, launch} = await start(t);
+  const marker = join(data, 'launches.txt');
+  const script = win
+    ? "function kimi { Add-Content launches.txt $args[0] }\nkimi resume"
+    : 'kimi() { echo "$1" >> launches.txt; }\nkimi resume';
+  const run = {kind:'custom', shell_profile:'powershell', local_cwd:data, command:script, remember_command:true};
+  const {workspace, terminal, command_saved} = await api('workspaces', run);
+  assert.equal(command_saved, true);
+  await waitFor(async () => (await api('state')).terminals[terminal.id].state === 'exited');
+  assert.equal(readFileSync(marker, 'utf8').trim(), 'resume');
+  assert.equal(terminal.spec.command, script);
+  assert.doesNotMatch(terminal.title, /[\r\n]/);
+  await api('workspaces/' + workspace.id, undefined, 'DELETE');
+  await stop();
+  await launch();
+  assert.equal((await api('state')).workspaces.length, 0);
+  assert.equal((await api('custom-command/powershell')).command, script);
+  assert.equal((await api('custom-command/cmd')).command, '');
+  await assert.rejects(api('workspaces', {...run, command:'   '}), /400/);
+  await api('workspaces', {...run, command:'echo temporary', remember_command:false});
+  assert.equal((await api('custom-command/powershell')).command, script);
+  assert.equal(readFileSync(marker, 'utf8').trim(), 'resume');
+  await api('custom-command/powershell', undefined, 'DELETE');
+  assert.equal((await api('custom-command/powershell')).command, '');
+});
+
+test('empty workspaces keep separate custom launchers through rename and restart', async t => {
+  const {api, data, stop, launch} = await start(t);
+  const run = {kind:'custom', shell_profile:'powershell', local_cwd:data, remember_command:true};
+  const close = async ({workspace:w, terminal:t}:any) => {
+    await waitFor(async () => (await api('state')).terminals[t.id].state === 'exited');
+    await api('workspaces/' + w.id + '/tabs/' + w.layout.id + '/' + t.id, undefined, 'DELETE');
+  };
+  const command = (win ? 'Add-Content once.txt once' : 'echo once >> once.txt') + '\necho saved_first';
+  const a = await api('workspaces', {...run, title:'  采购订单  ', command});
+  assert.equal(a.workspace.name, '采购订单');
+  assert.equal(a.terminal.title, '采购订单');
+  const first = 'workspaces/' + a.workspace.id;
+  await api(first + '/rename', {name:'采购订单（本地）'});
+  await close(a);
+  const b = await api('workspaces', {...run, title:'另一项目', command:'echo saved_second'});
+  const second = 'workspaces/' + b.workspace.id;
+  await close(b);
+  await stop();
+  await launch();
+  const state = await api('state');
+  assert.equal(state.workspaces[0].name, '采购订单（本地）');
+  assert.equal(state.workspaces[0].layout, null);
+  assert.equal(state.workspaces[0].has_saved_command, true);
+  assert.deepEqual(state.terminals, {});
+  assert.ok(!JSON.stringify(state).includes('saved_first'));
+  const saved = await api(first + '/custom-command');
+  assert.equal(saved.shell_profile, run.shell_profile);
+  assert.equal(saved.local_cwd, data);
+  assert.equal(saved.command, command);
+  assert.ok(!readFileSync(join(data, 'state.json'), 'utf8').includes('saved_first'));
+  assert.equal((await api(second + '/custom-command')).command, 'echo saved_second');
+  assert.equal(readFileSync(join(data, 'once.txt'), 'utf8').trim(), 'once');
+  await assert.rejects(api(first + '/terminals', {...run, command:'   '}), /400/);
+  assert.equal((await api(first + '/custom-command')).command, command);
+  await close(await api(first + '/terminals', {...run, command:'echo temporary', remember_command:false}));
+  assert.equal((await api(first + '/custom-command')).command, '');
+  assert.equal((await api('custom-command/powershell')).command, 'echo saved_second');
+  await api(second + '/custom-command', undefined, 'DELETE');
+  assert.equal((await api(second + '/custom-command')).command, '');
+  await stop();
+  await launch();
+  assert.ok((await api('state')).workspaces.every((w:any) => !w.has_saved_command));
+  await api(first, undefined, 'DELETE');
+  await assert.rejects(api(first + '/custom-command'), /404/);
+});
+
+test('a workspace save failure reports the running command without requesting a retry', async t => {
+  const {api, data} = await start(t);
+  const path = join(data, 'state.json');
+  await rm(path, {force:true});
+  await mkdir(path);
+  const command = echoAndExit('started_once');
+  const result = await api('workspaces', {
+    kind:'custom', title:'保存失败', command, remember_command:true,
+  });
+  assert.equal(result.command_saved, false);
+  const tid = result.terminal.id;
+  await waitFor(async () => (await api('state')).terminals[tid].state === 'exited');
+  assert.match((await api('terminals/' + tid + '/output?strip=1')).text, /started_once/);
+  assert.deepEqual(Object.keys((await api('state')).terminals), [tid]);
+  const url = 'workspaces/' + result.workspace.id + '/custom-command';
+  await assert.rejects(api(url, undefined, 'DELETE'), /无法保存工作区/);
+  assert.equal((await api(url)).command, command);
+});
+
+test('overlapping stop requests schedule only one service transition', async t => {
+  const {api} = await start(t);
+  const {instance} = await api('ready');
+  assert.ok(instance);
+  const replies = await Promise.all([api('shutdown', {}), api('shutdown', {})]);
+  assert.ok(replies.every(reply => reply.instance === instance));
+  assert.equal(replies.filter(reply => reply.pending === false).length, 1);
+  assert.equal(replies.filter(reply => reply.pending === true).length, 1);
 });

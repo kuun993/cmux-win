@@ -220,12 +220,18 @@ impl Paths {
             .spawn()?;
         Ok(())
     }
-    fn window(&self) -> Result<()> {
+    fn window(&self, service: &Value) -> Result<()> {
         if env::var_os("CMUX_WIN_NO_OPEN").is_some() {
             return Ok(());
         }
         let mode = env::var("CMUX_WIN_WINDOW").unwrap_or_default();
-        let url = format!("{}/?v={}", self.url(), self.version);
+        // An upgrade leaves live terminals on the previous service. Its HTML
+        // must not be cached under the newly installed version's URL.
+        let version = service["version"]
+            .as_str()
+            .filter(|v| update::version(v).is_ok())
+            .unwrap_or(&self.version);
+        let url = format!("{}/?v={version}", self.url());
         if mode != "edge" {
             let host = self.bin("desktop-host");
             let started = Command::new(host)
@@ -264,13 +270,16 @@ impl Paths {
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
-    let p = Paths::load()?;
     let args: Vec<_> = env::args().skip(1).collect();
     let first = args.first().map(String::as_str).unwrap_or("");
-    let client = cli::Client::new(&p)?;
-    if env::current_exe()?.file_stem() == Some(std::ffi::OsStr::new("cmux")) {
-        return client.run(args).await;
+    if first == "cli" {
+        return cli::run(args[1..].to_vec()).await;
     }
+    if env::current_exe()?.file_stem() == Some(std::ffi::OsStr::new("cmux")) {
+        return cli::run(args).await;
+    }
+    let p = Paths::load()?;
+    let client = cli::Client::new(&p)?;
     match first {
         "--version" => println!("{}", p.version),
         "serve" | "restart-service" => {
@@ -282,7 +291,6 @@ async fn main() -> Result<()> {
                 return Err(e);
             }
         }
-        "cli" => return client.run(args[1..].to_vec()).await,
         "update" => {
             return update::run(
                 &p,
@@ -313,10 +321,15 @@ async fn main() -> Result<()> {
             "cmux-win [--folder PATH | --version | serve | stop | cli --help | update status]"
         ),
         "" | "--folder" => {
-            if !client.ready().await {
+            let service = if let Some(info) = client.ready_info().await {
+                info
+            } else {
                 p.detach("serve")?;
                 let start = std::time::Instant::now();
-                while !client.ready().await {
+                loop {
+                    if let Some(info) = client.ready_info().await {
+                        break info;
+                    }
                     ensure!(
                         start.elapsed() < Duration::from_secs(30),
                         "启动超时，请检查 {}",
@@ -324,7 +337,7 @@ async fn main() -> Result<()> {
                     );
                     sleep(Duration::from_millis(120)).await
                 }
-            }
+            };
             if first == "--folder" {
                 let dir = std::path::absolute(args.get(1).context("需要项目目录")?)?;
                 ensure!(dir.is_dir(), "项目目录不存在");
@@ -339,7 +352,7 @@ async fn main() -> Result<()> {
             if p.key.is_some() && !p.manual_only && p.data.join("auto-update.enabled").exists() {
                 let _ = p.detach("auto-update");
             }
-            p.window()?;
+            p.window(&service)?;
         }
         _ => bail!("未知命令，使用 cmux-win --help"),
     }

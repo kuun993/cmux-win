@@ -38,12 +38,19 @@ fn restore(app: &AppHandle) -> tauri::Result<()> {
     window.set_focus()
 }
 
-fn to_tray(window: &WebviewWindow) -> tauri::Result<()> {
+fn to_tray(window: &WebviewWindow, english: bool) -> tauri::Result<()> {
     let app = window.app_handle();
-    if app.tray_by_id(WINDOW).is_none() {
-        let open = MenuItem::with_id(app, "open", "打开工作台", true, None::<&str>)?;
-        let close = MenuItem::with_id(app, "close", "关闭窗口（保留服务）", true, None::<&str>)?;
-        let menu = Menu::with_items(app, &[&open, &close])?;
+    let (open, close) = if english {
+        ("Open workspace", "Close window (keep service running)")
+    } else {
+        ("打开工作台", "关闭窗口（保留服务）")
+    };
+    let open = MenuItem::with_id(app, "open", open, true, None::<&str>)?;
+    let close = MenuItem::with_id(app, "close", close, true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &close])?;
+    if let Some(tray) = app.tray_by_id(WINDOW) {
+        tray.set_menu(Some(menu))?;
+    } else {
         let icon = app.default_window_icon().ok_or_else(|| {
             tauri::Error::InvalidIcon(std::io::Error::other("Missing application icon"))
         })?;
@@ -119,16 +126,31 @@ fn notify(app: &AppHandle, title: &str, message: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Render {
+        request: crate::renderer::Request,
+    },
     IsMaximized,
     Minimize,
     ToggleMaximize,
     Drag,
-    SetTheme { theme: Theme },
+    SetTheme {
+        theme: Theme,
+    },
     ChooseDirectory,
-    OpenExternal { url: String },
-    ToTray,
-    Hotkey { enabled: bool },
-    Notify { title: String, message: String },
+    OpenExternal {
+        url: String,
+    },
+    ToTray {
+        #[serde(default)]
+        english: bool,
+    },
+    Hotkey {
+        enabled: bool,
+    },
+    Notify {
+        title: String,
+        message: String,
+    },
     Close,
     Smoke,
 }
@@ -151,6 +173,7 @@ async fn desktop(
     let app = window.app_handle();
     let error = |e: tauri::Error| e.to_string();
     match action {
+        Action::Render { request } => return crate::renderer::dispatch(&window, request).await,
         Action::IsMaximized | Action::ToggleMaximize => {
             if matches!(action, Action::ToggleMaximize) {
                 if window.is_maximized().map_err(error)? {
@@ -178,7 +201,7 @@ async fn desktop(
                 policy::external(&url).is_some_and(|u| webbrowser::open(u.as_str()).is_ok())
             ));
         }
-        Action::ToTray => return Ok(json!(to_tray(&window).is_ok())),
+        Action::ToTray { english } => return Ok(json!(to_tray(&window, english).is_ok())),
         Action::Hotkey { enabled } => return Ok(json!(hotkey(app, enabled))),
         Action::Notify { title, message } => return Ok(json!(notify(app, &title, &message))),
         Action::Close => window.close().map_err(error)?,
@@ -194,10 +217,13 @@ async fn desktop(
 
 fn smoke_checks(window: &WebviewWindow) -> tauri::Result<bool> {
     let app = window.app_handle();
-    if !window.is_visible()? || !hotkey(app, true) || !hotkey(app, false) {
+    if window.is_decorated()? || !window.is_resizable()? || !window.is_visible()? {
         return Ok(false);
     }
-    to_tray(window)?;
+    if !hotkey(app, true) || !hotkey(app, false) {
+        return Ok(false);
+    }
+    to_tray(window, false)?;
     let hidden = !window.is_visible()? && app.tray_by_id(WINDOW).is_some();
     restore(app)?;
     Ok(hidden && window.is_visible()?)
@@ -228,11 +254,18 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .min_inner_size(820., 540.)
         .prevent_overflow()
         .center()
-        .decorations(true)
+        .decorations(false)
+        .resizable(true)
+        .shadow(true)
         .theme(Some(Theme::Dark))
         .devtools(false)
         .disable_drag_drop_handler()
         .initialization_script(bridge)
+        .on_page_load(|window, event| {
+            if matches!(event.event(), tauri::webview::PageLoadEvent::Started) {
+                let _ = window.run_on_main_thread(crate::renderer::clear);
+            }
+        })
         .on_navigation(move |url| *url == page)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build()?;

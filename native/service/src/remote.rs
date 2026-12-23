@@ -15,6 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use profile::Profile;
+pub(crate) use proxy::valid_thread;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -58,6 +59,7 @@ fn defaults() -> Value {
     json!({"port":18791,"proxy_port":18790,"remote_host":"127.0.0.1","remote_port":8123,
         "remote_ingress_host":"codex.example.com","token_file":"~/.cmux-win/ws-token",
         "default_remote_cwd":"/workspace","shell":"powershell.exe","shell_profile":"powershell",
+        "terminal_buffer_mb":16,"terminal_scrollback":50000,
         "files_host":"files.example.com","upload_dir":"/tmp/cmux-uploads","restore_sessions":true,
         "restore_history":false,"tls":false,"active_profile":"default","profiles":[]})
 }
@@ -72,6 +74,15 @@ fn update(cfg: &mut Value, delta: &Value) -> Result<()> {
     for k in ["port", "proxy_port", "remote_port"] {
         let p = port(&cfg[k]).with_context(|| format!("{k} 必须在 1-65535"))?;
         cfg[k] = json!(p);
+    }
+    for (key, min, max) in [
+        ("terminal_buffer_mb", 1, 64),
+        ("terminal_scrollback", 10_000, 200_000),
+    ] {
+        ensure!(
+            cfg[key].as_u64().is_some_and(|n| (min..=max).contains(&n)),
+            "{key} 必须是 {min} 到 {max} 之间的整数"
+        );
     }
     ensure!(
         cfg["port"] != cfg["proxy_port"],
@@ -130,6 +141,17 @@ struct Session {
     route: String,
     retry: bool,
     changes: Value,
+    // Consumed once by the live terminal. Never part of the persisted spec.
+    activity: Option<CodexActivity>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexActivity {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
 }
 
 struct StateData {
@@ -232,6 +254,15 @@ impl Remote {
     pub fn config(&self) -> Value {
         self.state.lock().unwrap().cfg.clone()
     }
+    pub fn buffer_limit(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.cfg["terminal_buffer_mb"].as_u64().unwrap() as usize * 1024 * 1024
+    }
+    pub fn scrollback(&self) -> u64 {
+        self.state.lock().unwrap().cfg["terminal_scrollback"]
+            .as_u64()
+            .unwrap()
+    }
     pub fn profiles(&self) -> Value {
         json!(self.state.lock().unwrap().profiles)
     }
@@ -266,6 +297,7 @@ impl Remote {
             route: route.clone(),
             retry: spec["_retry"] == true,
             changes: json!({}),
+            activity: None,
         };
         state.sessions.insert(tid.into(), session);
         Ok((key, route))
@@ -273,7 +305,17 @@ impl Remote {
     pub fn revoke(&self, tid: &str) {
         if let Some(session) = self.state.lock().unwrap().sessions.get_mut(tid) {
             session.route.clear();
+            session.activity = None;
         }
+    }
+    pub fn take_activity(&self, tid: &str) -> Option<CodexActivity> {
+        self.state
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(tid)?
+            .activity
+            .take()
     }
     pub fn unregister(&self, tid: &str) {
         self.state.lock().unwrap().sessions.remove(tid);
@@ -388,6 +430,7 @@ impl Remote {
             "default_remote_cwd":active.default_remote_cwd,"proxy_port":self.proxy_port,"port":self.port,
             "codex_argv":shell::codex_argv().unwrap_or_default(),"config_file":self.file,
             "token_file":active.token_file,"files_host":active.files_host,"upload_dir":active.upload_dir,
+            "terminal_buffer_mb":cfg["terminal_buffer_mb"],"terminal_scrollback":cfg["terminal_scrollback"],
             "shell_profile":cfg["shell_profile"],"shell_profiles":shell::shells()})
     }
 
@@ -418,21 +461,33 @@ async fn config_post(
     Extension(book): Extension<SharedBook>,
     Json(body): Json<Value>,
 ) -> Reply {
-    // Serialize history toggles with snapshots, taking the book before remote
+    // Serialize history and buffer changes with snapshots, taking the book before remote
     // state. The blocking task owns the guard even if the client disconnects.
-    let mut guard = if body["restore_history"].is_boolean() {
+    let resize = body.get("terminal_buffer_mb").is_some();
+    let mut guard = if resize || body["restore_history"].is_boolean() {
         Some(book.lock_owned().await)
     } else {
         None
     };
     tokio::task::spawn_blocking(move || {
         let Json(mut result) = remote.save(&body, false)?;
+        if resize && let Some(book) = guard.as_mut() {
+            let limit = remote.buffer_limit();
+            for t in book.terms.values_mut() {
+                t.buffer.set_limit(limit);
+            }
+        }
         let mut cleared = false;
         if body["restore_history"] == false
             && let Some(book) = guard.as_mut()
         {
             for t in book.terms.values_mut() {
                 t.encrypted = None;
+                if t.restored_output.take().is_some() {
+                    let _ = remote
+                        .events
+                        .send(json!({"type":"terminal","terminal":t.meta()}));
+                }
                 t.dirty = true;
             }
             cleared = crate::history::clear(&remote.file.with_file_name("state.json")).is_ok();

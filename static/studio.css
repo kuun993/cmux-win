@@ -66,9 +66,9 @@
 }
 #studio-checks strong { font-weight:500; }
 #studio-checks small { font-size:11px; margin-left:6px; color:var(--muted); }
-#studio-checks span { color:var(--text-2); }
-#studio-checks .ready span { color:var(--ok); }
-#studio-checks .missing span, #studio-message.warning { color:var(--warn); }
+#studio-checks div > span { color:var(--text-2); }
+#studio-checks .ready > span { color:var(--ok); }
+#studio-checks .missing > span, #studio-message.warning { color:var(--warn); }
 #studio-doctor .studio-history { color:var(--text); font-size:13px; font-weight:600; }
 #studio-history-tip, #studio-unsupported { margin-left:22px; }
 #studio-unsupported { color:var(--muted); }

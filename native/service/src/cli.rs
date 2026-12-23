@@ -1,7 +1,34 @@
+mod agent_hook;
+
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Parser;
 use reqwest::Method;
+
+// Global CLI hooks also run outside cmux. Dispatch before loading paths,
+// creating a data directory, or consulting any saved service configuration.
+pub async fn run(mut args: Vec<String>) -> Result<()> {
+    if args.first().is_some_and(|x| x == "--json") {
+        args.remove(0);
+    }
+    match args.first().map(String::as_str) {
+        Some("agent-hook") => {
+            if let [_, name] = args.as_slice() {
+                agent_hook::report(name).await;
+            }
+            Ok(())
+        }
+        Some("agent-hook-config") => {
+            ensure!(
+                args.len() == 2,
+                "agent-hook-config claude|gemini|codex|kimi"
+            );
+            println!("{}", agent_hook::config(&args[1])?);
+            Ok(())
+        }
+        _ => Client::new(&Paths::load()?)?.run(args).await,
+    }
+}
 
 pub struct Client {
     base: String,
@@ -66,18 +93,21 @@ impl Client {
         })
     }
     pub async fn ready(&self) -> bool {
-        let request = self
+        self.ready_info().await.is_some()
+    }
+    pub async fn ready_info(&self) -> Option<Value> {
+        let response = self
             .client
             .get(format!("{}ready", self.base))
-            .timeout(Duration::from_secs(2));
-        let Ok(response) = request.send().await else {
-            return false;
-        };
-        response.status().is_success()
-            && response
-                .json::<Value>()
-                .await
-                .is_ok_and(|v| v["app"] == "cmux-win")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let info = response.json::<Value>().await.ok()?;
+        (info["app"] == "cmux-win").then_some(info)
     }
     async fn request(&self, m: Method, path: &str, data: Value) -> Result<Value> {
         let mut req = self.client.request(m, format!("{}{}", self.base, path));
@@ -207,10 +237,7 @@ impl Client {
         }
         Ok(result)
     }
-    pub async fn run(&self, mut args: Vec<String>) -> Result<()> {
-        if args.first().is_some_and(|x| x == "--json") {
-            args.remove(0);
-        }
+    async fn run(&self, mut args: Vec<String>) -> Result<()> {
         let cmd = args.first().cloned().unwrap_or_default();
         let mut body = json!({});
         if matches!(cmd.as_str(), "new" | "tab" | "split")
@@ -223,7 +250,7 @@ impl Client {
         let a = |n| arg(&args, n);
         match cmd.as_str() {
             "" | "help" | "--help" | "-h" => println!(
-                "cmux status | doctor | resources | profiles [id] | list | new shell|cmd|ssh|codex|wsl [args] | tab | split | activate | close | send | read | notify | browser --help"
+                "cmux status | doctor | resources | profiles [id] | list | new shell|cmd|ssh|codex|wsl [args] | tab | split | activate | close | send | read | notify | browser --help\ncmux agent-hook-config claude|gemini|codex|kimi\ncmux agent-hook claude|gemini|codex|kimi < event.json"
             ),
             "status" | "doctor" | "resources" => {
                 println!("{}", serde_json::to_string_pretty(&self.get(&cmd).await?)?)

@@ -1,9 +1,13 @@
+import {t} from './i18n.ts';
+
 // Version 1 is the existing local service protocol. Keep the wire names stable
 // so that an open window can reconnect during a side-by-side upgrade.
 export interface Workspace {
   id: string;
   name: string;
   task_id?: string;
+  has_saved_command?: boolean;
+  template_id?: string;
   layout: Layout | null;
 }
 export type Layout =
@@ -16,11 +20,21 @@ export interface TerminalInfo {
   kind: 'shell' | 'custom' | 'ssh' | 'codex' | 'task';
   state: string;
   alive: boolean;
+  activity_source?: 'terminal' | 'process' | 'program' | 'proxy';
+  program?: string | null;
+  // Present on terminal socket init only. Older services replay without offsets.
+  output_stream?: string;
+  buffer_start?: number;
+  buffer_length?: number;
+  replay_modes?: number[];
+  terminal_scrollback?: number;
+  has_restored_output?: boolean;
   preview_urls?: string[];
   spec: {profile_id?: string; task_id?: string; local_cwd?: string; shell_profile?: string};
 }
 interface Notice {
   id: string;
+  program?: string | null;
   title: string;
   workspace_id: string | null;
   terminal_id: string | null;
@@ -33,6 +47,7 @@ export interface Snapshot {
 }
 export type StateEvent =
   | {type: 'wake'}
+  | {type: 'config'; scrollback: number}
   | {type: 'state'; state: Snapshot}
   | {type: 'terminal'; terminal: TerminalInfo}
   | {type: 'notify'; notification: Notice}
@@ -82,6 +97,12 @@ export function parseStateEvent(text: string): StateEvent | undefined {
   if (!record(msg)) return;
   switch (msg.type) {
     case 'wake': return {type: 'wake'};
+    case 'config': {
+      const config = record(msg.config) ? msg.config.config : null;
+      if (record(config) && typeof config.terminal_scrollback === 'number')
+        return {type: 'config', scrollback: config.terminal_scrollback};
+      break;
+    }
     case 'state': {
       if (validSnapshot(msg.state)) return {type: 'state', state: msg.state};
       break;
@@ -149,7 +170,7 @@ export async function api<K extends keyof Responses>(url: K, opts: Options = {})
     const message = record(result) && typeof result.error === 'string' ? result.error : 'HTTP ' + response.status;
     throw new Error(message);
   }
-  if (url === '/api/state' && !validSnapshot(result)) throw new Error('工作区数据不完整');
-  if (!record(result)) throw new Error('服务没有返回有效的数据');
+  if (url === '/api/state' && !validSnapshot(result)) throw new Error(t('工作区数据不完整', 'Incomplete workspace data'));
+  if (!record(result)) throw new Error(t('服务没有返回有效的数据', 'Invalid response from the service'));
   return result as Responses[K];
 }

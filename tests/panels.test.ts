@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { chromium } from 'playwright-core';
+import { chromium, type Page } from 'playwright-core';
 import { start, waitFor } from './harness.ts';
+import { stampIndex } from '../windows/build.ts';
 
 const options = {
   skip: process.env.CMUX_WIN_BROWSER_TEST !== '1' && process.env.CMUX_BROWSER_TEST !== '1',
@@ -52,6 +54,108 @@ const updateStatus = {
   installed: true, version: '1.0.0', current: '1.0.0', install_dir: 'C:/Program Files/cmux-win',
   channel: 'stable', automatic: false, manual_only: false, report: '上次结果 <b>测试</b>',
 };
+
+test('language changes are local, reversible and keep live terminal content intact', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const posts: string[] = [];
+  page.on('request', req => {
+    if (req.method() === 'POST' && /\/api\/(config|restart)$/.test(req.url())) posts.push(req.url());
+  });
+  // Reopening settings fetches a fresh form while the previous one is still hidden.
+  const locale = page.locator('#setting-language:visible');
+  const save = page.locator('#config-save');
+  await page.click('#btn-config');
+  assert.equal(await locale.inputValue(), 'zh-CN');
+  await locale.selectOption('en');
+  await page.keyboard.press('Escape');
+  await page.click('#btn-config');
+  assert.equal(await locale.inputValue(), 'zh-CN');
+  await locale.selectOption('en');
+  await save.click();
+  await page.waitForSelector('html[lang=en] #config-msg.ok');
+  assert.equal(await save.innerText(), 'Save settings');
+  assert.equal(await page.innerText('#btn-config'), 'Settings');
+  assert.equal(await page.innerText('#btn-custom'), 'Run command');
+  assert.equal(await page.innerText('#config-form label[for=setting-language]'), 'Language');
+  assert.match(await page.innerText('#config-advanced summary'), /Advanced settings/);
+  assert.match(await page.innerText('#update-entry'), /Version and updates/);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#first-run:not([hidden])');
+  assert.match(await page.innerText('#first-run'), /Open a local project/);
+  await page.reload();
+  await page.waitForSelector('html[lang=en] #profile-select:enabled');
+  assert.equal(await page.textContent('#btn-profiles'), 'Manage servers');
+  await page.click('#sidebar [data-tool=doctor]');
+  await page.waitForSelector('#studio-doctor[open]');
+  assert.equal(await page.innerText('#diagnostics-title'), 'Environment and recovery');
+  await page.keyboard.press('Escape');
+  const {terminal} = await api('workspaces', {kind:'shell', title:'管理服务器'});
+  await page.waitForSelector('.term-view');
+  const view = 'views.get(' + JSON.stringify(terminal.id) + ')';
+  await page.evaluate('window.beforeSwitch = ' + view);
+  await api('terminals/' + terminal.id + '/input', {data:'echo KEEP_ME\r'});
+  await page.waitForFunction('document.querySelector(".xterm-rows").textContent.includes("KEEP_ME")');
+  await page.click('#btn-config');
+  assert.equal(await locale.inputValue(), 'en');
+  await locale.selectOption('zh-CN');
+  await save.click();
+  await page.waitForSelector('html[lang=zh-CN] #config-msg.ok');
+  assert.equal(await save.innerText(), '保存配置');
+  assert.equal(await page.innerText('#btn-config'), '配置');
+  assert.equal(await page.innerText('#active-title'), '管理服务器');
+  assert.equal(await page.evaluate('window.beforeSwitch === ' + view), true);
+  assert.match(await page.textContent('.xterm-rows') ?? '', /KEEP_ME/);
+  assert.deepEqual(posts, []);
+  assert.deepEqual(errors, []);
+});
+
+test('a language change follows the result of a combined settings save', options, async t => {
+  const {page, errors} = await desktop(t);
+  const writes: Record<string, unknown>[] = [];
+  await page.route('**/api/config', async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    writes.push(route.request().postDataJSON());
+    if (writes.length === 1) return route.fulfill({status:400, json:{error:'fixture'}});
+    return route.continue();
+  });
+  await page.click('#btn-config');
+  await page.selectOption('#setting-language', 'en');
+  await page.fill('#setting-default_remote_cwd', '/workspace/项目');
+  await page.click('#config-save');
+  await page.waitForSelector('#config-msg.error');
+  assert.equal(await page.getAttribute('html', 'lang'), 'zh-CN');
+  assert.equal(await page.inputValue('#setting-language'), 'en');
+  await page.click('#config-save');
+  await page.waitForSelector('html[lang=en] #config-msg.ok');
+  assert.equal(await page.inputValue('#setting-default_remote_cwd'), '/workspace/项目');
+  assert.equal(writes.length, 2);
+  assert.ok(writes.every(body => !('language' in body)));
+  assert.deepEqual(errors, []);
+});
+
+test('a stale window distinguishes its UI from the running service and refreshes without stopping it', options, async t => {
+  const { page, api, errors } = await desktop(t);
+  const original = await readFile('static/index.html', 'utf8');
+  let ui = '0.0.4';
+  const pid = (await api('resources')).process_id;
+  await page.route('**/?v=1.0.0', route => route.fulfill({ contentType: 'text/html', body: stampIndex(original, ui) }));
+  await page.route('**/api/update', route => route.fulfill({ json: updateStatus }));
+  await page.goto(new URL('/?v=1.0.0', page.url()).href);
+  async function versions() {
+    await page.click('#btn-config');
+    await page.getByRole('button', { name: '版本与更新' }).click();
+    await page.locator('.update-versions').waitFor();
+    return page.locator('.update-versions strong').allTextContents();
+  }
+  assert.deepEqual(await versions(), ['1.0.0', '1.0.0', '0.0.4']);
+  ui = '1.0.0';
+  const refresh = page.getByRole('button', { name: '刷新界面' });
+  await Promise.all([page.waitForEvent('load'), refresh.click()]);
+  assert.deepEqual(await versions(), ['1.0.0', '1.0.0', '1.0.0']);
+  assert.equal(await refresh.count(), 0);
+  assert.equal((await api('resources')).process_id, pid);
+  assert.deepEqual(errors, []);
+});
 
 test('settings preserve edits and install only the checked version after confirmation', options, async t => {
   const { page, errors } = await desktop(t);
@@ -340,6 +444,72 @@ test('desktop files preserve edits and support drag, clipboard, upload and downl
   assert.deepEqual(errors, []);
 });
 
+test('automation opens a typed port or the current redirected page on this computer', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const server = createServer((req, res) => {
+    if (req.url === '/from?test=1') res.writeHead(302, {location:'/result?view=full#now'}).end();
+    else res.writeHead(200, {'Content-Type':'text/html'}).end('<title>Browser fixture</title>ready');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const binding = server.address();
+  assert.ok(binding && typeof binding !== 'string');
+  const to = 'http://127.0.0.1:' + binding.port + '/result?view=full#now';
+  const forwards: unknown[] = [];
+  await page.route('**/api/port-forward', route => {
+    forwards.push(route.request().postDataJSON());
+    return route.fulfill({json:{local_port:binding.port}});
+  });
+  await api('config', {profiles:[{id:'remote',name:'开发机',ssh_target:'devbox'}]});
+  await page.evaluate('refreshStatus()');
+  await page.evaluate('window.opened=[];window.cmuxDesktop={api:{open_external:async url=>{opened.push(url);return true}}};workspaceBrowser.open()');
+  const button = page.getByRole('button',{name:'在本机浏览器打开'});
+  assert.ok(await button.isVisible());
+  assert.ok(await button.isDisabled());
+  await page.fill('#wb-address', '5173');
+  await button.click();
+  assert.deepEqual(await page.evaluate('opened'), ['http://localhost:5173/']);
+  assert.equal(await page.locator('#wb-surfaces option').count(), 0);
+  await page.focus('#wb-host');
+  await page.selectOption('#wb-host','remote');
+  await page.fill('#wb-address','localhost:5173/from?test=1');
+  await page.click('#wb-open');
+  await page.waitForSelector('#wb-screen:visible');
+  await page.waitForFunction('document.querySelector("#wb-address").value==="" && document.querySelector("#wb-url").textContent===' + JSON.stringify(to));
+  await button.click();
+  assert.equal(await page.evaluate('opened.at(-1)'), to);
+  assert.deepEqual(forwards, [{profile_id:'remote',port:5173}]);
+  await page.click('#wb-take');
+  await page.waitForSelector('#wb-inputs:not(.hidden)');
+  await button.click();
+  assert.equal(await page.evaluate('opened.at(-1)'), to);
+  assert.ok(await page.locator('#wb-inputs').isVisible());
+  await page.fill('#wb-address','localhost:4173/other?q=1#heading');
+  await button.click();
+  await page.waitForFunction('opened.length === 4');
+  assert.equal(await page.evaluate('opened.at(-1)'), 'http://127.0.0.1:' + binding.port + '/other?q=1#heading');
+  assert.deepEqual(forwards[1], {profile_id:'remote',port:4173});
+  assert.equal(await page.locator('#wb-surfaces option').count(), 1);
+  await page.selectOption('#wb-host','');
+  await page.fill('#wb-address','file:///C:/tmp/example.html');
+  await button.click();
+  await page.getByText(/本机打开失败/).waitFor();
+  assert.equal(await page.evaluate('opened.length'), 4);
+  await page.fill('#wb-address','');
+  await page.evaluate('cmuxDesktop.api.open_external=async()=>false');
+  await button.click();
+  await page.getByText(/未能打开本机默认浏览器/).waitFor();
+  await page.evaluate('delete window.cmuxDesktop');
+  const [tab] = await Promise.all([page.waitForEvent('popup'), button.click()]);
+  await tab.waitForURL(to);
+  assert.equal(await tab.title(), 'Browser fixture');
+  await tab.close();
+  await page.click('#wb-stop');
+  await page.waitForSelector('#wb-empty:visible');
+  assert.ok(await button.isDisabled());
+  assert.deepEqual(errors, []);
+});
+
 test('successful batch task starts its local service and opens the verified Chromium page', options, async t => {
   const folder = await mkdtemp(join(tmpdir(), 'cmux-batch-'));
   t.after(() => rm(folder, { force: true, recursive: true }));
@@ -482,5 +652,1486 @@ test('split creation, workspace focus, terminal zoom and preview width stay scop
   await page.waitForSelector('#browser-panel');
   await page.waitForFunction(`document.querySelector('.xterm-screen').getBoundingClientRect().right <=
       document.querySelector('#browser-panel').getBoundingClientRect().left`);
+  assert.deepEqual(errors, []);
+});
+
+test('renderer preference keeps the shell, handles overlays and falls back on control errors', options, async t => {
+  const {page, api, data, errors} = await desktop(t);
+  const {terminal} = await api('workspaces', {kind: 'shell', title: 'renderer', local_cwd: data});
+  await page.addInitScript(`window.framesSent = [];
+    window.cmuxDesktop = {api: {render: async r => {
+      window.framesSent.push(r);
+      if (window.rejectRender && r.kind === 'layout') throw Error('控件加载失败');
+      if (r.kind === 'layout') return {cols: 76, rows: 24};
+    }}};`);
+  await page.reload();
+  await page.waitForSelector('.xterm-helper-textarea', {state: 'attached'});
+  const select = page.getByLabel('终端渲染引擎');
+  await page.click('#btn-config');
+  assert.equal(await select.inputValue(), 'xterm');
+  await select.selectOption('windows');
+  await page.click('[data-close=modal-config]');
+  await page.locator('#modal-config').waitFor({state: 'hidden'});
+  await page.click('#btn-config');
+  await select.waitFor({state: 'visible'});
+  assert.equal(await select.inputValue(), 'xterm');
+  await select.selectOption('windows');
+  const saved = page.waitForRequest(r => r.url().endsWith('/api/config') && r.method() === 'POST');
+  await page.click('#config-save');
+  assert.ok(!('terminal_renderer' in (await saved).postDataJSON()));
+  await page.waitForSelector('#config-msg.ok');
+  await page.keyboard.press('Escape');
+  const native = '.term-view[data-renderer=windows]';
+  await page.waitForSelector(native);
+  const layout = await page.evaluate<{width: number; height: number; palette: number[]}>(
+    'framesSent.find(r => r.kind === "layout").layout');
+  assert.ok(layout.width > 0 && layout.height > 0);
+  assert.equal(layout.palette[0], 0x120c0a);
+  assert.equal(layout.palette.length, 19);
+  await page.locator('.term-host').click();
+  await page.keyboard.type('WT_UNIQUE');
+  await waitFor(async () => (await api('terminals/' + terminal.id + '/output?strip=1')).text.includes('WT_UNIQUE'));
+  await page.waitForFunction('framesSent.filter(r=>r.kind==="output").map(r=>r.data).join("").includes("WT_UNIQUE")');
+  await page.click('#btn-config');
+  await page.waitForFunction('framesSent.some(r=>r.kind==="hide")');
+  assert.equal(await select.inputValue(), 'windows');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector(native);
+  await page.evaluate('window.rejectRender = true');
+  await page.setViewportSize({width: 1100, height: 750});
+  await page.waitForSelector('.term-view[data-renderer=fallback]');
+  await page.waitForFunction('framesSent.some(r=>r.kind==="close")');
+  assert.ok((await api('state')).terminals[terminal.id].alive);
+  await page.locator('.term-host').click();
+  await page.keyboard.type('STILL_HERE');
+  await waitFor(async () => (await api('terminals/' + terminal.id + '/output?strip=1')).text.includes('STILL_HERE'));
+  assert.deepEqual(errors, []);
+});
+
+test('Codex wheel reports use the visible cell of the scaled WT grid', options, async t => {
+  const {page, errors} = await desktop(t);
+  const term = {id:'codex', workspace_id:'w', title:'Codex', kind:'codex', alive:true, state:'idle', spec:{}};
+  const snap = {active_workspace:'w', terminals:{codex:term}, notifications:[], workspaces:[{
+    id:'w', name:'Codex', layout:{type:'leaf', id:'leaf', active:0, tabs:['codex']},
+  }]};
+  const wheels: string[] = [];
+  let socket!: import('playwright-core').WebSocketRoute;
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
+  await page.routeWebSocket('**/ws/terminal/codex', ws => {
+    socket = ws;
+    ws.onMessage(raw => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === 'input' && /^\x1b\[<6[45];/.test(frame.data)) wheels.push(frame.data);
+    });
+    ws.send(JSON.stringify({type:'init', terminal:term}));
+    ws.send(Buffer.from('\x1b[?1049h\x1b[?1003h\x1b[?1006h'));
+  });
+  await page.setViewportSize({width:1440, height:900});
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    localStorage.setItem('cmux-win:renderer', 'windows');
+    Object.assign(window, {cmuxDesktop:{api:{render:async (r:{kind:string; id:number; offset?:number}) => {
+      if (r.kind === 'layout') {
+        Object.assign(window, {paneId:r.id});
+        return {cols:99, rows:28, pixelWidth:1040, pixelHeight:586, nativeViewport:true, historyRows:9001};
+      }
+      if (r.kind === 'viewport') Object.assign(window, {offset:r.offset});
+    }}}});
+  });
+  await page.reload();
+  await page.waitForFunction('views.get("codex")?.term.modes.mouseTrackingMode === "any"');
+  const rect = (await page.locator('.term-view[data-renderer=windows] .xterm-screen').boundingBox())!;
+  // Row 21 is in the transcript. Unscaled coordinates can land in the prompt below it.
+  await page.mouse.move(rect.x + 49.5 * rect.width / 99, rect.y + 20.5 * rect.height / 28);
+  await page.mouse.wheel(0, -120);
+  await waitFor(() => wheels.length > 0);
+  await page.mouse.wheel(0, 120);
+  await waitFor(() => wheels.length > 1);
+  assert.deepEqual(wheels, ['\x1b[<64;50;21M', '\x1b[<65;50;21M']);
+  // Windows may route the wheel to the overlay HWND instead of WebView2.
+  // Use the same cell and verify one report per event, only for this pane.
+  const paneId = await page.evaluate<number>('window.paneId');
+  const nativeWheel = (delta:number, other = false) => page.evaluate(([delta, id]) => {
+    window.dispatchEvent(new CustomEvent('cmux:wheel', {detail:[id,520,429,delta,0,false]}));
+  }, [delta, paneId + Number(other)]);
+  await nativeWheel(120, true);
+  await nativeWheel(120);
+  await nativeWheel(-120);
+  await waitFor(() => wheels.length >= 4, 3);
+  assert.deepEqual(wheels.slice(2), wheels.slice(0,2));
+  // In regular scrollback the wheel should move the viewport, not reach the PTY.
+  socket.send(Buffer.from('\x1b[?1003;1006;1049l' + Array.from({length:110}, (_,i) => 'line'+i+'\r\n').join('')));
+  await page.waitForFunction('views.get("codex").term.buffer.active.baseY === 83');
+  await nativeWheel(120);
+  await page.waitForFunction('window.offset > 0');
+  await nativeWheel(12000);
+  await page.waitForFunction('window.offset === 83');
+  assert.match(await page.innerText('.xterm-rows'), /^line0\b/);
+  await nativeWheel(-12000);
+  await page.waitForFunction('window.offset === 0');
+  assert.match(await page.innerText('.xterm-rows'), /line109\b/);
+  assert.equal(wheels.length, 4);
+  assert.deepEqual(errors, []);
+});
+
+test('remote selection follows the last visible row and Ctrl+C only interrupts without a selection', options, async t => {
+  const { page, errors } = await desktop(t);
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const term = {id:'copy', workspace_id:'w', title:'Remote', kind:'ssh', alive:true, state:'idle', spec:{}};
+  const snap = {active_workspace:'w', terminals:{copy:term}, notifications:[], workspaces:[{
+    id:'w', name:'Remote', layout:{type:'leaf', id:'leaf', active:0, tabs:['copy']},
+  }]};
+  const inputs: string[] = [];
+  const sizes: string[] = [];
+  let socket!: import('playwright-core').WebSocketRoute;
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
+  await page.routeWebSocket('**/ws/terminal/copy', ws => {
+    socket = ws;
+    ws.onMessage(raw => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === 'input') inputs.push(frame.data);
+      if (frame.type === 'resize') sizes.push(frame.cols + 'x' + frame.rows);
+    });
+    ws.send(JSON.stringify({type:'init', terminal:term}));
+    ws.send(Buffer.from('\x1b[36;1Hbottom'));
+  });
+  await page.addInitScript(() => {
+    const renders: {kind:string; rects?:number[][]}[] = [];
+    Object.assign(window, {renders, cmuxDesktop: {api: {render: async (r: {kind:string; rects?:number[][]}) => {
+      renders.push(r);
+      if (r.kind === 'selection') return !sessionStorage.getItem('rejectOverlay');
+      if (r.kind === 'layout') {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        return {cols:72, rows:36, pixelWidth:576, pixelHeight:612, selectionOverlay:true};
+      }
+    }}}});
+  });
+  for (const native of [false, true]) {
+    sizes.length = 0;
+    await page.evaluate(value => localStorage.setItem('cmux-win:renderer', value), native ? 'windows' : 'xterm');
+    await page.reload();
+    const screen = page.locator('.xterm-screen');
+    await screen.waitFor();
+    if (native) await page.waitForSelector('.term-view[data-renderer=windows]');
+    await page.waitForFunction('views.get("copy").term.rows > 25');
+    const [cols, rows] = await page.evaluate<number[]>('[views.get("copy").term.cols, views.get("copy").term.rows]');
+    await waitFor(() => sizes.at(-1) === cols + 'x' + rows);
+    if (native) {
+      await page.waitForFunction('views.get("copy").term.buffer.active.getLine(35)?.translateToString(true) === "bottom"');
+      assert.deepEqual(sizes, ['72x36']);
+    }
+    const rect = (await screen.boundingBox())!;
+    const w = native ? 8 : rect.width / cols, h = native ? 17 : rect.height / rows;
+    const initial = sizes.length;
+    const expectHighlight = async (rects:number[][]) => {
+      await page.waitForFunction(expected =>
+        JSON.stringify((window as any).renders.findLast((r:{kind:string}) => r.kind === 'selection')?.rects)
+          === JSON.stringify(expected), rects);
+      assert.equal(await page.locator('.term-view').getAttribute('data-renderer'), 'windows');
+      assert.deepEqual(await screen.boundingBox(), rect);
+    };
+    socket.send(Buffer.from('\x1b[2;1H🔵运行中\r\n🟡等待你'));
+    await page.waitForFunction('views.get("copy").term.buffer.active.getLine(2)?.translateToString(true) === "🟡等待你"');
+    assert.deepEqual(await page.evaluate('[1,2].map(y => views.get("copy").term.buffer.active.getLine(y).getCell(0).getWidth())'), [2,2]);
+    if (native) {
+      await page.mouse.move(rect.x + 8 * w, rect.y + 2.5 * h);
+      await page.mouse.down();
+      await page.mouse.move(rect.x + 2 * w, rect.y + .5 * h, {steps:3});
+      await expectHighlight([[2,0,70,1],[0,1,72,1],[0,2,8,1]]);
+      await page.mouse.up();
+      assert.match(await page.evaluate<string>('views.get("copy").term.getSelection()'), /🔵运行中\r?\n🟡等待你$/);
+      await page.evaluate('views.get("copy").term.clearSelection()');
+      await expectHighlight([]);
+    }
+    for (const [text, shift, tracking] of [['首次', true, false], ['中文', false, false], ['终端', true, true]] as const) {
+      socket.send(Buffer.from((tracking ? '\x1b[?1000h\x1b[?1006h' : '') +
+        '\x1b[' + rows + ';63H' + text));
+      await page.waitForFunction('views.get("copy").term.buffer.active.getLine(' + (rows - 1) +
+        ')?.translateToString(true).includes("' + text + '")');
+      const y = rect.y + (rows - .5) * h;
+      if (shift) await page.keyboard.down('Shift');
+      await page.mouse.move(rect.x + 62 * w, y);
+      await page.mouse.down();
+      await page.mouse.move(rect.x + 66 * w, y, {steps:4});
+      if (native) await expectHighlight([[62,35,4,1]]);
+      assert.equal(await page.evaluate('views.get("copy").term.getSelection()'), text);
+      await page.mouse.up();
+      if (shift) await page.keyboard.up('Shift');
+      assert.ok((await screen.boundingBox())!.height <= (await page.locator('.term-view').boundingBox())!.height);
+      await page.evaluate(() => navigator.clipboard.writeText('clipboard-before-copy'));
+      await page.keyboard.press('Control+c');
+      await page.waitForFunction(async value => (await navigator.clipboard.readText()) === value, text);
+      assert.deepEqual(inputs, []);
+      await page.evaluate('views.get("copy").term.clearSelection()');
+      if (native) await expectHighlight([]);
+    }
+    if (native) assert.deepEqual(await page.evaluate('renders.filter(r => ["layout", "hide"].includes(r.kind)).map(r => r.kind)'), ['layout']);
+    assert.equal(sizes.length, initial);
+    await page.keyboard.press('Control+c');
+    await waitFor(() => inputs.length > 0);
+    assert.deepEqual(inputs.splice(0), ['\x03']);
+    if (native) {
+      // A failed overlay should still leave a usable xterm selection. Clearing
+      // it must return to the existing WT pane without reconnecting the PTY.
+      await page.evaluate('sessionStorage.setItem("rejectOverlay","1"); views.get("copy").term.select(0,1,8)');
+      await page.waitForSelector('.term-view[data-renderer=windows]', {state:'hidden'});
+      assert.equal(await page.evaluate('views.get("copy").term.getSelection()'), '🔵运行中');
+      await page.evaluate('views.get("copy").term.clearSelection()');
+      await page.waitForSelector('.term-view[data-renderer=windows]');
+      assert.equal(sizes.length, initial);
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('sidebar status describes the connection without exposing the address in its label or tooltip', options, async t => {
+  const {page, errors} = await desktop(t);
+  const profiles = [
+    {id:'default', name:'本机'},
+    {id:'codex', name:'开发机', remote_host:'192.0.2.10'},
+    {id:'ssh', name:'备用', ssh_target:'user@192.0.2.11'},
+    {id:'both', name:'混合', remote_host:'codex.example.test', ssh_target:'user@devbox'},
+  ];
+  let status: object = {};
+  await page.route('**/api/status', route => route.fulfill({json:status}));
+  const badge = page.locator('#remote-status');
+  for (const [active_profile, remote_ok, label, dot] of [
+    ['codex', true, '远程 Codex 在线', 'ok'],
+    ['codex', false, '远程 Codex 不可达', 'bad'],
+    ['codex', null, '远程 Codex 检测中…', ''],
+    ['both', true, '远程 Codex 在线', 'ok'],
+    ['ssh', null, '远程 SSH', ''],
+    ['default', null, '本机已就绪', ''],
+  ] as const) {
+    status = {profiles, active_profile, remote_ok};
+    await page.evaluate('refreshStatus()');
+    assert.equal(await badge.textContent(), label);
+    assert.equal(await badge.getAttribute('title'), label);
+    assert.equal(await badge.locator('.dot').evaluate(el => el.className.trim()), ('dot ' + dot).trim());
+  }
+  await page.route('**/api/status', route => route.fulfill({status:503}));
+  await page.evaluate('refreshStatus()');
+  assert.equal(await badge.textContent(), '服务未连接');
+  assert.equal(await badge.getAttribute('title'), '服务未连接');
+  assert.equal(await badge.locator('.dot.warn').count(), 1);
+  assert.deepEqual(errors, []);
+});
+
+test('server manager lists the default and saved connections before opening any editor', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const dev = {id:'dev', name:'开发机', ssh_target:'user@devbox', ssh_port:2202};
+  const build = {id:'build', name:'构建 <b>机</b>', ssh_target:'build', remote_host:'example.test', token_file:'fixture-path'};
+  await api('config', {remote_host:'127.0.0.1', remote_ingress_host:'codex.test', remote_port:1,
+    profiles:[dev, build], active_profile:'default'});
+  await page.reload();
+  await page.waitForFunction('document.querySelector("#profile-select").options.length === 3');
+  await page.click('#btn-profiles');
+  const list = page.locator('#profile-list');
+  await list.waitFor();
+  const current = list.locator('li[aria-current] strong');
+  assert.deepEqual(await list.locator('strong').allTextContents(), ['默认服务器', dev.name, build.name]);
+  assert.equal(await current.innerText(), '默认服务器');
+  assert.equal(await list.locator('b').count(), 0);
+  assert.match(await list.innerText(), /SSH user@devbox:2202/);
+  assert.match(await list.innerText(), /Codex example.test:443/);
+  assert.ok(!(await list.innerText()).includes(build.token_file));
+  assert.ok(await page.locator('#profile-form').isHidden());
+  await list.getByRole('button', {name:'选用 开发机'}).click();
+  await page.waitForSelector('#profile-list li[data-id=dev][aria-current]');
+  assert.equal(await page.inputValue('#profile-select'), 'dev');
+  assert.deepEqual((await api('config')).config.profiles, [dev, build]);
+  await list.getByRole('button', {name:'编辑 构建'}).click();
+  const form = page.locator('#profile-form');
+  await form.waitFor();
+  assert.equal(await form.getByLabel('本机令牌文件路径').inputValue(), build.token_file);
+  await page.keyboard.press('Escape');
+  await list.waitFor();
+  assert.equal(await current.innerText(), dev.name);
+  await list.getByRole('button', {name:'编辑 开发机'}).click();
+  await form.waitFor();
+  assert.equal(await form.getByLabel('SSH 端口').inputValue(), '2202');
+  await form.getByLabel('服务器名称').fill('开发机 2');
+  await page.click('#profile-save');
+  await list.waitFor();
+  assert.equal(await current.innerText(), '开发机 2');
+  const saved = (await api('config')).config;
+  assert.deepEqual(saved.profiles.map((p:{id:string}) => p.id), ['dev', 'build']);
+  assert.deepEqual(saved.profiles[1], build);
+  await list.getByRole('button', {name:'配置 默认服务器'}).click();
+  await page.waitForSelector('#modal-config:not(.hidden)');
+  assert.equal(await page.inputValue('#setting-remote_host'), '127.0.0.1');
+  assert.ok(await page.locator('#modal-profiles').isHidden());
+  assert.deepEqual(errors, []);
+});
+
+test('adding and removing a server returns to the updated list and keeps the built-in entry', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const list = page.locator('#profile-list');
+  const form = page.locator('#profile-form');
+  await page.click('#btn-profiles');
+  await list.waitFor();
+  assert.equal(await list.locator('li').count(), 1);
+  assert.equal(await list.locator('li[aria-current]').getAttribute('data-id'), 'default');
+  await page.click('#profile-new');
+  assert.ok(await page.locator('#profile-delete').isHidden());
+  await form.getByLabel('服务器名称').fill('新开发机');
+  await form.getByLabel('SSH 目标').fill('devbox');
+  await page.click('#profile-save');
+  await list.waitFor();
+  assert.equal(await list.locator('li[aria-current] strong').innerText(), '新开发机');
+  const saved = (await api('config')).config;
+  assert.equal(saved.profiles.length, 1);
+  assert.equal(saved.active_profile, saved.profiles[0].id);
+  await page.reload();
+  await page.click('#btn-profiles');
+  await list.waitFor();
+  assert.equal(await list.locator('li').count(), 2);
+  await list.getByRole('button', {name:'编辑 新开发机'}).click();
+  await page.click('#profile-delete');
+  await page.click('#dialog-confirm');
+  await list.waitFor();
+  assert.equal(await list.locator('li').count(), 1);
+  assert.equal(await list.locator('li[aria-current]').getAttribute('data-id'), 'default');
+  assert.deepEqual((await api('config')).config.profiles, []);
+  await page.keyboard.press('Escape');
+  assert.ok(await page.locator('#modal-profiles').isHidden());
+  assert.deepEqual(errors, []);
+});
+
+test('history settings validate collapsed fields, apply live and keep recent views', options, async t => {
+  const {page, api, data, errors} = await desktop(t);
+  const a = await api('workspaces', {kind:'shell', title:'First', local_cwd:data});
+  const b = await api('workspaces', {kind:'shell', title:'Second', local_cwd:data});
+  const c = await api('workspaces', {kind:'shell', title:'Third', local_cwd:data});
+  const activate = async (id:string) => {
+    await page.evaluate('activateWorkspace(' + JSON.stringify(id) + ')');
+    await page.waitForSelector('.xterm-helper-textarea:focus');
+  };
+  await page.reload();
+  await page.waitForSelector('.term-view');
+  await activate(a.workspace.id);
+  const term = 'views.get(' + JSON.stringify(a.terminal.id) + ').term';
+  await page.evaluate('window.originalTerm = ' + term);
+  await page.click('#btn-config');
+  const form = page.locator('#config-form');
+  const lines = form.getByLabel('终端历史行数');
+  const cache = form.getByLabel('会话输出缓存');
+  const keep = form.getByLabel('后台保留视图');
+  const advanced = form.locator('#config-advanced summary');
+  await form.waitFor();
+  assert.equal(await form.locator('details[open]').count(), 0);
+  assert.ok(await form.getByLabel('默认本地终端').isVisible());
+  assert.ok(await form.getByLabel('终端换行快捷键').isVisible());
+  assert.ok(await form.getByLabel('远端上传目录').isHidden());
+  await form.locator('#config-other summary').click();
+  assert.ok(await form.getByLabel('远端上传目录').isVisible());
+  await advanced.click();
+  assert.equal(await lines.inputValue(), '50000');
+  assert.equal(await cache.inputValue(), '16');
+  assert.equal(await keep.inputValue(), '2');
+  await lines.fill('9999');
+  await advanced.click();
+  await page.click('#config-save');
+  await page.waitForSelector('#config-advanced[open] input[data-key=terminal_scrollback]:focus');
+  assert.match(await page.innerText('#config-msg'), /终端历史行数/);
+  await lines.fill('12000');
+  await cache.fill('65');
+  await page.click('#config-save');
+  assert.match(await page.innerText('#config-msg'), /会话输出缓存/);
+  await cache.fill('3');
+  await keep.selectOption('1');
+  await page.click('#config-save');
+  await page.waitForSelector('#config-msg.ok');
+  assert.ok(await lines.isVisible());
+  const {config} = await api('config');
+  assert.equal(config.terminal_scrollback, 12000);
+  assert.equal(config.terminal_buffer_mb, 3);
+  assert.ok(!('terminal_background_views' in config));
+  assert.equal(await page.evaluate('originalTerm.options.scrollback'), 12000);
+  await page.keyboard.press('Escape');
+  await activate(b.workspace.id);
+  await activate(a.workspace.id);
+  assert.equal(await page.evaluate(term + ' === originalTerm'), true);
+  await activate(b.workspace.id);
+  await activate(c.workspace.id);
+  assert.equal(await page.evaluate('views.size'), 2);
+  assert.equal(await page.evaluate('views.has(' + JSON.stringify(a.terminal.id) + ')'), false);
+  assert.ok((await api('state')).terminals[a.terminal.id].alive);
+  await page.reload();
+  await page.waitForFunction('[...views.values()][0]?.term.options.scrollback === 12000');
+  await page.click('#btn-config');
+  await form.waitFor();
+  assert.equal(await form.locator('details[open]').count(), 0);
+  await advanced.click();
+  assert.equal(await keep.inputValue(), '1');
+  assert.equal(await cache.inputValue(), '3');
+  assert.deepEqual(errors, []);
+});
+
+test('Codex turns follow the theme across reconnects without changing shell colors or copied text', options, async t => {
+  const {page, errors} = await desktop(t);
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const term = (id:string) => ({id, kind:id, title:id, workspace_id:'w', alive:true, state:'idle', spec:{}});
+  const leaf = (id:string) => ({type:'leaf', id:'pane-' + id, active:0, tabs:[id]});
+  const snap = {active_workspace:'w', notifications:[], terminals:{codex:term('codex'),shell:term('shell')},
+    workspaces:[{id:'w', name:'Colors', layout:{type:'split',dir:'col',ratio:.5,a:leaf('codex'),b:leaf('shell')}}]};
+  const first = Buffer.from('\x1b[38;2;238;238;238;48;2;68;68;68m› 中文\x1b[0m\r\n\x1b[38;5;147;48;');
+  const all = Buffer.concat([first, Buffer.from('5;238m[Image #1]\x1b[0m')]);
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
+  const codex: import('playwright-core').WebSocketRoute[] = [];
+  for (const id of ['codex', 'shell']) {
+    await page.routeWebSocket('**/ws/terminal/' + id, ws => {
+      if (id === 'codex') codex.push(ws);
+      const data = id === 'codex' && codex.length === 1 ? first : all;
+      ws.send(JSON.stringify({type:'init', terminal:{...term(id), output_stream:id,buffer_start:0,buffer_length:data.length}}));
+      ws.send(data);
+    });
+  }
+  await page.addInitScript('if (window === window.top) localStorage.setItem("cmux-win:renderer", "windows");' +
+    'window.paints=[];window.cmuxDesktop={api:{render:async r=>{paints.push(r);' +
+    'if(r.kind==="layout")return {cols:68,rows:10,selectionOverlay:true,nativeViewport:true};return true}}}');
+  await page.reload();
+  await page.waitForFunction('views.get("codex")?.term.buffer.active.getLine(0)?.translateToString(true) === "› 中文"');
+  await page.evaluate('window.chat=views.get("codex").term;window.shell=views.get("shell").term;chat.focus();chat.select(0,0,6)');
+  await codex[0].close();
+  await page.waitForFunction('chat.buffer.active.getLine(1).translateToString(true)==="[Image #1]"');
+  assert.equal(await page.evaluate('chat.buffer.active.getLine(0).getCell(0).getBgColor()'), 0);
+  assert.equal(await page.evaluate('shell.buffer.active.getLine(0).getCell(0).getBgColor()'), 0x444444);
+  assert.equal(await page.evaluate('chat.options.theme.black'), '#172236');
+  await page.click('#btn-theme');
+  await page.waitForFunction('paints.some(r=>r.kind==="layout" && r.layout.palette[3]===0xfff3ed)');
+  assert.equal(await page.evaluate('chat.options.theme.black'), '#edf3ff');
+  assert.equal(await page.evaluate('shell.options.theme.black'), '#263042');
+  assert.equal(await page.evaluate('chat.getSelection()'), '› 中文');
+  await page.evaluate('chat.focus()');
+  await page.keyboard.press('Control+c');
+  await waitFor(async () => await page.evaluate(() => navigator.clipboard.readText()) === '› 中文');
+  assert.equal(codex.length, 2);
+  await page.waitForFunction('paints.some(r=>r.kind==="output" && r.data.includes("[Image #1]") && r.data.includes("\\x1b[34;40m"))');
+  assert.deepEqual(errors, []);
+});
+
+test('rebuilding a trimmed Codex view hides intermediate screens and restores wheel input', options, async t => {
+  const {page, errors} = await desktop(t);
+  const term = {id:'screen', workspace_id:'w', title:'Codex', kind:'codex', alive:true, state:'idle', spec:{}};
+  const snap = {active_workspace:'w', terminals:{screen:term}, notifications:[], workspaces:[{
+    id:'w', name:'Codex', layout:{type:'leaf', id:'leaf', active:0, tabs:['screen']},
+  }]};
+  const previous = Buffer.from('PREVIOUS');
+  const latest = Buffer.from('\x1b[2J\x1b[HLATEST');
+  const bytes = previous.length + latest.length;
+  const inputs: string[] = [];
+  let socket!: import('playwright-core').WebSocketRoute;
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
+  await page.routeWebSocket('**/ws/terminal/screen', ws => {
+    socket = ws;
+    ws.onMessage(value => {
+      const msg = JSON.parse(value.toString());
+      if (msg.type === 'input') inputs.push(msg.data);
+    });
+    ws.send(JSON.stringify({type:'init', terminal:{...term, output_stream:'live', buffer_start:2048,
+      buffer_length:bytes, replay_modes:[1049,1003,1006,2004]}}));
+    ws.send(previous);
+  });
+  await page.addInitScript(`if (window === window.top) {
+    window.paints = [];
+    window.cmuxDesktop = {api:{render:async r => {
+      if (r.kind === 'layout') {
+        window.shown = !r.layout.hidden;
+        return {cols:80,rows:24,selectionOverlay:true,nativeViewport:true};
+      }
+      if (r.kind === 'output') {
+        paints.push({visible:shown,data:r.data});
+        if (r.data.includes('LATEST')) await new Promise(resolve => window.releasePaint = resolve);
+      }
+      return true;
+    }}};
+  }`);
+  const screen = page.locator('.term-view .xterm');
+  const view = 'views.get("screen").term';
+  for (const native of [false, true]) {
+    await page.evaluate(mode => localStorage.setItem('cmux-win:renderer', mode), native ? 'windows' : 'xterm');
+    await page.reload();
+    await page.waitForFunction(view + '?.buffer.active.getLine(0)?.translateToString(true) === "PREVIOUS"');
+    await page.waitForTimeout(80);
+    assert.equal(await screen.evaluate(el => getComputedStyle(el).opacity), '0');
+    if (native) {
+      await page.waitForFunction('paints.some(p => p.data.includes("PREVIOUS"))');
+      assert.equal(await page.evaluate('paints.some(p => p.visible)'), false);
+    }
+    // Reconnecting halfway through a snapshot must not unmask it or replay
+    // the prefix again. The server repeats the already accepted bytes.
+    const interrupted = socket;
+    await interrupted.close();
+    await waitFor(() => socket !== interrupted);
+    assert.equal(await screen.evaluate(el => getComputedStyle(el).opacity), '0');
+    socket.send(latest);
+    if (native) {
+      await page.waitForFunction('window.releasePaint');
+      assert.equal(await page.evaluate('window.shown'), false);
+      assert.equal(await page.evaluate('paints.map(p => p.data).join("").split("PREVIOUS").length'), 2);
+      await page.evaluate('releasePaint()');
+      await page.waitForFunction('window.shown');
+    }
+    await page.waitForFunction('getComputedStyle(document.querySelector(".term-view .xterm")).opacity === "1"');
+    assert.equal(await page.evaluate(view + '.buffer.active.getLine(0).translateToString(true)'), 'LATEST');
+    assert.equal(await page.evaluate(view + '.buffer.active.type'), 'alternate');
+    assert.equal(await page.evaluate(view + '.modes.bracketedPasteMode'), true);
+    inputs.length = 0;
+    await screen.hover();
+    await page.mouse.wheel(0, -120);
+    await waitFor(() => inputs.some(data => data.startsWith('\x1b[<64;')));
+    socket.send(Buffer.from('\x1b[?1003;1006;1049;2004l'));
+    await page.waitForFunction(view + '.buffer.active.type === "normal" && ' + view + '.modes.mouseTrackingMode === "none"');
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('large terminal replay restores the saved line and allows scrolling past WT history', options, async t => {
+  const {page, errors} = await desktop(t);
+  const term = {id:'large', workspace_id:'w', title:'Replay', kind:'shell', alive:true, state:'idle', spec:{}};
+  const snap = {active_workspace:'w', terminals:{large:term}, notifications:[], workspaces:[{
+    id:'w', name:'Replay', layout:{type:'leaf', id:'leaf', active:0, tabs:['large']},
+  }]};
+  // More than 2 MiB of raw output, with many color updates per display row.
+  const raw = Buffer.from(Array.from({length:16000}, (_, i) =>
+    'row' + i + ' ' + '\x1b[38;2;144;133;222m字\x1b[0m'.repeat(7) + '\r\n').join(''));
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.route('**/api/status', route => route.fulfill({json:{terminal_scrollback:20000}}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
+  await page.routeWebSocket('**/ws/terminal/large', ws => {
+    ws.send(JSON.stringify({type:'init', terminal:{...term, output_stream:'stream', buffer_start:0,
+      buffer_length:raw.length, terminal_scrollback:20000}}));
+    for (let i = 0; i < raw.length; i += 65536) ws.send(raw.subarray(i, i + 65536));
+  });
+  await page.addInitScript('if (window === window.top) localStorage.setItem("cmux-win:renderer", "windows");' +
+    'window.paint = {length:0,closed:0}; window.cmuxDesktop = {api:{render:async r => {' +
+    'if(r.kind==="layout") return {cols:82,rows:24,selectionOverlay:true,nativeViewport:true,historyRows:9001};' +
+    'if(r.kind==="output"){paint.length+=r.data.length;return {historyRows:9001}}' +
+    'if(r.kind==="close")paint.closed++;return true;}}}');
+  await page.reload();
+  const termPath = 'views.get("large").term';
+  await page.waitForFunction(termPath + '.buffer.active.getLine(15999)?.translateToString(true).startsWith("row15999 ")',
+    null, {timeout:20000});
+  await page.waitForFunction('paint.length === ' + raw.toString().length);
+  const native = page.locator('.term-view[data-renderer=windows]');
+  await native.waitFor();
+  await page.evaluate(termPath + '.scrollToLine(2000)');
+  await native.waitFor({state:'hidden'});
+  assert.equal(await page.evaluate(termPath + '.buffer.active.viewportY'), 2000);
+  assert.match(await page.evaluate<string>(termPath + '.buffer.active.getLine(2000).translateToString(true)'), /^row2000 字{7}$/);
+  assert.equal(await page.evaluate('paint.closed'), 0);
+  await page.evaluate(termPath + '.scrollToBottom()');
+  await native.waitFor();
+  // Evict twice before the first rebuild can deliver its snapshot.
+  await page.evaluate(`
+    views.get("large").term.scrollToLine(10000);
+    for (let i = 0; i < 2; i++) { disposeView("large"); renderLayout(); }
+  `);
+  await page.waitForFunction(termPath + '.buffer.active.viewportY === 10000', null, {timeout:20000});
+  await native.waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test('local Ctrl+V pastes once in normal shells and fullscreen TUIs, remote Ctrl+V stays raw', options, async t => {
+  const {page,errors} = await desktop(t);
+  await page.context().grantPermissions(['clipboard-read','clipboard-write']);
+  const inputs: string[] = [];
+  let socket!: import('playwright-core').WebSocketRoute;
+  const term = {id:'paste', workspace_id:'w', title:'Local', kind:'shell', alive:true, state:'idle', spec:{}};
+  const snap = {active_workspace:'w', terminals:{paste:term}, notifications:[], workspaces:[{
+    id:'w', name:'Local',layout:{type:'leaf',id:'leaf',active:0,tabs:['paste']},
+  }]};
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state',ws => ws.send(JSON.stringify({type:'state',state:snap})));
+  await page.routeWebSocket('**/ws/terminal/paste',ws => {
+    socket = ws;
+    ws.onMessage(raw => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === 'input') inputs.push(frame.data);
+    });
+    ws.send(JSON.stringify({type:'init',terminal:term}));
+  });
+  await page.reload();
+  await page.waitForFunction('views.has("paste") && !views.get("paste").term.options.disableStdin');
+  await page.locator('.xterm-helper-textarea').focus();
+  const check = async (key:string, expected:string) => {
+    await page.keyboard.press(key);
+    // An ordinary keystroke marks the end so duplicate paste events are visible.
+    await page.keyboard.press('x');
+    await waitFor(() => inputs.at(-1) === 'x');
+    assert.deepEqual(inputs.splice(0), [expected,'x']);
+  };
+  await page.evaluate(() => navigator.clipboard.writeText('本地 hello'));
+  await check('Control+v', '本地 hello');
+  socket.send(Buffer.from('\x1b[?1049h\x1b[?2004h'));
+  await page.waitForFunction('views.get("paste").term.modes.bracketedPasteMode');
+  await page.evaluate(() => navigator.clipboard.writeText('第一行\nsecond'));
+  for (const key of ['Control+v','Control+Shift+v']) {
+    await check(key, '\x1b[200~第一行\rsecond\x1b[201~');
+  }
+  term.kind = 'ssh';
+  await page.reload();
+  await page.waitForFunction('views.has("paste") && !views.get("paste").term.options.disableStdin');
+  await page.locator('.xterm-helper-textarea').focus();
+  await check('Control+v','\x16');
+  await check('Control+Shift+v','第一行\rsecond');
+  assert.deepEqual(errors, []);
+});
+
+test('terminal newline shortcut matches Alt+Enter across paste modes and respects IME and settings', options, async t => {
+  const {page, errors} = await desktop(t);
+  const term = {id:'edit', workspace_id:'w', title:'Edit', kind:'ssh', alive:true, state:'idle', spec:{}};
+  const snap = {active_workspace:'w', terminals:{edit:term}, notifications:[], workspaces:[{
+    id:'w', name:'Edit', layout:{type:'leaf', id:'leaf', active:0, tabs:['edit']},
+  }]};
+  const inputs: string[] = [];
+  let connections = 0;
+  let socket!: import('playwright-core').WebSocketRoute;
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
+  await page.routeWebSocket('**/ws/terminal/edit', ws => {
+    connections++;
+    socket = ws;
+    ws.onMessage(raw => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === 'input') inputs.push(frame.data);
+    });
+    ws.send(JSON.stringify({type:'init', terminal:term}));
+  });
+  await page.reload();
+  await page.waitForFunction('!views.get("edit")?.term.options.disableStdin && views.has("edit")');
+  const host = page.locator('.term-host');
+  await host.click();
+  const checkKeys = async (keys: string[], expected: string[]) => {
+    for (const key of keys) await page.keyboard.press(key);
+    await waitFor(() => inputs.length >= expected.length);
+    assert.deepEqual(inputs.splice(0), expected);
+  };
+  for (const enabled of [false, true, false]) {
+    socket.send(Buffer.from(enabled ? '\x1b[?2004h' : '\x1b[?2004l'));
+    await page.waitForFunction('views.get("edit").term.modes.bracketedPasteMode === ' + enabled);
+    await page.locator('.xterm-helper-textarea').dispatchEvent('keydown',
+      {key:'Enter', shiftKey:true, isComposing:true, bubbles:true});
+    await checkKeys(['Shift+Enter', 'Alt+Enter', 'Shift+Alt+Enter', 'Enter'], ['\x1b\r', '\x1b\r', '\x1b\r', '\r']);
+  }
+  await page.click('#btn-config');
+  const shortcut = page.getByLabel('终端换行快捷键');
+  assert.equal(await shortcut.inputValue(), 'shift');
+  await shortcut.selectOption('ctrl');
+  await page.click('#config-save');
+  await page.waitForSelector('#config-msg.ok');
+  await page.keyboard.press('Escape');
+  await host.click();
+  await checkKeys(['Control+Enter', 'Shift+Enter', 'Enter'], ['\x1b\r', '\r', '\r']);
+  assert.equal(connections, 1);
+  await page.reload();
+  await page.click('#btn-config');
+  assert.equal(await shortcut.inputValue(), 'ctrl');
+  await shortcut.selectOption('off');
+  await page.click('#config-save');
+  await page.waitForSelector('#config-msg.ok');
+  await page.keyboard.press('Escape');
+  await host.click();
+  await checkKeys(['Shift+Enter', 'Alt+Enter', 'Enter'], ['\r', '\x1b\r', '\r']);
+  assert.deepEqual(errors, []);
+});
+
+async function clickTerminalLink(page: Page, text: string) {
+  const row = page.locator('.xterm-rows > div').filter({hasText:text}).first();
+  await row.waitFor();
+  const rect = await row.boundingBox();
+  assert.ok(rect);
+  // Move across cells when returning from the confirmation dialog.
+  await page.mouse.move(rect.x + 18, rect.y + rect.height / 2, {steps: 5});
+  await page.waitForSelector('.xterm-cursor-pointer');
+  await page.mouse.click(rect.x + 18, rect.y + rect.height / 2);
+}
+
+test('a service started in a local shell opens inside the workbench from both terminal and port links', options, async t => {
+  const {page, api, cli, data, errors} = await desktop(t);
+  await api('config', {profiles:[{id:'dev',name:'开发机',ssh_target:'devbox'}],active_profile:'dev'});
+  await writeFile(join(data, 'preview.cjs'), [
+    'const server = require("node:http").createServer((req,res) => {',
+    '  res.setHeader("Content-Type", "text/html");',
+    '  res.end("<title>Local PTY</title><h1>Local service " + req.url + "</h1>");',
+    '});',
+    'server.listen(0, "127.0.0.1", () => console.log("http://127.0.0.1:" + server.address().port + "/view?q=1"));',
+  ].join('\n'));
+  const {terminal} = await api('workspaces', {kind:'shell',local_cwd:data});
+  cli('send', terminal.id, 'node preview.cjs\\r');
+  await waitFor(async () => (await api('state')).terminals[terminal.id].preview_urls.length > 0);
+  const forwards: unknown[] = [];
+  await page.route('**/api/port-forward', route => {
+    forwards.push(route.request().postDataJSON());
+    return route.abort();
+  });
+  await page.reload();
+  await page.waitForFunction('window.workspaceBrowser && statusInfo.active_profile==="dev"');
+  await page.evaluate('window.opened=[];window.cmuxDesktop={api:{open_external:async url=>opened.push(url)}}');
+  const snapshot = async () => {
+    await page.waitForSelector('#wb-screen:visible');
+    assert.equal(await page.inputValue('#wb-host'), '');
+    const surface = await page.inputValue('#wb-surfaces');
+    const result = JSON.parse(cli('browser','snapshot','--surface',surface));
+    assert.equal(result.ready_state, 'complete');
+    assert.equal(result.title, 'Local PTY');
+    return result.snapshot;
+  };
+  await clickTerminalLink(page, 'http://127.0.0.1:');
+  assert.match(await snapshot(), /Local service \/view\?q=1/);
+  await page.click('#wb-stop');
+  await page.waitForSelector('#wb-empty:visible');
+  await page.click('#wb-hide');
+  await page.click('#studio-ports button');
+  assert.match(await snapshot(), /Local service \//);
+  assert.deepEqual(forwards, []);
+  assert.deepEqual(await page.evaluate('opened'), []);
+  assert.deepEqual(errors, []);
+});
+
+test('local and SSH panes distinguish the same port across quick preview, automation and external links', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  await api('config', {profiles:[{id:'dev',name:'开发机',ssh_target:'devbox'}],active_profile:'dev'});
+  const local = 'http://127.0.0.1:5173/';
+  const remote = 'http://127.0.0.1:41573/';
+  const base = {workspace_id:'w', state:'idle', alive:true, preview_urls:[local]};
+  const terminals = {
+    win:{...base, id:'win', kind:'shell', title:'PowerShell', spec:{shell_profile:'powershell'}},
+    ssh:{...base, id:'ssh', kind:'ssh', title:'SSH', spec:{profile_id:'dev'}},
+  };
+  const leaf = (id:string) => ({type:'leaf', id:'pane-'+id, active:0, tabs:[id]});
+  const layout = {type:'split', id:'split', dir:'row', ratio:0.5, a:leaf('win'), b:leaf('ssh')};
+  const snap = {active_workspace:'w', terminals, notifications:[], workspaces:[{id:'w',name:'Split',layout}]};
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state',state:snap})));
+  for (const term of Object.values(terminals)) {
+    await page.routeWebSocket('**/ws/terminal/'+term.id, ws => {
+      ws.send(JSON.stringify({type:'init',terminal:{...term,output_stream:term.id,buffer_start:0,buffer_length:0}}));
+    });
+  }
+  const forwards: unknown[] = [];
+  await page.route('**/api/port-forward', route => {
+    forwards.push(route.request().postDataJSON());
+    return route.fulfill({json:{local_port:41573}});
+  });
+  await page.route(local, route => route.fulfill({contentType:'text/html',body:'Windows site'}));
+  await page.route(remote, route => route.fulfill({contentType:'text/html',body:'Remote site'}));
+  await page.setViewportSize({width:1620,height:760});
+  await page.reload();
+  await page.waitForFunction('profileById("dev") && window.workspaceBrowser');
+  await page.evaluate('window.opened=[];window.cmuxDesktop={api:{open_external:async url=>opened.push(url)}}');
+  const host = page.locator('#wb-host');
+  const frame = page.frameLocator('#browser-frame');
+  await page.click('.tab[data-tid="win"]');
+  assert.match(await page.innerText('#studio-ports'), /本机预览/);
+  await page.click('#btn-browser');
+  assert.equal(await host.inputValue(), '');
+  await page.fill('#browser-url', local);
+  await page.click('#browser-go');
+  await frame.getByText('Windows site').waitFor();
+  assert.deepEqual(await page.evaluate('opened'), []);
+  await page.click('#browser-external');
+  assert.deepEqual(await page.evaluate('opened'), [local]);
+  assert.deepEqual(forwards, []);
+  await page.click('.tab[data-tid="ssh"]');
+  assert.equal(await host.inputValue(), 'dev');
+  assert.match(await page.innerText('#studio-ports'), /远端预览/);
+  await page.click('#browser-external');
+  await page.waitForFunction('opened.length===2');
+  assert.equal(await page.evaluate('opened.at(-1)'), remote);
+  await page.click('#browser-refresh');
+  await frame.getByText('Remote site').waitFor();
+  assert.match(await page.innerText('#browser-target'), /开发机/);
+  await page.click('#wb-live');
+  assert.equal(await host.inputValue(), 'dev');
+  await page.fill('#wb-address', local);
+  await page.click('#wb-external');
+  await page.waitForFunction('opened.length===3');
+  assert.equal(await page.evaluate('opened.at(-1)'), remote);
+  assert.deepEqual(forwards, Array(3).fill({profile_id:'dev',port:5173}));
+  await host.selectOption('');
+  await page.evaluate('renderTopbar()');
+  assert.equal(await host.inputValue(), '');
+  await page.click('#wb-quick');
+  await page.click('#browser-external');
+  assert.equal(await page.evaluate('opened.at(-1)'), local);
+  await host.selectOption('dev');
+  await page.click('.tab[data-tid="win"]');
+  assert.equal(await host.inputValue(), '');
+  await page.click('#wb-live');
+  await page.fill('#wb-address','http://0.0.0.0:5173/');
+  await page.click('#wb-external');
+  assert.equal(await page.evaluate('opened.at(-1)'), local);
+  assert.equal(forwards.length, 3);
+  assert.deepEqual(errors, []);
+});
+
+test('remote terminal links preview the originating server and confirm labeled targets', options, async t => {
+  const {page, errors} = await desktop(t);
+  const term = {id:'links', workspace_id:'w', kind:'codex', title:'Remote', spec:{profile_id:'dev'},
+    state:'working', alive:true};
+  const snap = {active_workspace:'w', terminals:{links:term}, notifications:[], workspaces:[{
+    id:'w', name:'Remote', layout:{type:'leaf', id:'leaf', active:0, tabs:['links']},
+  }]};
+  const link = 'http://localhost:5173/path?test=1#now';
+  const output = Buffer.from(link + '\r\n\x1b]8;;' + link + '\x07Preview\x1b]8;;\x07\r\nhttps://example.org/');
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
+  await page.routeWebSocket('**/ws/terminal/links', ws => {
+    ws.send(JSON.stringify({type:'init', terminal:{...term, output_stream:'one', buffer_start:0, buffer_length:output.length}}));
+    ws.send(output);
+  });
+  await page.reload();
+  await page.evaluate('window.previews=[]; window.externalPages=[]; workspaceBrowser.open=async o=>previews.push(o);' +
+    'window.cmuxDesktop={api:{open_external:async u=>externalPages.push(u)}}');
+  await clickTerminalLink(page, 'localhost');
+  assert.deepEqual(await page.evaluate('previews'), [{profile_id:'dev', workspace_id:'w', url:link, task_id:undefined}]);
+  await clickTerminalLink(page, 'Preview');
+  await page.waitForSelector('#dialog-confirm:visible');
+  assert.equal(await page.innerText('#dialog-desc'), link);
+  await page.click('#dialog-cancel');
+  assert.equal(await page.evaluate('previews.length'), 1);
+  await clickTerminalLink(page, 'Preview');
+  await page.click('#dialog-confirm');
+  assert.equal(await page.evaluate('previews.length'), 2);
+  await clickTerminalLink(page, 'example.org');
+  assert.deepEqual(await page.evaluate('externalPages'), ['https://example.org/']);
+  assert.deepEqual(errors, []);
+});
+
+test('sidebar and tabs distinguish an active program, user action and a finished turn', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const {terminal} = await api('workspaces', {kind:'shell'});
+  await page.reload();
+  await page.waitForSelector('.term-view');
+  for (const [state, label, program] of [
+    ['working','程序运行中',''],
+    ['idle','就绪','kimi-code'],
+    ['working','运行中','kimi-code'],
+    ['blocked','等待你','claude-code'],
+    ['done','已完成','claude-code'],
+    ['error','本轮失败','gemini-cli'],
+  ]) {
+    const activity_source = program ? 'program' : 'process';
+    await page.evaluate(data => (window as any).applyTerminalUpdate(data), {...terminal,state,program,activity_source});
+    assert.equal(await page.innerText('#active-state'), label);
+    const name = ({'kimi-code':'Kimi Code', 'claude-code':'Claude Code', 'gemini-cli':'Gemini CLI'} as Record<string,string>)[program];
+    assert.equal(await page.innerText('.ws-item .sub'), [label, name].filter(Boolean).join(' · '));
+    assert.equal(await page.getAttribute('.tab .state-dot','title'), [name,label].filter(Boolean).join(' · '));
+    assert.equal(await page.locator('.connection-status, .pending-terminal').count(), 0);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('Codex app metadata and prior status messages stay out of exit and retry controls', options, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'cmux-status-'));
+  t.after(() => rm(folder, {force:true,recursive:true}));
+  const agent = join(folder, 'agent.cjs');
+  await writeFile(agent, [
+    'process.stdout.write("\\x1b]7501;state=working:app=codex\\x07ready\\n");',
+    'process.stdin.once("data",()=>{',
+    '  process.stdout.write("\\x1b]7501;state=done:app=codex Check complete\\x07",()=>process.exit(0));',
+    '});',
+  ].join('\n'));
+  const {page, api, errors} = await desktop(t, agent);
+  const {terminal} = await api('workspaces',{kind:'codex'});
+  const read = async () => (await api('state')).terminals[terminal.id];
+  await waitFor(async () => (await api('terminals/' + terminal.id + '/output?strip=1')).text.includes('ready'));
+  assert.equal((await read()).state_detail, '');
+  await page.reload();
+  await page.waitForSelector('.term-view');
+  assert.equal(await page.locator('.connection-status').count(), 0);
+  await api('terminals/' + terminal.id + '/input', {data:'exit\r'});
+  await page.getByRole('button', {name:'重新连接'}).waitFor();
+  const exited = await read();
+  assert.equal(exited.state, 'exited');
+  assert.equal(exited.state_detail, '');
+  assert.equal(await page.innerText('.connection-status span'), 'Codex 已退出');
+  // A previous service can still send stale metadata to an upgraded UI.
+  await page.evaluate(t => (window as any).applyTerminalUpdate({...t,state_detail:':app=codex',exitstatus:7}), exited);
+  assert.equal(await page.innerText('.connection-status span'), 'Codex 已退出（退出码 7）');
+  await page.getByRole('button', {name:'重新连接'}).click();
+  await page.waitForSelector('.connection-status', {state:'detached'});
+  assert.equal((await read()).alive, true);
+  assert.deepEqual(errors, []);
+});
+
+test('reconnecting streams keep terminal history, grid, selection and the native layer stable', options, async t => {
+  const { page, errors } = await desktop(t);
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const term = { id: 'replay', workspace_id: 'w', title: 'Remote', kind: 'ssh', spec: {},
+    alive: false, state: 'reconnecting', state_detail: '2/5' };
+  const history = Buffer.from('项目\r\nkeep me\x1b[6n\r\n' + 'line\r\n'.repeat(40) + 'tail');
+  const suffix = ' + resumed\r\n';
+  const snap = { active_workspace: 'w', terminals: { replay: term }, notifications: [], workspaces: [{
+    id: 'w', name: 'Remote', layout: {type: 'leaf', id: 'leaf', active: 0, tabs: ['replay']},
+  }]};
+  const inputs: string[] = [];
+  const sockets: import('playwright-core').WebSocketRoute[] = [];
+  let events!: import('playwright-core').WebSocketRoute;
+  await page.route('**/api/state', route => route.fulfill({json: snap}));
+  await page.routeWebSocket('**/ws/state', ws => {
+    events = ws;
+    ws.send(JSON.stringify({type: 'state', state: snap}));
+  });
+  await page.routeWebSocket('**/ws/terminal/replay', ws => {
+    sockets.push(ws);
+    ws.onMessage(data => {
+      const frame = JSON.parse(data.toString());
+      if (frame.type === 'input') inputs.push(frame.data);
+    });
+    if (sockets.length >= 3) return; // Hold init while the user reads offline.
+    const resumed = sockets.length > 1;
+    const buf = resumed ? Buffer.concat([history.subarray(3), Buffer.from(suffix)]) : history;
+    ws.send(JSON.stringify({type: 'init', terminal: {...term, output_stream: 'same', buffer_start: resumed ? 3 : 0,
+      buffer_length: buf.length, alive: resumed, state: resumed ? 'idle' : 'reconnecting'}}));
+    if (resumed) ws.send(buf.subarray(0, 8));
+    ws.send(resumed ? buf.subarray(8) : buf);
+  });
+  await page.addInitScript(`if (window === window.top) localStorage.setItem('cmux-win:renderer','windows');
+    window.framesSent = [];
+    window.cmuxDesktop = {api:{render:async r => {
+      framesSent.push(r);
+      if (r.kind === 'layout') return {cols:78,rows:24,selectionOverlay:true,nativeViewport:true};
+      if (r.kind === 'selection') return true;
+    }}};`);
+  await page.reload();
+  const host = page.locator('.term-host');
+  await page.waitForFunction('framesSent.some(r => r.kind==="output" && r.data.includes("keep me"))');
+  await page.waitForFunction('views.get("replay").term.buffer.active.baseY > 1');
+  const height = await host.evaluate(el => el.clientHeight);
+  await host.click();
+  await page.evaluate('views.get("replay").term.scrollToLine(1); views.get("replay").term.select(0,1,4)');
+  await page.waitForFunction('framesSent.some(r => r.kind==="viewport" && r.caret === null && r.offset===18)');
+  await page.waitForFunction('framesSent.some(r => r.kind==="selection" && JSON.stringify(r.rects)==="[[0,0,4,1]]")');
+  await page.keyboard.type('inactive');
+  assert.equal(inputs.length, 0);
+  await sockets[0].close();
+  await page.waitForFunction('views.get("replay").term.buffer.active.getLine(42)?.translateToString(true) === "tail + resumed"');
+  assert.equal(await page.evaluate('views.get("replay").term.buffer.active.viewportY'), 1);
+  assert.equal(await page.evaluate('views.get("replay").term.getSelection()'), 'keep');
+  assert.equal(await host.evaluate(el => el.clientHeight), height);
+  await page.evaluate('views.get("replay").term.clearSelection()');
+  await page.waitForFunction('framesSent.some(r => r.kind==="output" && r.data.includes("resumed"))');
+  assert.equal(await page.evaluate('framesSent.filter(r=>r.kind==="output").map(r=>r.data).join("")'), history.toString() + suffix);
+  assert.equal(await page.evaluate('framesSent.some(r => r.kind==="close")'), false);
+  assert.equal(await page.evaluate('framesSent.some(r => r.kind==="hide")'), false);
+  await page.evaluate('views.get("replay").term.scrollToBottom()');
+  const caret = 'framesSent.findLast(r=>r.kind==="viewport")?.caret';
+  await page.waitForFunction('JSON.stringify(' + caret + ') === "[0,23]"');
+  await page.evaluate('views.get("replay").term.blur()');
+  await page.waitForFunction(caret + ' === null');
+  await page.evaluate('views.get("replay").term.focus()');
+  await page.waitForFunction('JSON.stringify(' + caret + ') === "[0,23]"');
+  sockets[1].send(Buffer.from('\x1b[?25l'));
+  await page.waitForFunction(caret + ' === null');
+  sockets[1].send(Buffer.from('\x1b[?25h\x1b[1;3H'));
+  await page.waitForFunction('JSON.stringify(' + caret + ') === "[2,0]"');
+  await host.hover();
+  await page.mouse.wheel(0, -140);
+  await page.waitForFunction('framesSent.findLast(r=>r.kind==="viewport")?.offset > 0');
+  assert.equal(await page.evaluate(caret), null);
+  await page.waitForFunction('framesSent.findLast(r=>r.kind==="viewport")?.offset === views.get("replay").term.buffer.active.baseY - views.get("replay").term.buffer.active.viewportY');
+  await page.evaluate('views.get("replay").term.scrollToBottom()');
+  await page.waitForFunction('JSON.stringify(' + caret + ') === "[2,0]"');
+  assert.equal(await page.evaluate('framesSent.some(r => r.kind==="hide")'), false);
+  await host.click();
+  await page.keyboard.type('a');
+  await waitFor(() => inputs.includes('a'));
+  assert.deepEqual(inputs, ['a']);
+  await sockets[1].close();
+  await page.waitForFunction('views.get("replay").term.textarea.readOnly');
+  await page.waitForFunction(caret + ' === null');
+  await page.evaluate('views.get("replay").term.scrollToLine(1); views.get("replay").term.select(0,1,4)');
+  await page.keyboard.type('offline');
+  await page.keyboard.press('Shift+Enter');
+  assert.equal(await page.evaluate('views.get("replay").term.buffer.active.viewportY'), 1);
+  await page.evaluate(() => navigator.clipboard.writeText('before copy'));
+  await page.keyboard.press('Control+c');
+  await page.waitForFunction(async () => await navigator.clipboard.readText() === 'keep');
+  events.send(JSON.stringify({type:'terminal', terminal:{...term, state:'failed', state_detail:'自动重连失败'}}));
+  await page.getByRole('button', {name:'重新连接'}).waitFor();
+  assert.equal(await page.innerText('#active-state'), '连接失败');
+  assert.equal(await host.evaluate(el => el.clientHeight), height);
+  assert.ok(await page.locator('.term-view').isVisible());
+  // If the buffer rolled past us, or a new server restored the same tab ID,
+  // the old screen must be replaced even for matching offsets and lengths.
+  for (const [index, stream, line] of [[2, 'same', 'after gap'], [3, 'new', 'new epoch']] as const) {
+    if (index === 3) await sockets[2].close();
+    await waitFor(() => sockets.length === index + 1);
+    sockets[index].send(JSON.stringify({type:'init', terminal:{...term, output_stream:stream,
+      buffer_start:4096, buffer_length:Buffer.byteLength(line), alive:true, state:'idle'}}));
+    sockets[index].send(Buffer.from(line));
+    await page.waitForFunction('views.get("replay").term.buffer.active.getLine(0)?.translateToString(true) === ' + JSON.stringify(line));
+  }
+  assert.deepEqual(inputs, ['a']);
+  assert.deepEqual(errors, []);
+});
+
+test('first task distinguishes local work from a remote session and prevents invalid manual combinations', options, async t => {
+  const {page, errors} = await desktop(t);
+  const agents = [{name:'codex',label:'Codex',available:true}, {name:'manual',label:'本机终端',available:true}];
+  await page.route('**/api/tasks', route => route.fulfill({json:{tasks:[], agents, git:true, gh:false}}));
+  await page.evaluate('workspaceTasks.open({create:true})');
+  const panel = page.locator('#workspace-tasks');
+  assert.match(await panel.innerText(), /远程 Codex/);
+  assert.equal(await panel.locator('#task-filter').count(), 0);
+  await page.setViewportSize({ width: 820, height: 540 });
+  assert.ok(await panel.locator('#task-create [type=submit]').evaluate(el =>
+    el.getBoundingClientRect().bottom <= el.closest('#task-main')!.getBoundingClientRect().bottom));
+  await page.click('[data-do=example]');
+  assert.match(await page.inputValue('#task-prompt'), /README/);
+  await page.selectOption('#task-mode','batch');
+  await page.click('#task-create summary');
+  await page.fill('#task-service','npm run dev');
+  await page.check('#task-auto');
+  await page.selectOption('.task-job select','manual');
+  assert.equal(await page.inputValue('#task-mode'), 'interactive');
+  assert.ok(await page.isDisabled('#task-mode'));
+  assert.ok(await page.isDisabled('#task-auto'));
+  assert.ok(!await page.isChecked('#task-auto'));
+  assert.equal(await page.inputValue('#task-service'), 'npm run dev');
+  await page.selectOption('.task-job select','codex');
+  assert.ok(!await page.isDisabled('#task-mode'));
+  assert.ok(!await page.isChecked('#task-auto'));
+  assert.deepEqual(errors, []);
+});
+
+test('task filter and visible actions track the same task, including status changes during polling', options, async t => {
+  const {page, errors} = await desktop(t);
+  const tasks = ['running','waiting'].map((state, index) => ({
+    id:'t'+index,state,agent:'codex',mode:'interactive',alive:true,port:5000+index,
+    base:'abcdef1234',repo:'D:/example',title:'Project '+index,prompt:'Requirement '+index,detail:'',path:'D:/project'+index,branch:'feature'+index,
+  }));
+  await page.route('**/api/tasks', route => route.fulfill({json:{tasks,agents:[],git:true,gh:false}}));
+  await page.evaluate('workspaceTasks.open()');
+  assert.equal(await page.innerText('#task-main h2'), 'Project 0');
+  await page.selectOption('#task-filter','waiting');
+  assert.equal(await page.innerText('#task-main h2'), 'Project 1');
+  assert.equal(await page.getAttribute('#task-list [aria-pressed=true]', 'data-id'), 't1');
+  await page.fill('#task-feedback','preserve this draft');
+  tasks[1].state='review';
+  await page.waitForSelector('#task-list [data-id=t1]', {state:'detached'});
+  assert.ok(!await page.isVisible('[data-do=stop]'));
+  await page.click('[data-do=reveal]');
+  assert.equal(await page.innerText('#task-main h2'), 'Project 1');
+  assert.equal(await page.inputValue('#task-feedback'),'preserve this draft');
+  await page.selectOption('#task-filter','failed');
+  assert.equal(await page.locator('#task-main [data-do=stop]').count(), 0);
+  assert.equal(await page.locator('#task-create').count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test('custom commands preserve lines, remember the last launch and confirm reruns', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const input = page.locator('#custom-command');
+  const command = 'echo first_line\necho kimi resume\nexit';
+  await page.click('#btn-custom');
+  await input.waitFor();
+  assert.equal(await input.evaluate(e => e.tagName), 'TEXTAREA');
+  await input.fill('echo first_line');
+  await input.press('Enter');
+  assert.equal(await input.inputValue(), 'echo first_line\n');
+  assert.equal((await api('state')).workspaces.length, 0);
+  await input.fill(command);
+  await input.press('Control+Enter');
+  await page.getByRole('button', {name:'重新运行', exact:true}).waitFor();
+  const state = await api('state');
+  const tid = state.workspaces[0].layout.tabs[0];
+  assert.equal(state.workspaces[0].name, 'echo first_line');
+  assert.equal(state.terminals[tid].spec.command, command);
+  assert.match((await api('terminals/' + tid + '/output?strip=1')).text, /kimi resume/);
+  await page.getByRole('button', {name:'重新运行', exact:true}).click();
+  assert.equal(await page.innerText('#dialog-desc'), command);
+  await page.click('#dialog-cancel');
+  assert.equal((await api('state')).terminals[tid].alive, false);
+  await page.getByRole('button', {name:'重新运行', exact:true}).click();
+  await page.click('#dialog-confirm');
+  await waitFor(async () => (await api('terminals/' + tid + '/output?strip=1')).text.split('kimi resume').length >= 3);
+  assert.equal((await api('state')).workspaces.length, 1);
+  await api('workspaces/' + state.workspaces[0].id, undefined, 'DELETE');
+  await page.reload();
+  await page.click('#btn-custom');
+  await page.waitForFunction(cmd => (document.querySelector('#custom-command') as HTMLTextAreaElement).value === cmd, command);
+  assert.equal((await api('state')).workspaces.length, 0);
+  await page.click('#custom-forget');
+  await page.waitForFunction(() => !(document.querySelector('#custom-command') as HTMLTextAreaElement).value);
+  await page.keyboard.press('Escape');
+  await page.click('#btn-custom');
+  await input.fill('echo draft');
+  await page.route('**/api/workspaces', r => r.fulfill({status:400, json:{error:'fixture failure'}}));
+  await page.click('#custom-submit');
+  await page.waitForSelector('#custom-message:visible');
+  assert.equal(await input.inputValue(), 'echo draft');
+  assert.deepEqual(errors, []);
+});
+
+test('a named custom command without a template remembers its own empty workspace', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const command = 'echo purchase_order\necho resume';
+  const input = page.locator('#custom-command');
+  const name = page.locator('#custom-name');
+  const reopen = page.locator('#empty-add-custom');
+  const close = async () => {
+    await page.click('.tab.active .tab-close');
+    await reopen.waitFor();
+  };
+  await page.click('#btn-custom');
+  await name.fill('采购');
+  await page.uncheck('#custom-as-template');
+  await name.fill('采购订单');
+  assert.equal(await page.isChecked('#custom-as-template'), false);
+  assert.equal(await page.isVisible('#custom-save'), false);
+  await input.fill(command);
+  await page.click('#custom-submit');
+  await page.waitForSelector('.tab.active');
+  assert.equal(await page.innerText('.tab-title'), '采购订单');
+  const id = (await api('state')).workspaces[0].id;
+  await close();
+  await page.reload();
+  await reopen.waitFor();
+  assert.equal(await page.innerText('.ws-item.active .title'), '采购订单');
+  assert.equal(await page.innerText('.ws-item.active .sub'), '待运行');
+  assert.ok(await page.isVisible('.ws-item.active .kind-icon.custom'));
+  assert.equal(await reopen.innerText(), '查看并运行');
+  await reopen.click();
+  await page.waitForSelector('#custom-submit:enabled');
+  assert.equal(await name.isVisible(), false);
+  assert.equal(await input.inputValue(), command);
+  assert.deepEqual((await api('state')).terminals, {});
+  const edited = command + '\necho edited';
+  await input.fill(edited);
+  await input.press('Control+Enter');
+  await page.waitForSelector('.tab.active');
+  const state = await api('state');
+  assert.deepEqual(state.workspaces.map((w:any) => w.id), [id]);
+  assert.equal(state.terminals[state.workspaces[0].layout.tabs[0]].spec.command, edited);
+  await close();
+  await reopen.click();
+  await page.waitForSelector('#custom-forget:visible');
+  assert.equal(await input.inputValue(), edited);
+  await page.click('#custom-forget');
+  await page.waitForSelector('#custom-forget', {state:'hidden'});
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.ws-item.active .kind-icon.workspace');
+  assert.equal(await page.innerText('.ws-item.active .sub'), '未打开终端');
+  // Legacy empty workspaces must not be silently associated with an unrelated launch.
+  await reopen.click();
+  await page.waitForSelector('#custom-recent');
+  assert.equal(await input.inputValue(), '');
+  await page.click('#custom-recent');
+  assert.equal(await input.inputValue(), edited);
+  assert.deepEqual((await api('state')).terminals, {});
+  await page.click('#custom-submit');
+  await page.waitForSelector('.tab.active');
+  await close();
+  await page.evaluate(() => localStorage.setItem('cmux-win:language', 'en'));
+  await page.reload();
+  await reopen.waitFor();
+  assert.equal(await reopen.innerText(), 'Review and run');
+  await reopen.click();
+  await page.waitForSelector('#custom-submit:enabled');
+  assert.equal(await input.inputValue(), edited);
+  assert.equal((await api('state')).workspaces[0].id, id);
+  assert.deepEqual(errors, []);
+});
+
+test('custom commands create reusable templates, support save only, and keep edits separate from live terminals', options, async t => {
+  const {page, api, data, errors} = await desktop(t);
+  const row = page.locator('.tpl-row').filter({hasText:'采购订单'}).first();
+  const name = page.locator('#custom-name');
+  const command = page.locator('#custom-command');
+  const edit = async () => {
+    await row.locator('.tpl-more').click();
+    await page.click('#template-edit');
+    await page.waitForSelector('#custom-submit:enabled');
+  };
+  assert.equal(await page.locator('#template-add').count(), 0);
+  assert.equal(await page.innerText('#btn-custom'), '运行命令');
+  await page.click('#btn-custom');
+  assert.equal(await page.innerText('#custom-title'), '运行命令');
+  assert.equal(await page.isChecked('#custom-as-template'), false);
+  await name.fill('采购订单');
+  assert.equal(await page.isChecked('#custom-as-template'), true);
+  await name.clear();
+  assert.equal(await page.isChecked('#custom-as-template'), false);
+  await name.fill('采购订单');
+  assert.equal(await page.isChecked('#custom-as-template'), true);
+  await page.fill('#custom-cwd', data);
+  await command.fill('echo purchase_order\necho resume');
+  await page.click('#custom-save');
+  await row.waitFor();
+  assert.equal((await api('state')).workspaces.length, 0);
+  await row.locator('.tpl-item').click();
+  await page.waitForSelector('.tab.active');
+  const [ws] = (await api('state')).workspaces;
+  const tid = ws.layout.tabs[0];
+  assert.equal((await api('state')).terminals[tid].spec.local_cwd, data);
+  await edit();
+  assert.equal(await command.inputValue(), 'echo purchase_order\necho resume');
+  await command.fill('echo changed');
+  await page.click('#custom-submit');
+  await page.waitForSelector('#modal-custom.hidden', {state:'attached'});
+  await row.locator('.tpl-item').click();
+  assert.deepEqual(Object.keys((await api('state')).terminals), [tid]);
+  await page.click('.tab.active .tab-close');
+  await page.reload();
+  await page.waitForSelector('#empty-add-custom.primary');
+  await page.click('#empty-add-custom');
+  await page.waitForSelector('#custom-submit:enabled');
+  assert.equal(await command.inputValue(), 'echo changed');
+  await page.click('#custom-submit');
+  await page.waitForSelector('.tab.active');
+  assert.deepEqual((await api('state')).workspaces.map((w:any) => w.id), [ws.id]);
+  await row.locator('.tpl-more').click();
+  await page.click('#template-instance');
+  await page.waitForSelector('.ws-item:nth-child(2)');
+  assert.equal((await api('state')).workspaces.length, 2);
+  await row.locator('.tpl-more').click();
+  await page.click('#template-copy');
+  await page.click('#dialog-confirm');
+  await page.getByText('采购订单 副本', {exact:true}).waitFor();
+  await row.locator('.tpl-more').click();
+  await page.click('#template-delete');
+  await page.click('#dialog-confirm');
+  await page.waitForFunction(() => document.querySelectorAll('.tpl-row').length === 1);
+  assert.equal((await api('state')).workspaces.length, 2);
+  await page.click('#btn-custom');
+  assert.equal(await page.isChecked('#custom-as-template'), false);
+  await name.fill('测试环境');
+  assert.ok(await page.isChecked('#custom-as-template'));
+  await command.fill('echo development');
+  await command.press('Control+Enter');
+  await page.waitForSelector('.ws-item:nth-child(3)');
+  assert.equal(await page.innerText('.ws-item.active .title'), '测试环境');
+  const third = (await api('state')).workspaces[2];
+  await api('workspaces/' + third.id, undefined, 'DELETE');
+  await page.locator('.tpl-item').filter({hasText:'测试环境'}).click();
+  await waitFor(async () => (await api('state')).workspaces.some((w:any) => w.name === '测试环境' && w.id !== third.id));
+  assert.deepEqual(errors, []);
+});
+
+test('the sidebar captures, renames and reopens a split layout without duplicating the workspace', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  await page.click('#btn-shell');
+  await page.waitForSelector('.tab.active');
+  await page.click('#btn-split-row');
+  await page.waitForFunction(() => document.querySelectorAll('.tab.active').length === 2);
+  const [ws] = (await api('state')).workspaces;
+  await api('workspaces/' + ws.id + '/terminals', {
+    kind:'custom', command:'echo local_helper', pane_id:ws.layout.b.id, remember_command:true,
+  });
+  await page.waitForFunction(() => document.querySelectorAll('.tab').length === 3);
+  await page.click('#template-capture');
+  await page.fill('#dialog-fields [data-field=name]', '双栏开发');
+  await page.click('#dialog-confirm');
+  await page.locator('.tpl-name', {hasText:'双栏开发'}).waitFor();
+  await page.click('.tpl-more');
+  await page.click('#template-edit');
+  await page.fill('#dialog-fields [data-field=name]', '测试双栏');
+  await page.click('#dialog-confirm');
+  await page.locator('.tpl-name', {hasText:'测试双栏'}).waitFor();
+  for (const pane of [ws.layout.a, ws.layout.b]) {
+    await api('workspaces/' + ws.id + '/panes/' + pane.id, undefined, 'DELETE');
+  }
+  await page.waitForSelector('#empty-restore-template');
+  assert.equal(await page.innerText('#empty-add-custom'), '查看并运行');
+  await page.click('#empty-restore-template');
+  await page.waitForFunction(() => document.querySelectorAll('.tab.active').length === 2);
+  assert.equal(await page.locator('.tab').count(), 3);
+  assert.deepEqual((await api('state')).workspaces.map((w:any) => w.id), [ws.id]);
+  assert.deepEqual(errors, []);
+});
+
+test('save and restart ignores repeat clicks and only reloads a different ready service', options, async t => {
+  const {page, errors} = await desktop(t);
+  let config = 0, restart = 0, ready = 0, loads = 0;
+  await page.route('**/api/config', r => {
+    if (r.request().method() === 'POST') config++;
+    return r.continue();
+  });
+  await page.route('**/api/restart', r => {
+    restart++;
+    return r.fulfill({json:{ok:true,instance:'original'}});
+  });
+  await page.route('**/api/ready', r => {
+    ready++;
+    if (ready === 2) return r.abort('connectionrefused');
+    return r.fulfill({json:{app:'cmux-win',instance: ready < 4 ? 'original' : 'next'}});
+  });
+  page.on('framenavigated', f => { if (f === page.mainFrame()) loads++; });
+  await page.click('#btn-config');
+  const btn = page.locator('#config-save-restart');
+  // evaluate() can click the hidden button before the settings request has populated the form.
+  await btn.waitFor({state:'visible'});
+  await btn.evaluate((button: HTMLButtonElement) => {button.click(); button.click()});
+  await waitFor(() => restart > 0);
+  assert.equal(await btn.isDisabled(), true);
+  assert.equal(await page.isDisabled('#config-save'), true);
+  await waitFor(() => ready >= 2);
+  assert.equal(loads, 0);
+  await waitFor(() => loads > 0);
+  await page.waitForSelector('#btn-config');
+  assert.ok(ready >= 4);
+  assert.deepEqual([config,restart,loads],[1,1,1]);
+  assert.deepEqual(errors, []);
+});
+
+test('a restored custom tab exposes its saved text without launching the command', options, async t => {
+  const {page, api} = await desktop(t);
+  const term = { id: 'previous', workspace_id:'w', kind:'custom', state:'paused', title:'Kimi',
+    alive:false, has_restored_output:true, spec:{command:'kimi resume'} };
+  const snapshot = {active_workspace:'w',terminals:{previous:term},notifications:[], workspaces:[
+    {id:'w',name:'Kimi',layout:{type:'leaf',id:'p',active:0,tabs:['previous']}}]};
+  await page.route('**/api/terminals/previous/restored-output', r => r.fulfill({json:{text:'first\n<last output>'}}));
+  await page.evaluate(s => (window as any).applySnapshot(s), snapshot);
+  await page.getByRole('button', {name:'上次输出'}).click();
+  await page.waitForSelector('#modal-dialog.transcript #dialog-desc:visible');
+  assert.equal(await page.innerText('#dialog-desc'), 'first\n<last output>');
+  await page.click('#dialog-confirm');
+  assert.equal(await page.textContent('#dialog-desc'), '');
+  assert.equal((await api('resources')).alive, 0);
+  await page.evaluate(t => (window as any).applyTerminalUpdate({...t, has_restored_output:false}), term);
+  assert.equal(await page.locator('.restored-output').count(), 0);
+});
+
+test('restart timeout lets the user recheck without sending another restart', options, async t => {
+  const {page} = await desktop(t);
+  let restarts = 0, probes = 0, ready = false;
+  await page.route('**/api/restart', r => {
+    restarts++;
+    return r.fulfill({json:{ok:true, instance:'old'}});
+  });
+  await page.route('**/api/ready', async r => {
+    probes++;
+    if (ready) return r.fulfill({json:{app:'cmux-win',instance:'recovered'}});
+    // Expire the first wait after one failed probe.
+    await page.evaluate(() => {
+      const now = Date.now;
+      Date.now = () => now() + 31000;
+    });
+    return r.abort('connectionrefused');
+  });
+  await page.click('#btn-config');
+  await page.click('#config-save-restart');
+  await page.waitForSelector('#config-recheck:visible');
+  assert.match(await page.innerText('#config-msg'), /尚未就绪/);
+  ready = true;
+  await Promise.all([page.waitForEvent('domcontentloaded'), page.click('#config-recheck')]);
+  assert.equal(restarts, 1);
+  assert.equal(probes, 2);
+  await page.waitForSelector('#btn-config');
+});
+
+test('Chromium IME stays inside the terminal at the last column and commits once', options, async t => {
+  const {page, errors} = await desktop(t);
+  const term = {id:'ime', workspace_id:'w', title:'IME', kind:'shell', alive:true, state:'idle', spec:{}};
+  const snap = {active_workspace:'w', terminals:{ime:term}, notifications:[], workspaces:[{
+    id:'w', name:'IME', layout:{type:'leaf', id:'p', active:0, tabs:['ime']},
+  }]};
+  const inputs: string[] = [], sizes: string[] = [];
+  let socket!: import('playwright-core').WebSocketRoute;
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
+  await page.routeWebSocket('**/ws/terminal/ime', ws => {
+    socket = ws;
+    ws.onMessage(raw => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === 'input') inputs.push(frame.data);
+      if (frame.type === 'resize') sizes.push(frame.cols + 'x' + frame.rows);
+    });
+    ws.send(JSON.stringify({type:'init', terminal:term}));
+    // A TUI can hide the real cursor and draw a block somewhere else.
+    ws.send(Buffer.from((term.kind === 'shell' ? '' : '\x1b[?1049h\x1b[?25l█') + '\x1b[3;5H'));
+  });
+  await page.addInitScript(() => {
+    const layers: string[] = [];
+    Object.assign(window, {layers, cmuxDesktop:{api:{render:async (r:{kind:string; rect?:number[] | null}) => {
+      if (r.kind === 'layout' || r.kind === 'hide') layers.push(r.kind);
+      if (r.kind === 'layout') return {cols:64, rows:24, pixelWidth:570, pixelHeight:480,
+        preeditClip:true, nativeViewport:true};
+      if (r.kind === 'preedit') {
+        Object.assign(window, {imeRect:r.rect});
+        return true;
+      }
+    }}}});
+  });
+  const cdp = await page.context().newCDPSession(page);
+  const screen = page.locator('.xterm-screen');
+  const textarea = page.locator('.xterm-helper-textarea');
+  const preview = page.locator('.composition-view.active');
+  const compose = (text:string) => cdp.send('Input.imeSetComposition',
+    {text, selectionStart:text.length, selectionEnd:text.length});
+  for (const native of [false, true]) {
+    term.kind = native ? 'codex' : 'shell';
+    await page.evaluate(mode => localStorage.setItem('cmux-win:renderer', mode), native ? 'windows' : 'xterm');
+    await page.reload();
+    await page.waitForFunction('views.get("ime")?.term.buffer.active.cursorX === 4');
+    const [cols, rows] = await page.evaluate<number[]>('[views.get("ime").term.cols, views.get("ime").term.rows]');
+    await waitFor(() => sizes.at(-1) === cols + 'x' + rows);
+    sizes.length = 0;
+    const rect = (await screen.boundingBox())!;
+    const wt = page.locator('.term-view[data-renderer=windows]');
+    if (native) await wt.waitFor();
+    await textarea.focus();
+    await compose('nihao');
+    if (native) {
+      await page.waitForFunction('window.imeRect || layers.includes("hide")');
+      assert.deepEqual(await page.evaluate('layers'), ['layout']);
+      const [x,y,w,h] = await page.evaluate<number[]>('imeRect');
+      assert.ok(Math.abs(x - 4 * rect.width / cols) < 1 && y === 40 && w > 1 && h === 20);
+      assert.ok(await wt.isVisible());
+    }
+    const initial = (await preview.boundingBox())!;
+    assert.ok(Math.abs(initial.x - rect.x - 4 * rect.width / cols) < 1);
+    assert.ok(Math.abs(initial.y - rect.y - 2 * rect.height / rows) < 1);
+    socket.send(Buffer.from('\x1b[999;999H'));
+    await page.waitForFunction('views.get("ime").term.buffer.active.cursorX === views.get("ime").term.cols - 1');
+    for (const text of ['zhongwen', 'pinyin'.repeat(60)]) {
+      await compose(text);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.deepEqual(await screen.boundingBox(), rect);
+      assert.equal(await page.locator('.term-host').evaluate(el => el.scrollLeft), 0);
+      const anchor = (await textarea.boundingBox())!;
+      assert.ok(Math.abs(anchor.x - rect.x - rect.width + rect.width / cols) < 1);
+      assert.ok(Math.abs(anchor.y - rect.y - rect.height + rect.height / rows) < 1);
+      assert.ok(anchor.x + anchor.width <= rect.x + rect.width + 1);
+      assert.ok(Math.abs(anchor.y + anchor.height - rect.y - rect.height) < 1);
+      const box = (await preview.boundingBox())!;
+      assert.ok(box.width > rect.width / cols && box.x >= rect.x - 1 && box.x + box.width <= rect.x + rect.width + 1);
+      if (native) {
+        const [x,y,w,h] = await page.evaluate<number[]>('imeRect');
+        assert.equal(x + w, 570);
+        assert.equal(y + h, 480);
+        assert.equal(h, 20);
+        assert.ok(Math.abs(w - box.width) < 1);
+      }
+      assert.equal(await preview.textContent(), text);
+      assert.ok(await preview.evaluate(el => el.scrollWidth - el.clientWidth - el.scrollLeft <= 1));
+      assert.deepEqual(inputs, []);
+    }
+    await cdp.send('Input.insertText', {text:'中文'});
+    await preview.waitFor({state:'hidden'});
+    if (native) await page.waitForFunction('window.imeRect === null');
+    await waitFor(() => inputs.length > 0);
+    await compose('quxiao');
+    if (native) await page.waitForFunction('window.imeRect');
+    await compose('');
+    await preview.waitFor({state:'hidden'});
+    if (native) {
+      await page.waitForFunction('window.imeRect === null');
+      assert.deepEqual(await page.evaluate('layers'), ['layout']);
+    }
+    await page.keyboard.press('x');
+    await waitFor(() => inputs.at(-1) === 'x');
+    assert.deepEqual(inputs.splice(0), ['中文','x']);
+    assert.deepEqual(sizes, []);
+    assert.deepEqual(await screen.boundingBox(), rect);
+  }
   assert.deepEqual(errors, []);
 });

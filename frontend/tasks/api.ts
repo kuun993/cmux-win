@@ -1,7 +1,47 @@
+import { t } from '../runtime/i18n.ts';
+
 export const labels = {
-  running: '执行中', waiting: '等待授权或输入', paused: '已暂停', checking: '验证中',
-  review: '待审阅', accepted: '已验收', failed: '异常', archived: '已收尾',
+  get running() { return t('执行中', 'Running'); },
+  get waiting() { return t('等待授权或输入', 'Awaiting approval or input'); },
+  get paused() { return t('已暂停', 'Paused'); },
+  get checking() { return t('验证中', 'Verifying'); },
+  get review() { return t('待审阅', 'Ready for review'); },
+  get accepted() { return t('已验收', 'Accepted'); },
+  get failed() { return t('异常', 'Failed'); },
+  get archived() { return t('已收尾', 'Archived'); },
 };
+
+// Match only known status messages from the task worker. Preserve arbitrary output and errors.
+const taskMessages = new Map([
+  ['应用重启，请确认后重新启动', 'The app restarted. Check the task before starting it again.'],
+  ['正在等待本机服务和浏览器', 'Waiting for the local service and browser'],
+  ['页面已加载，请验收功能', 'Page loaded. Check that the feature works.'],
+  ['等待输入或授权', 'Waiting for input or approval'],
+  ['终端已关闭或退出，请核实进度', 'The terminal closed or exited. Check the task progress.'],
+  ['Agent 异常', 'Agent failed'],
+  ['正在准备自动验证', 'Preparing automatic verification'],
+  ['任务终端已关闭，已取消自动启动', 'Task terminal closed. Automatic startup canceled.'],
+  ['Agent 已报告完成，请审阅', 'The agent reported completion. Review the changes.'],
+  ['任务进程已停止', 'Task processes stopped'],
+  ['工作树已移除，分支和提交已保留', 'Worktree removed. The branch and commits were kept.'],
+  ['手动标记', 'Status set manually'],
+  ['意见已写入终端，请检查 Agent 回复', 'Feedback sent to the terminal. Check the agent’s response.'],
+]);
+
+export function taskMessage(detail: string) {
+  const code = /^Agent 退出码 (-?\d+)$/.exec(detail);
+  return t(detail, code ? 'Agent exit code ' + code[1] : taskMessages.get(detail) ?? detail);
+}
+
+export class TaskInputError extends Error {
+  readonly zh: string;
+  readonly en: string;
+  constructor(zh: string, en: string) {
+    super(t(zh, en));
+    this.zh = zh;
+    this.en = en;
+  }
+}
 
 export type TaskState = keyof typeof labels;
 export type OpenOptions = { id?: string; create?: boolean; repo?: string; prompt?: string };
@@ -85,7 +125,7 @@ export function changeTask(id: string, ...[action, body]: TaskCommand) {
 
 export async function showTerminal(task: Task, logs: boolean) {
   const id = logs ? task.service_id : task.terminal_id;
-  if (!id) throw new Error('未找到任务终端');
+  if (!id) throw new TaskInputError('未找到任务终端', 'Task terminal not found');
   await refreshState();
   await focusTerminal(id, task.workspace_id);
 }

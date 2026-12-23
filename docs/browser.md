@@ -22,6 +22,12 @@ For a source checkout, follow the [source build instructions](../README.md#run-f
 3. Choose **人工接管** to click, scroll, paste or type in the image. Use the text field at the bottom for IME input. This blocks subsequent CLI actions. An in-flight action may finish. A new task leaves the selected page in place during takeover.
 4. Choose **恢复自动化** to let the CLI continue on the same page. Reissue any rejected commands. **停止** closes the selected page and its temporary context, interrupting pending browser operations. The close button in the upper right only hides the panel.
 
+Click a link such as `http://localhost:5173/` or a detected port above the terminal to open the built-in browser. Local shells and tasks connect directly to the Windows port. Remote Codex and SSH tabs forward the port through their own server. For labeled links, confirm the destination first. To preview a remote file, serve it over HTTP(S).
+
+The port selector in **快速预览** and **自动化** follows the focused tab or pane. Choose **本机** and enter a port to preview a local site inside the app. If you ran `ssh` manually in PowerShell, select the corresponding server yourself. Changing terminals resets the selector and leaves open pages intact.
+
+**本机打开** opens the address you entered in your default Windows browser. Leave the field empty to open the current automation page's URL after redirects. Remote ports are forwarded as needed. An existing preview reuses its forwarded address. Automation continues independently, and you may need to sign in again in your browser.
+
 **快速预览** keeps the separate iframe preview with its own sign-in state. The panel API accepts a limited set of local same-origin operations and cannot submit JavaScript. Only trusted local CLI processes can use `eval`. SSH forwarding carries the development site's traffic.
 
 ## Check a page

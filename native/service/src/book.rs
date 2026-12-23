@@ -1,6 +1,7 @@
 //! Workspace layout changes and PTY publication are serialized. No command
 //! arguments belonging to an agent launch are ever persisted in the snapshot.
 use super::*;
+mod templates;
 use crate::{api::App, terminal::Term};
 use serde_json::Map;
 use std::collections::{HashMap, HashSet};
@@ -9,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 pub struct Book {
     pub ws: Vec<Value>,
     pub terms: HashMap<String, Term>,
+    workspace_commands: HashMap<String, String>,
     active: Option<String>,
     notes: Vec<Value>,
 }
@@ -107,62 +109,6 @@ fn add(node: &mut Value, pid: &str, tid: &str, dir: Option<&str>) -> Result<()> 
     }
     Ok(())
 }
-fn templates(app: &App) -> Result<Vec<Value>> {
-    let path = app.paths.data.join("templates.json");
-    let mut v = if path.exists() {
-        read_json(path)?
-    } else {
-        serde_json::from_str(include_str!("../../../templates.json"))?
-    };
-    if v.is_object() {
-        v = v["templates"].take();
-    }
-    v.as_array().cloned().context("模板记录损坏")
-}
-fn plan(
-    node: &Value,
-    wid: &str,
-    profile: &Value,
-    cwd: &str,
-    pending: &mut Vec<Term>,
-    app: &App,
-) -> Result<Value> {
-    if node["type"] == "split" {
-        let a = plan(&node["a"], wid, profile, cwd, pending, app)?;
-        let b = plan(&node["b"], wid, profile, cwd, pending, app)?;
-        return Ok(split(
-            a,
-            b,
-            s(node, "dir"),
-            node["ratio"].as_f64().unwrap_or(0.5),
-        ));
-    }
-    let mut tabs = vec![];
-    for item in node["tabs"].as_array().context("模板缺少标签")? {
-        ensure!(item.is_object() && pending.len() < 128, "无效的模板标签");
-        let mut v = item.clone();
-        if v["kind"].is_null() {
-            v["kind"] = json!("codex");
-        }
-        if v["profile_id"].is_null() {
-            v["profile_id"] = profile.clone();
-        }
-        for k in ["remote_cwd", "command", "title"] {
-            if let Some(text) = v[k].as_str() {
-                v[k] = json!(text.replace("{remote_cwd}", cwd));
-            }
-        }
-        let t = Term::new(wid, app.remote.spec(&v)?);
-        tabs.push(t.tid.clone());
-        pending.push(t);
-    }
-    if tabs.is_empty() {
-        return Ok(Value::Null);
-    }
-    Ok(
-        json!({"type":"leaf","id":id("p"),"tabs":tabs,"active":node["active"].as_u64().unwrap_or(0).min(tabs.len()as u64-1)}),
-    )
-}
 impl Book {
     pub fn snapshot(&self) -> Value {
         let terms: Map<_, _> = self
@@ -170,9 +116,18 @@ impl Book {
             .iter()
             .map(|(tid, t)| (tid.clone(), t.meta()))
             .collect();
-        json!({"active_workspace":self.active,"workspaces":self.ws,"terminals":terms,"notifications":self.notes})
+        let mut workspaces = self.ws.clone();
+        for w in &mut workspaces {
+            if self.workspace_commands.contains_key(s(w, "id")) {
+                w["has_saved_command"] = json!(true);
+            }
+        }
+        let mut view =
+            json!({"active_workspace":self.active,"terminals":terms,"notifications":self.notes});
+        view["workspaces"] = Value::Array(workspaces);
+        view
     }
-    pub fn save(&mut self, app: &App) {
+    pub fn save(&mut self, app: &App) -> bool {
         let persist = app.remote.config()["restore_history"] == true;
         let mut terms = Map::new();
         for (tid, t) in &mut self.terms {
@@ -180,7 +135,7 @@ impl Book {
             let mut record = json!({"spec":t.spec,"created_at":t.created,"workspace_id":t.wid});
             if persist {
                 if t.dirty {
-                    t.encrypted = history::encode(&t.buffer);
+                    t.encrypted = history::encode(&t.buffer.snapshot(history::RAW_LIMIT).concat());
                     t.dirty = false;
                 }
                 if let Some(body) = &t.encrypted {
@@ -188,18 +143,22 @@ impl Book {
                 }
             } else {
                 t.encrypted = None;
-                t.dirty = !t.buffer.is_empty();
+                t.dirty = t.buffer.len() != 0;
             }
             terms.insert(tid.clone(), record);
         }
-        let snapshot = json!({"active_workspace":self.active,"workspaces":self.ws,"terminals":terms,"notifications":self.notes});
+        let snapshot = json!({"active_workspace":self.active,"workspaces":self.ws,"terminals":terms,
+            "workspace_commands":self.workspace_commands,"notifications":self.notes});
         if let Err(e) = history::save(&app.paths.data.join("state.json"), snapshot) {
             eprintln!("无法保存工作区: {e}");
+            return false;
         }
+        true
     }
-    pub fn changed(&mut self, app: &App) {
-        self.save(app);
+    pub fn changed(&mut self, app: &App) -> bool {
+        let saved = self.save(app);
         app.emit(json!({"type":"state","state":self.snapshot()}));
+        saved
     }
     pub async fn restore(&mut self, app: &App) {
         let config = app.remote.config();
@@ -215,6 +174,9 @@ impl Book {
         let mut seen = HashSet::new();
         for w in &mut self.ws {
             let wid = s(w, "id").to_string();
+            if let Some(command) = v["workspace_commands"][&wid].as_str() {
+                self.workspace_commands.insert(wid.clone(), command.into());
+            }
             let mut ids = vec![];
             keep(&mut w["layout"], &mut |tid| {
                 let spec = &v["terminals"][tid]["spec"];
@@ -235,12 +197,13 @@ impl Book {
                 if matches!(kind.as_str(), "ssh" | "codex") && spec["profile_id"].is_null() {
                     spec["profile_id"] = json!("default");
                 }
-                let mut t = Term::new(&wid, spec);
+                let mut t = Term::new(&wid, spec, app.remote.buffer_limit());
                 t.tid = tid.clone();
                 t.created = rec["created_at"].as_f64().unwrap_or_else(now);
                 if history && let Some(body) = rec["history"].as_str() {
                     if let Some(bytes) = history::decode(body) {
-                        t.buffer = bytes;
+                        t.buffer.push(&bytes);
+                        t.restored_output = Some(body.into());
                         t.encrypted = Some(body.into());
                     } else if !note.contains("历史") {
                         note.push_str("部分历史不可用。")
@@ -263,12 +226,20 @@ impl Book {
             .map(|w| s(w, "id").to_owned());
         app.remote.set_recovered(&note);
     }
+    pub fn notify_all(&mut self, app: &App, notes: Vec<Value>) {
+        if !notes.is_empty() {
+            for note in notes {
+                self.notify(app, &note);
+            }
+            self.save(app);
+        }
+    }
     pub fn notify(&mut self, app: &App, d: &Value) -> Value {
         let term = self.terms.get(s(d, "terminal_id"));
         let wid = term.map(|t| t.wid.as_str()).or(self.active.as_deref());
         let w = self.ws.iter().find(|w| w["id"].as_str() == wid);
         let n = json!({"id":id("n"),"ts":now(),"terminal_id":term.map(|t|&t.tid),"workspace_id":wid,"workspace_name":w.map_or("",|w|s(w,"name")),
- "state":d["state"].as_str().unwrap_or("notify"),"title":d["title"].as_str().filter(|v|!v.is_empty()).unwrap_or("通知"),"detail":d["message"].as_str().or(d["body"].as_str()).unwrap_or("")});
+ "state":d["state"].as_str().unwrap_or("notify"),"program":d["program"],"title":d["title"].as_str().filter(|v|!v.is_empty()).unwrap_or("通知"),"detail":d["message"].as_str().or(d["body"].as_str()).unwrap_or("")});
         self.notes.push(n.clone());
         if self.notes.len() > 80 {
             self.notes.drain(..self.notes.len() - 80);
@@ -293,51 +264,10 @@ impl Book {
             self.discard(app, &tid);
         }
         self.ws.retain(|w| w["id"] != wid);
+        self.workspace_commands.remove(wid);
         if self.active.as_deref() == Some(wid) {
             self.active = self.ws.first().map(|w| s(w, "id").into());
         }
-    }
-    fn template(&self, node: &Value) -> Value {
-        if node["type"] == "split" {
-            let mut t = split(
-                self.template(&node["a"]),
-                self.template(&node["b"]),
-                s(node, "dir"),
-                node["ratio"].as_f64().unwrap_or(0.5),
-            );
-            if let Some(obj) = t.as_object_mut() {
-                obj.remove("id");
-            }
-            return t;
-        }
-        let mut tabs = vec![];
-        if let Some(ids) = node["tabs"].as_array() {
-            for tid in ids {
-                if let Some(t) = tid.as_str().and_then(|v| self.terms.get(v))
-                    && t.spec["kind"] != "task"
-                {
-                    let mut item = t.spec.clone();
-                    item.as_object_mut().unwrap().retain(|k, _| {
-                        matches!(
-                            k.as_str(),
-                            "kind"
-                                | "title"
-                                | "command"
-                                | "shell_profile"
-                                | "local_cwd"
-                                | "wsl_distro"
-                                | "profile_id"
-                                | "remote_cwd"
-                        )
-                    });
-                    tabs.push(item);
-                }
-            }
-        }
-        if tabs.is_empty() {
-            return Value::Null;
-        }
-        json!({"type":"leaf","tabs":tabs,"active":node["active"].as_u64().unwrap_or(0).min(tabs.len()as u64-1)})
     }
     fn index(&self, wid: &str) -> Result<usize> {
         self.ws
@@ -345,50 +275,6 @@ impl Book {
             .position(|w| w["id"] == wid)
             .context("工作区不存在")
     }
-    async fn instantiate(&mut self, app: &App, d: &Value) -> Result<Value> {
-        let tpl = templates(app)?
-            .into_iter()
-            .find(|t| t["id"] == d["id"])
-            .context("模板不存在")?;
-        let cfg = app.remote.config();
-        let pid = if d["profile_id"].is_string() {
-            &d["profile_id"]
-        } else {
-            &cfg["active_profile"]
-        };
-        let profiles = app.remote.profiles();
-        let profile = profiles
-            .as_array()
-            .and_then(|a| a.iter().find(|p| p["id"] == *pid))
-            .context("服务器不存在")?;
-        let cwd = d["remote_cwd"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .unwrap_or(s(profile, "default_remote_cwd"));
-        let wid = id("w");
-        let mut pending = vec![];
-        let layout = plan(&tpl["layout"], &wid, pid, cwd, &mut pending, app)?;
-        ensure!(!pending.is_empty(), "模板没有终端");
-        for t in &mut pending {
-            if let Err(e) = t.start(app, None, false).await {
-                for t in &mut pending {
-                    t.stop();
-                    app.remote.unregister(&t.tid);
-                }
-                return Err(e);
-            }
-        }
-        for t in pending {
-            self.terms.insert(t.tid.clone(), t);
-        }
-        let pane = first(&layout);
-        let tid = pane["tabs"][pane["active"].as_u64().unwrap_or(0) as usize].clone();
-        let ws = json!({"id":wid,"name":s(&tpl,"name").replace("{remote_cwd}",cwd),"created_at":now(),"layout":layout});
-        self.ws.push(ws.clone());
-        self.active = Some(wid);
-        Ok(json!({"workspace":ws,"terminal_id":tid}))
-    }
-
     pub async fn route(
         &mut self,
         app: &App,
@@ -397,46 +283,53 @@ impl Book {
         mut body: Value,
     ) -> Result<Value> {
         let ok = json!({"ok":true});
-        let ret = match (method, parts) {
+        let mut ret = match (method, parts) {
             ("GET", ["state"]) => return Ok(self.snapshot()),
-            ("GET", ["templates"]) => {
-                return Ok(
-                    json!({"templates":templates(app)?,"file":app.paths.data.join("templates.json")}),
-                );
+            ("POST", ["terminals", tid, "agent-state"]) => {
+                let term = self.terms.get_mut(*tid).context("终端不存在")?;
+                let mut notes = vec![];
+                if term.hook(&body, &mut notes)? {
+                    app.emit(json!({"type":"terminal","terminal":term.meta()}));
+                    self.notify_all(app, notes);
+                }
+                return Ok(ok);
             }
-            ("POST", ["templates", "from-workspace"]) => {
-                let w = &self.ws[self.index(s(&body, "workspace_id"))?];
-                let layout = self.template(&w["layout"]);
-                ensure!(!layout.is_null(), "当前工作区没有终端");
-                let title = body["name"]
-                    .as_str()
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or(s(w, "name"))
-                    .trim()
-                    .chars()
-                    .take(80)
-                    .collect::<String>();
-                let tpl = json!({"id":id("tpl"),"name":title,"icon":"zap","description":s(&body,"description").chars().take(200).collect::<String>(),"layout":layout});
-                let mut all = templates(app)?;
-                all.push(tpl.clone());
-                let mut result = json!({"templates":all});
-                atomic(
-                    &app.paths.data.join("templates.json"),
-                    &serde_json::to_vec_pretty(&result)?,
-                )?;
-                result["template"] = tpl;
-                return Ok(result);
+            ("GET", ["terminals", tid, "restored-output"]) => {
+                let term = self.terms.get(*tid).context("终端不存在")?;
+                let text = term
+                    .restored_output
+                    .as_deref()
+                    .and_then(history::decode)
+                    .context("没有可查看的上次输出")?;
+                return Ok(json!({"text":String::from_utf8(text)?}));
             }
-            ("DELETE", ["templates", key]) => {
-                let mut all = templates(app)?;
-                all.retain(|v| v["id"] != *key);
-                let mut result = json!({"templates":all});
-                atomic(
-                    &app.paths.data.join("templates.json"),
-                    &serde_json::to_vec_pretty(&result)?,
-                )?;
-                result["ok"] = json!(true);
-                return Ok(result);
+            ("GET", ["custom-command", shell]) => {
+                return Ok(json!({"command":history::last_command(&app.paths.data, shell)?}));
+            }
+            ("DELETE", ["custom-command", shell]) => {
+                history::forget_command(&app.paths.data, shell)?;
+                return Ok(ok);
+            }
+            ("GET", ["workspaces", wid, "custom-command"]) => {
+                self.index(wid)?;
+                return match self.workspace_commands.get(*wid) {
+                    Some(command) => history::decode_launcher(command),
+                    None => Ok(json!({"command":""})),
+                };
+            }
+            ("DELETE", ["workspaces", wid, "custom-command"]) => {
+                self.index(wid)?;
+                if let Some(previous) = self.workspace_commands.remove(*wid) {
+                    if !self.save(app) {
+                        self.workspace_commands.insert(wid.to_string(), previous);
+                        bail!("无法保存工作区");
+                    }
+                    app.emit(json!({"type":"state","state":self.snapshot()}));
+                }
+                return Ok(ok);
+            }
+            (_, ["templates", rest @ ..]) => {
+                return self.template_request(app, method, rest, &body);
             }
             ("POST", ["notify"]) => {
                 let notice = self.notify(app, &body);
@@ -459,7 +352,7 @@ impl Book {
                     .get(1)
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| id("w"));
-                let mut t = Term::new(&wid, spec);
+                let mut t = Term::new(&wid, spec, app.remote.buffer_limit());
                 let mut w = if parts.len() > 1 {
                     self.ws[self.index(&wid)?].clone()
                 } else {
@@ -475,7 +368,25 @@ impl Book {
                     app.remote.unregister(&t.tid);
                     return Err(e);
                 }
-                let ret = json!({"workspace":w,"terminal":t.meta()});
+                let mut ret = json!({"workspace":w,"terminal":t.meta()});
+                if t.spec["kind"] == "custom"
+                    && let Some(remember) = body["remember_command"].as_bool()
+                {
+                    // Only replace a launcher after a successful start. Storage
+                    // failure must never prompt the caller to execute twice.
+                    self.workspace_commands.remove(&wid);
+                    if remember {
+                        let saved = history::encode_launcher(&t.spec).and_then(|command| {
+                            self.workspace_commands.insert(wid.clone(), command);
+                            history::remember_command(
+                                &app.paths.data,
+                                s(&t.spec, "shell_profile"),
+                                s(&t.spec, "command"),
+                            )
+                        });
+                        ret["command_saved"] = json!(saved.is_ok());
+                    }
+                }
                 if parts.len() > 1 {
                     let i = self.index(&wid)?;
                     self.ws[i] = w;
@@ -549,6 +460,10 @@ impl Book {
                 let t = self.terms.get_mut(*tid).context("终端不存在")?;
                 ensure!(t.spec["kind"] != "task", "请从任务面板确认启动");
                 ensure!(
+                    t.spec["kind"] != "custom" || !t.alive(),
+                    "终端状态已改变，请刷新后重试"
+                );
+                ensure!(
                     (!t.alive() && matches!(t.state.as_str(), "paused" | "failed"))
                         == (*op == "start"),
                     "终端状态已改变，请刷新后重试"
@@ -565,7 +480,9 @@ impl Book {
             }
             _ => bail!("未知操作"),
         };
-        self.changed(app);
+        if !self.changed(app) && ret["command_saved"] == true {
+            ret["command_saved"] = json!(false);
+        }
         Ok(ret)
     }
     pub async fn task(&mut self, app: &App, op: &str, data: &Value) -> Result<Value> {
@@ -618,6 +535,7 @@ impl Book {
                 s(workspace, "id"),
                 json!({"kind":"task","task_id":key,"role":role,
  "title":format!("{} · {}",s(data,"label"),task["port"]),"subtitle":task["path"],"local_cwd":task["path"],"env_port":task["port"]}),
+                app.remote.buffer_limit(),
             );
             let tid = t.tid.clone();
             add(&mut workspace["layout"], "", &tid, None)?;

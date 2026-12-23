@@ -79,6 +79,14 @@ fn reject_unsafe_or_inconsistent_profiles() {
         json!({"proxy_port":remote.port()}),
         json!({"shell_profile":"unknown"}),
         json!({"active_profile":"missing"}),
+        json!({"terminal_scrollback":9999}),
+        json!({"terminal_scrollback":200001}),
+        json!({"terminal_scrollback":10000.5}),
+        json!({"terminal_scrollback":"50000"}),
+        json!({"terminal_buffer_mb":0}),
+        json!({"terminal_buffer_mb":65}),
+        json!({"terminal_buffer_mb":1.5}),
+        json!({"terminal_buffer_mb":null}),
     ] {
         assert!(remote.save(&delta, false).is_err());
     }
@@ -185,9 +193,9 @@ async fn disabling_history_reports_cleanup_and_allows_retry_after_partial_failur
     .unwrap();
     let remote = Remote::load(root.path(), "test").unwrap();
     let book = SharedBook::default();
-    let mut term = crate::terminal::Term::new("w", json!({}));
+    let mut term = crate::terminal::Term::new("w", json!({}), remote.buffer_limit());
     term.encrypted = Some("cipher".to_owned());
-    term.buffer = b"live".to_vec();
+    term.buffer.push(b"live");
     book.lock().await.terms.insert("t".into(), term);
     let endpoint = format!(
         "http://127.0.0.1:{}/api/config",
@@ -216,7 +224,7 @@ async fn disabling_history_reports_cleanup_and_allows_retry_after_partial_failur
         let book = book.lock().await;
         let term = &book.terms["t"];
         assert!(term.encrypted.is_none() && term.dirty);
-        assert_eq!(term.buffer, b"live");
+        assert_eq!(term.buffer.snapshot(4).concat(), b"live");
     }
     assert_eq!(
         Remote::load(root.path(), "test").unwrap().config()["restore_history"],
@@ -236,6 +244,70 @@ async fn disabling_history_reports_cleanup_and_allows_retry_after_partial_failur
             json!({"spec":{}})
         );
     }
+}
+
+#[tokio::test]
+async fn terminal_limits_default_persist_and_resize_existing_streams() {
+    const MIB: usize = 1024 * 1024;
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), 8123);
+    let book = SharedBook::default();
+    let mut term = crate::terminal::Term::new("w", json!({}), remote.buffer_limit());
+    term.buffer.push(&vec![b'x'; MIB + 123]);
+    let initial = term.attach_meta(remote.scrollback());
+    assert_eq!(initial["buffer_length"], MIB + 123);
+    assert_eq!(initial["terminal_scrollback"], 50_000);
+    book.lock().await.terms.insert("t".into(), term);
+    let endpoint = format!(
+        "http://127.0.0.1:{}/api/config",
+        serve(remote.routes(book.clone())).await
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let current = client
+        .get(&endpoint)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(current["config"]["terminal_buffer_mb"], 16);
+    assert_eq!(current["config"]["terminal_scrollback"], 50_000);
+    let mut events = remote.subscribe();
+    for (mb, lines) in [(1, 10_000), (64, 200_000)] {
+        let result = client
+            .post(&endpoint)
+            .json(&json!({"terminal_buffer_mb":mb,"terminal_scrollback":lines}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(result["restart_required"], false);
+        assert_eq!(result["config"]["terminal_buffer_mb"], mb);
+        assert_eq!(
+            events.try_recv().unwrap()["config"]["config"]["terminal_scrollback"],
+            lines
+        );
+        let mut guard = book.lock().await;
+        let term = guard.terms.get_mut("t").unwrap();
+        if mb == 64 {
+            term.buffer.push(b"more");
+        }
+        let meta = term.attach_meta(remote.scrollback());
+        assert_eq!(meta["terminal_scrollback"], lines);
+        assert_eq!(meta["output_stream"], initial["output_stream"]);
+        assert_eq!(meta["buffer_start"], 123);
+        assert_eq!(meta["buffer_length"], if mb == 1 { MIB } else { MIB + 4 });
+    }
+    let restarted = Remote::load(root.path(), "test").unwrap();
+    let status = restarted.status().await;
+    assert_eq!(status["terminal_buffer_mb"], 64);
+    assert_eq!(status["terminal_scrollback"], 200_000);
+    assert_eq!(restarted.buffer_limit(), 64 * MIB);
 }
 
 #[tokio::test]
@@ -292,25 +364,39 @@ async fn diagnostics_and_config_api() {
 #[tokio::test]
 async fn websocket_binding_and_selection_survive_switch() {
     const ID: &str = "019c7714-3b77-74d1-9866-e1f484aae2ab";
+    async fn resume(mut sock: axum::extract::ws::WebSocket) {
+        let request = sock.recv().await.unwrap().unwrap().into_text().unwrap();
+        assert!(request.contains("thread/resume"));
+        let reply = json!({"id":"req","result":{"thread":{
+            "id":ID,"preview":"private text","status":{"type":"active","activeFlags":[]}
+        }}});
+        sock.send(Message::Text(reply.to_string().into()))
+            .await
+            .unwrap();
+        for status in [
+            json!({"type":"active","activeFlags":["waitingOnUserInput"]}),
+            json!({"type":"idle"}),
+        ] {
+            let _ = sock.recv().await.unwrap().unwrap();
+            let changed =
+                json!({"method":"thread/status/changed","params":{"threadId":ID,"status":status}});
+            sock.send(Message::Text(changed.to_string().into()))
+                .await
+                .unwrap();
+        }
+        sock.send(Message::Close(Some(CloseFrame {
+            code: 1011,
+            reason: "disconnect".into(),
+        })))
+        .await
+        .unwrap();
+    }
     let upstream = Router::new().route(
         "/",
         get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
             assert_eq!(headers[header::HOST], "app.test");
             assert_eq!(headers[header::AUTHORIZATION], "Bearer test-only");
-            ws.on_upgrade(|mut sock| async move {
-                let request = sock.recv().await.unwrap().unwrap().into_text().unwrap();
-                assert!(request.contains("thread/resume"));
-                let reply = json!({"id":"req","result":{"thread":{"id":ID}}});
-                sock.send(Message::Text(reply.to_string().into()))
-                    .await
-                    .unwrap();
-                sock.send(Message::Close(Some(CloseFrame {
-                    code: 1011,
-                    reason: "disconnect".into(),
-                })))
-                .await
-                .unwrap();
-            })
+            ws.on_upgrade(resume)
         }),
     );
     let root = tempfile::tempdir().unwrap();
@@ -355,15 +441,35 @@ async fn websocket_binding_and_selection_survive_switch() {
         .unwrap();
     let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
     assert!(text.contains(ID));
-    assert_eq!(events.try_recv().unwrap()["type"], "session");
+    assert_eq!(
+        events.try_recv().unwrap(),
+        json!({"type":"session","tid":"t"})
+    );
+    assert_eq!(remote.take_activity("t"), Some(CodexActivity::Working));
+    assert_eq!(remote.take_activity("t"), None);
+    socket.send(Frame::Text("next".into())).await.unwrap();
+    let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(text.contains("thread/status/changed"));
+    assert_eq!(
+        events.try_recv().unwrap(),
+        json!({"type":"activity","tid":"t"})
+    );
+    assert_eq!(remote.take_activity("t"), Some(CodexActivity::Blocked));
+    socket.send(Frame::Text("next".into())).await.unwrap();
+    let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(text.contains("idle"));
     let _ = timeout(Duration::from_secs(3), socket.next())
         .await
         .unwrap();
     let session = remote.session("t").unwrap();
+    assert!(!session.to_string().contains("private text"));
+    assert!(session.get("activity").is_none());
     assert_eq!(session["thread_id"], ID);
     assert_eq!(session["thread_empty"], false);
     assert_eq!(session["upstream_lost"], true);
     remote.revoke("t");
+    // The queued idle event from this route cannot affect a replacement PTY.
+    assert_eq!(remote.take_activity("t"), None);
     assert!(matches!(connect_async(req(&route)).await,Err(Error::Http(r)) if r.status()==401));
 }
 

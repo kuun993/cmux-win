@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { t } from '../runtime/i18n.ts';
 import {
-  desktop, labels, listTasks, type Creation, type OpenOptions, type Snapshot, type Task,
+  desktop, labels, listTasks, TaskInputError, type Creation, type OpenOptions, type Snapshot, type Task,
 } from './api';
-import { Button, Pill, cancelConfirmation, trapTab, type Run } from './controls';
+import { Button, Pill, cancelConfirmation, trapTab, useLanguage, type Run } from './controls';
 import { TaskDetail } from './TaskDetail';
 import { TaskForm } from './TaskForm';
 
-const states = Object.entries(labels);
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 interface PanelProps {
@@ -18,11 +18,13 @@ interface PanelProps {
 }
 
 function TaskPanel({ options, onReady, close }: PanelProps) {
+  useLanguage();
+  const states = Object.entries(labels);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [selected, setSelected] = useState<string | null>();
   const [filter, setFilter] = useState('');
   const [formVersion, setFormVersion] = useState(0);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | TaskInputError>('');
   const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
@@ -75,7 +77,7 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
     try {
       await operation();
     } catch (reason) {
-      setError(message(reason));
+      setError(reason instanceof TaskInputError ? reason : message(reason));
       pending.current = false;
       if (closeButton.current) void refresh();
     } finally {
@@ -88,7 +90,9 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
     setSnapshot(data => data && { ...data, tasks: [...tasks].reverse().concat(data.tasks) });
     setFilter('');
     setSelected(tasks[0].id);
-    setError(warning || '');
+    const partial = warning?.match(/^已创建 (\d+) 个任务，后续工作树创建失败。/);
+    setError(warning && partial ? new TaskInputError(warning,
+      `Created ${partial[1]} task(s). Could not create the next worktree. ` + warning.slice(partial[0].length)) : warning || '');
   }
 
   function changed(task: Task) {
@@ -99,6 +103,16 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
   const active = tasks.filter(task => task.state !== 'archived');
   const rows = filter ? tasks.filter(task => task.state === filter) : active;
   const current = tasks.find(task => task.id === selected);
+  const outsideFilter = current && !rows.includes(current);
+  const firstTask = snapshot && !tasks.length;
+
+  function selectFilter(next: string) {
+    setFilter(next);
+    setError('');
+    if (selected === null) return; // Keep an open creation form and its draft.
+    const visible = next ? tasks.filter(task => task.state === next) : active;
+    if (!visible.some(task => task.id === selected)) setSelected(visible[0]?.id ?? '');
+  }
   const counts = states.map(([key, label]) => {
     const count = active.filter(task => task.state === key).length;
     return count ? `${count} ${label}` : '';
@@ -119,22 +133,32 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
     }}>
     <section className="task-window" role="dialog" aria-modal="true" aria-labelledby="task-heading">
       <header>
-        <strong id="task-heading">开发任务</strong>
-        <span id="task-counts">{snapshot ? counts || '从一个需求开始' : '正在读取任务…'}</span>
-        <Button action="new" variant="primary" disabled={!snapshot} onClick={() => {
+        <strong id="task-heading">{t('开发任务', 'Development tasks')}</strong>
+        <span id="task-counts">{snapshot ? counts || t('本机 Git 工作树', 'Local Git worktrees') : t('正在读取任务…', 'Loading tasks…')}</span>
+        {snapshot && selected !== null && <Button action="new" variant="primary" onClick={() => {
           setSelected(null);
           setFormVersion(version => version + 1);
           setError('');
-        }}>＋ 新建任务</Button>
-        <button type="button" className="btn small subtle" data-do="close" aria-label="关闭开发任务"
-          ref={closeButton} autoFocus onClick={close}>关闭</button>
+        }}>{t('＋ 新建任务', '＋ New task')}</Button>}
+        <button type="button" className="btn small subtle" data-do="close" aria-label={t('关闭开发任务', 'Close development tasks')}
+          ref={closeButton} autoFocus onClick={close}>{t('关闭', 'Close')}</button>
       </header>
-      <div id="task-error" role="alert">{error || loadError}</div>
+      <div id="task-error" role="alert">{error instanceof TaskInputError ? t(error.zh, error.en) : error || loadError}</div>
       <div className="task-columns">
-        <aside>
-          <select className="modal-input" id="task-filter" aria-label="任务筛选" value={filter}
-            onChange={event => setFilter(event.target.value)}>
-            <option value="">当前任务</option>
+        {firstTask ? <aside className="task-guide">
+          <strong>{t('第一次使用', 'Getting started')}</strong>
+          <ol>
+            <li>{t('选择本机仓库', 'Choose a local repository')}
+              <p>{t('从当前提交创建新分支。原目录中未提交的改动留在原处。', 'Each new branch starts at the current commit. Uncommitted changes stay in the original folder.')}</p></li>
+            <li>{t('先试一个任务', 'Try one task')}
+              <p>{t('选择已在本机登录的 Agent，或用本机终端手动操作。', 'Choose an agent you’ve signed in to locally, or work manually in a local terminal.')}</p></li>
+            <li>{t('检查改动', 'Review changes')}
+              <p>{t('打开工作区跟进执行，在「变更与 Diff」里审阅。提交后可以移除工作树并保留分支。', 'Follow progress in the workspace and review “Changes and diff”. After committing, you can remove the worktree and keep the branch.')}</p></li>
+          </ol>
+        </aside> : <aside>
+          <select className="modal-input" id="task-filter" aria-label={t('任务筛选', 'Filter tasks')} value={filter}
+            disabled={busy} onChange={event => selectFilter(event.target.value)}>
+            <option value="">{t('当前任务', 'Active tasks')}</option>
             {states.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select>
           <div id="task-list">
@@ -149,13 +173,25 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
               <strong>{task.title}</strong>
               <small><Pill state={task.state} /> <code>:{task.port}</code></small>
             </button>)}
-            {snapshot && !rows.length && <p>暂无匹配任务</p>}
+            {snapshot && !rows.length && <p>{t('暂无匹配任务', 'No matching tasks')}</p>}
           </div>
-        </aside>
+        </aside>}
         <section id="task-main" key={current?.id ?? formVersion}>
-          {snapshot && (current
-            ? <TaskDetail task={current} gh={snapshot.gh} onChanged={changed} run={run} close={close} />
-            : <TaskForm snapshot={snapshot} defaults={formVersion ? {} : options} onCreated={created} run={run} />)}
+          {snapshot && selected === null && <TaskForm snapshot={snapshot} defaults={formVersion ? {} : options}
+            onCreated={created} run={run} />}
+          {snapshot && selected !== null && !current && <p>{rows.length
+            ? t('请选择左侧任务。', 'Select a task from the list.')
+            : t('当前筛选下没有任务，请切换筛选或新建任务。', 'No tasks match this filter. Change the filter or create a task.')}</p>}
+          {outsideFilter && <div role="status">
+            <p>{t(`「${current.title}」现为「${labels[current.state]}」，已移出当前列表。`,
+              `“${current.title}” is now “${labels[current.state]}” and no longer matches this filter.`)}</p>
+            <Button action="reveal" onClick={() => selectFilter(current.state === 'archived' ? 'archived' : '')}>
+              {t('查看此任务', 'Show this task')}
+            </Button>
+          </div>}
+          {snapshot && current && <div hidden={outsideFilter}>
+            <TaskDetail task={current} gh={snapshot.gh} onChanged={changed} run={run} close={close} />
+          </div>}
         </section>
       </div>
     </section>

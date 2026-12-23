@@ -225,7 +225,10 @@ export class Tasks {
 
   private async check(task: Task, start: boolean) {
     if (this.checks.has(task.id)) throw new Error('正在验证此任务');
-    if (start && task.service && !terminal(await this.state(), task, true)?.alive) {
+    if (start && task.service) {
+      if (terminal(await this.state(), task, true)?.alive) {
+        throw new Error('原服务仍在运行，未重新启动或验证。请先关闭服务终端再启动并验证，确认已热更新可选择仅验证');
+      }
       try {
         await bindPort(task.port);
       } catch {
@@ -305,10 +308,12 @@ export class Tasks {
         if (!['running', 'waiting'].includes(task.state)) continue;
         const term = terminal(state, task);
         let status = term?.state ?? 'closed';
+        // A process can report terminal states before its actual exit code arrives.
+        if (task.mode === 'batch' && (status === 'done'
+            || (term?.alive && ['failed', 'closed', 'paused', 'exited'].includes(status)))) continue;
         if (status === this.observed.get(task.id)) continue;
         this.observed.set(task.id, status);
         changed = true;
-        if (status === 'done' && task.mode === 'batch') continue;
         if (status === 'exited') {
           const code = term?.exitstatus;
           if (code === 0 && task.mode === 'batch') status = 'done';
@@ -328,9 +333,9 @@ export class Tasks {
           task.state = 'failed';
           task.detail = term?.state_detail || 'Agent 异常';
         } else if (status === 'done') {
-          task.state = 'review';
-          task.detail = 'Agent 已报告完成，请审阅';
           if (this.armed.delete(task.id)) {
+            task.state = 'checking';
+            task.detail = '正在准备自动验证';
             try {
               await worktree(task);
               if (!terminal(await this.state(), task)) {
@@ -341,6 +346,9 @@ export class Tasks {
               task.state = 'failed';
               task.detail = message(e);
             }
+          } else {
+            task.state = 'review';
+            task.detail = 'Agent 已报告完成，请审阅';
           }
         } else if (status === 'working') {
           task.state = 'running';
@@ -353,6 +361,12 @@ export class Tasks {
 
   private async action(task: Task, action: string, data: Fields) {
     if (this.checks.has(task.id) && !['open', 'stop'].includes(action)) throw new Error('验证尚未完成');
+    // The terminal can exit just before tick() processes the result. Keep monitoring
+    // until then, even if the terminal snapshot already reports alive=false.
+    if (task.mode === 'batch' && !['open', 'stop'].includes(action)
+        && (['running', 'waiting'].includes(task.state) || terminal(await this.state(), task)?.alive)) {
+      throw new Error('请等待单次执行结束并读取退出码后再操作');
+    }
     if (action === 'open') {
       await this.attach(task);
     } else if (action === 'stop') {
@@ -379,7 +393,9 @@ export class Tasks {
       if (status !== 'running' && status !== 'waiting' && status !== 'review'
           && status !== 'accepted' && status !== 'failed') throw new Error('无效状态');
       const term = terminal(await this.state(), task);
-      if (status === 'running' && !term?.alive) throw new Error('请先启动任务');
+      if ((status === 'running' || (task.mode === 'batch' && status === 'waiting')) && !term?.alive) {
+        throw new Error('请先启动任务');
+      }
       task.state = status;
       task.detail = '手动标记';
       this.observed.set(task.id, term?.state ?? 'closed');

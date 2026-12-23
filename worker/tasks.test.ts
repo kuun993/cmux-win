@@ -47,6 +47,7 @@ async function fixture(t: TestContext) {
   const inputs: { terminal_id: string; data: string }[] = [];
   const checks: string[] = [];
   const notices: string[] = [];
+  const serviceStarts: Task['state'][] = [];
   const service: Service = {
     dataDir: folder, port: 8001,
     async call(method, body) {
@@ -63,6 +64,7 @@ async function fixture(t: TestContext) {
           const role = body.service ? 'service' : 'agent';
           const id = role + '-' + task.id;
           const workspace_id = 'w-' + task.id;
+          if (body.service && method === 'launch') serviceStarts.push(task.state);
           if (method === 'launch' && terminals[id]?.alive) throw new Error('终端已在运行');
           if (method === 'launch') argv[id] = body.argv;
           if (!terminals[id] || method === 'launch') {
@@ -112,7 +114,7 @@ async function fixture(t: TestContext) {
     return result.tasks;
   }
   return {
-    folder, repo, manager, list, create, call, prompt, argv, terminals, inputs, service, browser, checks, notices,
+    folder, repo, manager, list, create, call, prompt, argv, terminals, inputs, service, browser, checks, notices, serviceStarts,
   };
 }
 
@@ -188,6 +190,36 @@ test('manual diff and conservative cleanup preserve unrelated edits, ignored fil
   assert.equal(await readFile(path.join(repo, 'index.txt'), 'utf8'), 'unrelated\n');
 });
 
+test('manual actions cannot hide a batch failure while its exit code is pending', async t => {
+  const { create, call, manager, terminals, list } = await fixture(t);
+  manager.shutdown(); // Drive the monitor explicitly to exercise the interval between ticks.
+  const [task] = (await create({ mode: 'batch', service: 'git --version' })).tasks;
+  const agent = terminals[task.terminal_id!];
+  agent.state = 'waiting';
+  await manager.tick();
+  assert.equal((await list())[0].state, 'waiting');
+  for (const start of [true, false]) {
+    await assert.rejects(call(task.id, 'verify', { start }), /单次执行/);
+  }
+  for (const state of ['review', 'accepted', 'failed']) {
+    await assert.rejects(call(task.id, 'state', { state }), /单次执行/);
+  }
+  assert.equal(Object.keys(terminals).length, 1);
+  agent.state = 'exited';
+  await manager.tick();
+  assert.equal((await list())[0].state, 'waiting');
+  Object.assign(agent, { alive: false, state: 'exited', exitstatus: 7 });
+  // Even after the process exits there is a gap before the next monitor tick.
+  await assert.rejects(call(task.id, 'verify', { start: true }), /单次执行/);
+  await assert.rejects(call(task.id, 'state', { state: 'accepted' }), /单次执行/);
+  await manager.tick();
+  const [failed] = await list();
+  assert.equal(failed.state, 'failed');
+  assert.match(failed.detail, /退出码 7/);
+  assert.equal(failed.verification, null);
+  await assert.rejects(call(task.id, 'state', { state: 'waiting' }), /请先启动任务/);
+});
+
 test('only successful batch exit starts a service and requires both HTTP and browser checks', async t => {
   const { create, checks, notices, manager, list, terminals } = await fixture(t);
   const [task, failed] = (await create({
@@ -212,6 +244,37 @@ test('only successful batch exit starts a service and requires both HTTP and bro
   assert.deepEqual(checks, [task.url]);
   assert.deepEqual(notices, ['done']);
   assert.equal((await list()).find(row => row.id === task.id)?.verification?.title, 'Works');
+});
+
+test('a new batch cannot automatically validate against a service from the previous run', async t => {
+  const { create, call, manager, list, terminals, checks, serviceStarts } = await fixture(t);
+  const [task] = (await create({ mode: 'batch', auto: true, service: 'git --version' })).tasks;
+  const http = createServer((_req, res) => res.end('version 1'));
+  t.after(() => { http.close(); });
+  async function complete() {
+    Object.assign(terminals[task.terminal_id!], { alive: false, state: 'exited', exitstatus: 0 });
+    await manager.tick();
+    if (!http.listening) {
+      http.listen(task.port, '127.0.0.1');
+      await once(http, 'listening');
+    }
+    for (let i = 0; i < 100 && (await list())[0].state === 'checking'; i++) await delay(40);
+    return (await list())[0];
+  }
+  const first = await complete();
+  assert.equal(first.state, 'review');
+  const server = terminals[first.service_id!];
+  await call(task.id, 'review', { restart: true, text: 'version 2' });
+  const next = await complete();
+  assert.deepEqual(serviceStarts, ['checking']);
+  assert.equal(next.verification, null);
+  assert.match(next.detail, /服务仍在运行/);
+  assert.deepEqual(checks, [task.url]);
+  assert.equal(terminals[first.service_id!], server);
+  assert.equal(server.alive, true);
+  await call(task.id, 'verify', { start: false });
+  for (let i = 0; i < 100 && (await list())[0].state === 'checking'; i++) await delay(40);
+  assert.deepEqual(checks, [task.url, task.url]);
 });
 
 test('corrupt tasks file remains untouched', async t => {
