@@ -222,9 +222,14 @@ test('capturing launcher output returns while the detached service stays ready',
   }
 });
 
+// The Windows test profile uses cmd /K, which stays open after echo.
+function echoAndExit(marker: string) {
+  return win ? `echo ${marker} & exit 0` : `echo ${marker}`;
+}
+
 test('a late terminal reply after exit keeps the output socket open and never enters a restarted process', async t => {
   const { api, url } = await start(t);
-  const { terminal } = await api('workspaces', { kind: 'custom', command: 'echo cmux_gone' });
+  const { terminal } = await api('workspaces', { kind: 'custom', command: echoAndExit('cmux_gone') });
   await waitFor(async () => (await api('state')).terminals[terminal.id].state === 'exited');
   const endpoint = url.replace('http', 'ws') + '/ws/terminal/' + terminal.id;
   const ws = new WebSocket(endpoint);
@@ -353,8 +358,9 @@ test('a workspace save failure reports the running command without requesting a 
   const path = join(data, 'state.json');
   await rm(path, {force:true});
   await mkdir(path);
+  const command = echoAndExit('started_once');
   const result = await api('workspaces', {
-    kind:'custom', title:'保存失败', command:'echo started_once', remember_command:true,
+    kind:'custom', title:'保存失败', command, remember_command:true,
   });
   assert.equal(result.command_saved, false);
   const tid = result.terminal.id;
@@ -363,7 +369,7 @@ test('a workspace save failure reports the running command without requesting a 
   assert.deepEqual(Object.keys((await api('state')).terminals), [tid]);
   const url = 'workspaces/' + result.workspace.id + '/custom-command';
   await assert.rejects(api(url, undefined, 'DELETE'), /无法保存工作区/);
-  assert.equal((await api(url)).command, 'echo started_once');
+  assert.equal((await api(url)).command, command);
 });
 
 test('overlapping stop requests schedule only one service transition', async t => {
