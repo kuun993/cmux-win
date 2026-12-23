@@ -32,8 +32,16 @@ async function installTerminalControl(work: string, app: string) {
   const file = join(work, 'terminal.nupkg');
   await download('https://api.nuget.org/v3-flatcontainer/ci.microsoft.terminal.wpf/1.25.260303002/ci.microsoft.terminal.wpf.1.25.260303002.nupkg',
     '3e639a019607432552f8bb3385b51d065ff8cb19608d4c7e17528c9481a10545', file);
-  run('powershell.exe', '-NoProfile', '-NonInteractive', '-File', join(root, 'windows', 'terminal-control.ps1'),
-    '-Package', file, '-Destination', join(app, 'Microsoft.Terminal.Control.dll'));
+  // Use the same PowerShell as the Windows runner. Its legacy powershell.exe
+  // can lack Get-FileHash. Only fall back if PowerShell 7 is not installed.
+  const args = ['-NoProfile', '-NonInteractive', '-File', join(root, 'windows', 'terminal-control.ps1'),
+    '-Package', file, '-Destination', join(app, 'Microsoft.Terminal.Control.dll')];
+  try {
+    run('pwsh.exe', ...args);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    run('powershell.exe', ...args);
+  }
   const license = 'Windows-Terminal-LICENSE.txt';
   copyFileSync(join(root, 'windows', license), join(app, license));
 }
