@@ -75,6 +75,7 @@ test('language changes are local, reversible and keep live terminal content inta
   await page.waitForSelector('html[lang=en] #config-msg.ok');
   assert.equal(await save.innerText(), 'Save settings');
   assert.equal(await page.innerText('#btn-config'), 'Settings');
+  assert.equal(await page.innerText('#btn-custom'), 'Run command');
   assert.equal(await page.innerText('#config-form label[for=setting-language]'), 'Language');
   assert.match(await page.innerText('#config-advanced summary'), /Advanced settings/);
   assert.match(await page.innerText('#update-entry'), /Version and updates/);
@@ -1781,8 +1782,11 @@ test('a named custom command without a template remembers its own empty workspac
     await reopen.waitFor();
   };
   await page.click('#btn-custom');
-  await name.fill('采购订单');
+  await name.fill('采购');
   await page.uncheck('#custom-as-template');
+  await name.fill('采购订单');
+  assert.equal(await page.isChecked('#custom-as-template'), false);
+  assert.equal(await page.isVisible('#custom-save'), false);
   await input.fill(command);
   await page.click('#custom-submit');
   await page.waitForSelector('.tab.active');
@@ -1847,7 +1851,14 @@ test('custom commands create reusable templates, support save only, and keep edi
     await page.click('#template-edit');
     await page.waitForSelector('#custom-submit:enabled');
   };
+  assert.equal(await page.locator('#template-add').count(), 0);
+  assert.equal(await page.innerText('#btn-custom'), '运行命令');
   await page.click('#btn-custom');
+  assert.equal(await page.innerText('#custom-title'), '运行命令');
+  assert.equal(await page.isChecked('#custom-as-template'), false);
+  await name.fill('采购订单');
+  assert.equal(await page.isChecked('#custom-as-template'), true);
+  await name.clear();
   assert.equal(await page.isChecked('#custom-as-template'), false);
   await name.fill('采购订单');
   assert.equal(await page.isChecked('#custom-as-template'), true);
@@ -1890,9 +1901,10 @@ test('custom commands create reusable templates, support save only, and keep edi
   await page.click('#dialog-confirm');
   await page.waitForFunction(() => document.querySelectorAll('.tpl-row').length === 1);
   assert.equal((await api('state')).workspaces.length, 2);
-  await page.click('#template-add');
-  assert.ok(await page.isChecked('#custom-as-template'));
+  await page.click('#btn-custom');
+  assert.equal(await page.isChecked('#custom-as-template'), false);
   await name.fill('测试环境');
+  assert.ok(await page.isChecked('#custom-as-template'));
   await command.fill('echo development');
   await command.press('Control+Enter');
   await page.waitForSelector('.ws-item:nth-child(3)');

@@ -72,7 +72,7 @@
           <button id="btn-codex" class="btn primary span2" title="新建独立工作区：远程 Codex" disabled><svg class="icon"><use href="#i-sparkles"/></svg><span>远程 Codex</span></button>
           <button id="btn-ssh" class="btn pair hidden" title="新建独立工作区：SSH"><svg class="icon"><use href="#i-server"/></svg><span>SSH</span></button>
           <button id="btn-shell" class="btn" title="新建独立工作区：本地终端"><svg class="icon"><use href="#i-terminal"/></svg><span id="shell-btn-label">PowerShell</span></button>
-          <button id="btn-custom" class="btn subtle" title="在新工作区运行单行或多行命令"><svg class="icon"><use href="#i-code"/></svg><span>自定义命令</span></button>
+          <button id="btn-custom" class="btn subtle" title="在新工作区运行单行或多行命令"><svg class="icon"><use href="#i-code"/></svg><span>运行命令</span></button>
         </div>
       </section>
 
@@ -86,7 +86,6 @@
           <span>工作区模板</span>
           <span id="template-count" class="count-pill">0</span>
           <button id="template-capture" class="link-btn hidden" title="将当前工作区保存为模板">保存当前</button>
-          <button id="template-add" class="link-btn" title="新建命令模板" aria-label="新建命令模板"><svg class="icon"><use href="#i-plus"/></svg></button>
         </div>
         <div id="template-list"></div>
       </section>
@@ -171,7 +170,7 @@
           <div class="empty-text" id="empty-sub">Windows 本地终端、SSH 和远程 Codex</div>
           <div class="empty-actions hidden" id="empty-actions">
             <button id="empty-restore-template" class="btn primary hidden"><svg class="icon"><use href="#i-zap"/></svg>重新打开布局</button>
-            <button id="empty-add-custom" class="btn"><svg class="icon"><use href="#i-code"/></svg><span>自定义命令</span></button>
+            <button id="empty-add-custom" class="btn"><svg class="icon"><use href="#i-code"/></svg><span>运行命令</span></button>
             <button id="empty-add-codex" class="btn primary"><svg class="icon"><use href="#i-sparkles"/></svg><span>添加远程 Codex</span></button>
             <button id="empty-add-ssh" class="btn pair hidden"><svg class="icon"><use href="#i-server"/></svg><span>添加 SSH</span></button>
             <button id="empty-add-shell" class="btn"><svg class="icon"><use href="#i-terminal"/></svg><span>打开本地终端</span></button>
@@ -209,7 +208,7 @@
   </div>
   <div class="modal-backdrop hidden" id="modal-custom">
     <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="custom-title">
-      <div class="modal-title" id="custom-title">自定义命令</div>
+      <div class="modal-title" id="custom-title">运行命令</div>
       <div class="modal-desc" id="custom-modal-desc"></div>
       <div class="custom-row">
         <label id="custom-name-field" for="custom-name"><span>工作区名称（选填）</span>
@@ -224,7 +223,7 @@
         </span>
       </label>
       <label class="custom-field">启动命令
-        <textarea id="custom-command" class="modal-input" rows="5" placeholder="例如 kimi resume" spellcheck="false" aria-label="自定义命令" aria-describedby="custom-modal-desc custom-shortcuts"></textarea>
+        <textarea id="custom-command" class="modal-input" rows="5" placeholder="例如 kimi resume" spellcheck="false" aria-label="启动命令" aria-describedby="custom-modal-desc custom-shortcuts"></textarea>
       </label>
       <div class="custom-options">
         <label class="config-check"><input id="custom-as-template" type="checkbox" /> 保存为工作区模板</label>

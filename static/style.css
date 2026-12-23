@@ -1282,7 +1282,6 @@ body.webview #topbar { padding-right: 6px; }
 .template-section .list-head { gap: 5px; }
 #template-count { margin-right: auto; }
 .template-section .link-btn { color: var(--accent); padding: 4px; }
-.template-section .link-btn .icon { width: 15px; height: 15px; }
 #modal-template .modal { width: 350px; gap: 5px; max-height: calc(100vh - 30px); overflow-y: auto; }
 #template-title, #template-detail { overflow-wrap: anywhere; }
 #template-detail { margin: 0 0 6px; }

@@ -14,7 +14,7 @@ const labels: Record<string, string> = {
   '新建独立工作区：SSH': 'Open SSH in a new workspace',
   '新建独立工作区：本地终端': 'Open a local terminal in a new workspace',
   '在新工作区运行单行或多行命令': 'Run a single or multiline command in a new workspace',
-  '自定义命令': 'Custom command',
+  '运行命令': 'Run command',
   '开发工具': 'Developer tools',
   '并行任务与代码审阅': 'Parallel tasks and code review',
   '任务': 'Tasks',
@@ -25,7 +25,6 @@ const labels: Record<string, string> = {
   '工作区模板': 'Workspace templates',
   '保存当前': 'Capture',
   '将当前工作区保存为模板': 'Save current workspace as template',
-  '新建命令模板': 'New command template',
   '重新打开布局': 'Reopen layout',
   '新开实例': 'Open new instance',
   '编辑模板': 'Edit template',
@@ -139,8 +138,7 @@ export function bindMarkup() {
     const zh = node.nodeValue ?? '';
     const key = zh.trim();
     if (!Object.hasOwn(labels, key)) return;
-    const english = node.parentElement?.closest('#btn-custom') ? 'Command' : labels[key];
-    const en = zh.replace(key, english);
+    const en = zh.replace(key, labels[key]);
     let current = zh;
     updates.push(() => {
       const owner = node instanceof Attr ? node.ownerElement : node;

@@ -45,8 +45,8 @@ cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进�
 - **SSH 工作区**支持多服务器、按标签绑定连接和断线重连，可用远端 tmux 保留进程。
 - **远程 Codex**：通过本机回环代理连接远端 `codex app-server` WebSocket，沿用远端登录、模型、Skills 和文件环境
 - **本地终端**：PowerShell、CMD、Git Bash、WSL（自动检测，可在配置里选择默认终端）
-- **自定义命令**支持多行。用 `Enter` 换行，按 `Ctrl+Enter` 或点「创建并运行」在所选本地终端执行。
-- **工作区模板**支持命名的启动命令、多标签和分屏。侧栏点「＋」新建命令模板，点「保存当前」保存工作区布局。
+- **运行命令**支持多行。用 `Enter` 换行，按 `Ctrl+Enter` 或点「创建并运行」在所选本地终端执行。
+- **工作区模板**支持命名的启动命令、多标签和分屏。在「运行命令」中填名称可保存命令模板，点「保存当前」可保存工作区布局。
 - **通知**：程序上报的 OSC 7501 状态和通用 OSC 9 / 99 / 777 通知；支持 `POST /api/notify` 和 `cmux-win cli notify`；通知中心、未读角标、浏览器通知
 - [浏览器自动化](docs/browser.zh-CN.md) 支持 `cmux browser open` 创建隔离页面，通过页面 ID 跨命令执行 `snapshot`、`click`、`fill`、`eval` 和 `screenshot`。加 `--profile ID` 可打开远端预览。
 - **内置浏览器**：右侧浏览器面板，输入 `localhost:<端口>` 可通过原始 TCP 隧道访问远端本地服务，支持刷新和在系统浏览器打开
@@ -154,14 +154,14 @@ npm start -- cli new codex /work --profile default
 2. 用 Nginx/Traefik/Caddy 等把 WebSocket 暴露到 `remote_host:remote_port`，Host 对应 `remote_ingress_host`；本机代理会自动改写 Host 并注入 `Authorization: Bearer <token>`。
 3. 如需上传和隧道服务，在远端以工作区所属用户执行 `node remote/remotefiles.ts`，需要 Node.js 24。服务提供 `/upload`、`/download`、`/tunnel` 和 `/health`，默认监听 `0.0.0.0:18793`。用 `CMUX_FILES_HOST`、`CMUX_FILES_PORT` 修改监听地址，`CMUX_FILES_ROOTS` 限制可访问目录，`CMUX_FILES_TOKEN_FILE` 指定令牌文件。将 `files_host` 的请求转发到该服务。
 
-### 自定义命令与工作区模板
+### 运行命令与工作区模板
 
-例如，要在项目目录打开 Kimi 会话选择器，点「自定义命令」，填写名称「采购订单」，选择 PowerShell，工作目录填 `D:\work\project`，启动命令填 `kimi resume`。可恢复的对话由 Kimi 自身和工作目录决定。
+例如，要在项目目录打开 Kimi 会话选择器，点「运行命令」，填写名称「采购订单」，选择 PowerShell，工作目录填 `D:\work\project`，启动命令填 `kimi resume`。可恢复的对话由 Kimi 自身和工作目录决定。
 
 - 填名称会默认勾选「保存为工作区模板」。点「仅保存」不会启动进程，点「保存并运行」可立即打开工作区。取消勾选可只运行命令。留空名称时默认用命令首行命名工作区。
 - 点侧栏的模板会优先切换到对应工作区。关闭最后一个标签后，点「查看并运行」可核对命令，修改只影响当前工作区。多分屏模板可点「重新打开布局」。关闭整个工作区仍保留模板，之后点击会重新启动。恢复工作区不会自动执行自定义命令。
 - 模板右侧「⋯」可编辑、复制、删除或新开独立实例。模板更改不会重启已有终端。要调整多个标签和分屏，先在工作区摆好布局，再选「用当前工作区更新布局」。点「保存当前」或用 `Ctrl+K` 可另存为新模板。任务标签不包含在模板中。
-- 不使用模板时「记住命令」会按工作区保留最近的启动配置，各终端类型也会记住最近一次成功启动的命令。旧版空工作区可点「自定义命令 → 填入最近命令」，核对后再运行。
+- 不使用模板时「记住命令」会按工作区保留最近的启动配置，各终端类型也会记住最近一次成功启动的命令。旧版空工作区可点「运行命令 → 填入最近命令」，核对后再运行。
 - 安装版模板保存在 `%LOCALAPPDATA%\cmux-win\templates.json`。Windows 使用当前用户密钥保护通过界面新建的命令记录。旧模板中的明文 `command` 仍可使用。标签配置、标题和手写模板可能包含明文，请勿写入密钥。
 - CMD 把非空行用 ` & ` 串联。需要多行脚本语法时请选 PowerShell、Git Bash 或 WSL。
 

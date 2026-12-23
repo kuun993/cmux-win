@@ -597,11 +597,11 @@ function renderCustomOptions() {
   name.querySelector('span').textContent = saving ? tr('模板名称', 'Template name') : tr('工作区名称（选填）', 'Workspace name (optional)');
   customName.placeholder = saving ? tr('例如 采购订单', 'e.g. Purchase orders') : tr('留空使用命令首行', 'Leave blank to use the first line of the command');
   document.getElementById('custom-title').textContent = e.edit ? tr('编辑模板', 'Edit template')
-    : e.ws ? e.ws.name : saving ? tr('新建命令模板', 'New command template') : tr('自定义命令', 'Custom command');
+    : e.ws?.name || tr('运行命令', 'Run command');
   document.getElementById('custom-modal-desc').textContent = e.edit
     ? tr('更改用于下次启动，已打开的终端不受影响。', 'Changes apply to future launches. Open terminals are unaffected.')
     : workspaceTemplate(e.ws) ? tr('本次修改仅用于当前工作区，不会改动模板。', 'Edits here apply to this workspace only.')
-    : saving ? tr('从侧栏打开模板时，会在指定目录执行命令。请勿写入密钥。', 'Launching this template runs the command in the selected folder. Keep secrets out of commands.')
+    : !e.ws ? tr('填写名称可保存为模板，下次从侧栏直接运行。请勿在命令中写入密钥。', 'Enter a name to save a template and run it from the sidebar. Keep secrets out of commands.')
     : tr('命令会随工作区保存，请勿写入密钥。', 'Commands are saved with the workspace. Do not include secrets.');
   customAsTemplate.closest('label').classList.toggle('hidden', !!e.ws || !!e.edit);
   customRemember.closest('label').classList.toggle('hidden', saving || (!!e.source && !e.edited));
@@ -637,7 +637,7 @@ async function loadRecentCommand(editor) {
   try {
     const result = await api(url);
     if (customEditor !== editor || editor.url !== url) return;
-    if (editor.ws || editor.blank) {
+    if (editor.ws) {
       // A legacy empty workspace has no known association with this shell's command.
       editor.recent = result.command;
       customRecent.classList.toggle('hidden', !editor.recent || !!els.customCommand.value);
@@ -657,15 +657,15 @@ async function loadRecentCommand(editor) {
   }
 }
 
-async function openCustom(ws, edit, blank = false) {
+async function openCustom(ws, edit) {
   const linked = workspaceTemplate(ws);
   const source = edit || (!ws?.has_saved_command && commandTemplate(linked) ? linked : null);
-  const editor = {ws, edit, source, blank, edited:false};
+  const editor = {ws, edit, source, manual:false, edited:false};
   customEditor = editor;
   customBusy(false);
   customName.value = edit?.name || '';
   customCwd.value = customDistro.value = els.customCommand.value = '';
-  customAsTemplate.checked = blank || !!edit;
+  customAsTemplate.checked = !!edit;
   customRemember.checked = true;
   customBrowse.classList.toggle('hidden', !window.cmuxDesktop?.api?.choose_directory);
   customForget.textContent = ws ? tr('清除此工作区记录', 'Forget workspace command') : tr('清除最近命令', 'Forget last command');
@@ -674,7 +674,7 @@ async function openCustom(ws, edit, blank = false) {
   customError('');
   chooseCustomShell(currentShellProfile());
   if (!source && !ws?.has_saved_command) {
-    openModal(els.modalCustom, blank ? customName : els.customCommand);
+    openModal(els.modalCustom, els.customCommand);
     return loadRecentCommand(editor);
   }
   editor.url = source ? templatePath(source) + '/command' : '/api/workspaces/' + encodeURIComponent(ws.id) + '/custom-command';
@@ -1095,7 +1095,7 @@ function setEmptyState(mode) {
     const layout = !!template && !commandTemplate(template);
     document.getElementById('empty-restore-template').classList.toggle('hidden', !layout);
     const custom = document.getElementById('empty-add-custom');
-    custom.querySelector('span').textContent = saved ? tr('查看并运行', 'Review and run') : tr('自定义命令', 'Custom command');
+    custom.querySelector('span').textContent = saved ? tr('查看并运行', 'Review and run') : tr('运行命令', 'Run command');
     custom.classList.toggle('primary', saved && !layout);
     document.getElementById('empty-add-codex').classList.toggle('primary', !saved && !layout);
     els.emptyTitle.textContent = layout ? tr('重新打开工作区模板', 'Reopen workspace template') : saved ? tr('已保存自定义命令', 'Custom command saved') : tr('添加终端', 'Add a terminal');
@@ -2180,7 +2180,7 @@ function buildPaletteActions() {
   actions.push(
     { label: tr('管理服务器', 'Manage servers'), hint: 'SSH / Codex', run: openProfiles },
     { label: tr('新建本地终端工作区', 'New local terminal workspace'), hint: shellLabel(currentShellProfile()), run: () => createWorkspace('shell') },
-    { label: tr('新建自定义命令工作区', 'New custom command workspace'), hint: shellLabel(currentShellProfile()), run: () => openCustom() },
+    { label: tr('在新工作区运行命令', 'Run command in a new workspace'), hint: shellLabel(currentShellProfile()), run: () => openCustom() },
     { label: tr('在当前面板新建本地终端标签', 'New local terminal tab in this pane'), hint: shellLabel(currentShellProfile()), run: () => addTerminalToWorkspace('shell') },
     {
       label: tr('关闭当前标签', 'Close current tab'),
@@ -2816,7 +2816,6 @@ function boot() {
     const name = await promptDialog(tr('重命名工作区', 'Rename workspace'), tr('工作区名称', 'Workspace name'), ws.name, tr('重命名', 'Rename'));
     if (name) wsAction(ws.id, 'rename', { name });
   });
-  document.getElementById('template-add').addEventListener('click', () => openCustom(null, null, true));
   document.getElementById('template-capture').addEventListener('click', saveWorkspaceAsTemplate);
   document.getElementById('empty-restore-template').addEventListener('click', () => {
     const ws = activeWorkspace();
@@ -2826,7 +2825,7 @@ function boot() {
   customSave.addEventListener('click', () => submitCustom(true));
   customName.addEventListener('input', () => {
     if (!customEditor || customEditor.edit) return;
-    if (!customEditor.manual && !customEditor.blank) customAsTemplate.checked = !!customName.value.trim();
+    if (!customEditor.manual) customAsTemplate.checked = !!customName.value.trim();
     renderCustomOptions();
     customError('');
   });

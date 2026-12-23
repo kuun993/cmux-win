@@ -34,8 +34,8 @@ See the [runtime guide](docs/runtime.md) for build, testing and rollback instruc
 - **Remote Codex**: launches `codex --remote ws://127.0.0.1:<proxy_port>` through a local loopback proxy to a remote `codex app-server` WebSocket endpoint; supports your existing remote auth, skills and environment
 - **Codex message colors** follow the light or dark theme for recognized user turns and image labels, including scrollback. Manual launches in PowerShell or SSH keep the shell's own palette.
 - **Local terminals**: PowerShell, CMD, Git Bash, WSL (auto-detected; selectable in Settings)
-- **Custom commands** support multiple lines. Press `Enter` for a new line and `Ctrl+Enter` to start a workspace in your selected local shell.
-- **Workspace templates** support named commands and multi-pane layouts. Use **+** to create a command template or **Capture** to save the current workspace.
+- **Run command** accepts multiple lines. Press `Enter` for a new line and `Ctrl+Enter` to start a workspace in your selected local shell.
+- **Workspace templates** support named commands and multi-pane layouts. Enter a name in **Run command** to save a command template, or use **Capture** to save the current workspace.
 - **Notifications**: OSC 7501 program status plus generic OSC 9 / 99 / 777 terminal notifications; `POST /api/notify` and `cmux-win cli notify` for scripts/hooks; notification center, unread badges and browser notifications
 - [Browser automation](docs/browser.md) gives each `cmux browser open` page an isolated context. Use `snapshot`, `click`, `fill`, `eval` and `screenshot` on the same surface across commands. Add `--profile ID` for a forwarded remote page.
 - **Built-in browser**: right-side browser panel; `localhost:<port>` on the remote host is forwarded over a raw TCP tunnel and rendered inline, with refresh and open-in-system-browser
@@ -240,15 +240,15 @@ cmux-win cli close <workspace_id>
 
 Switching workspaces in the same window remembers the focused pane and each terminal’s zoom. Scroll position is restored within the available output buffer.
 
-## Custom commands
+## Run commands and save workspace templates
 
-Set the shell to PowerShell, the working directory to `D:\work\project` and the command to `kimi resume`. Kimi manages its own conversation history. CMD joins nonempty lines with ` & `. For multiline scripts use PowerShell, Git Bash or WSL.
+Select **Run command**, set the shell to PowerShell, the working directory to `D:\work\project` and the command to `kimi resume`. Kimi manages its own conversation history. CMD joins nonempty lines with ` & `. For multiline scripts use PowerShell, Git Bash or WSL.
 
 Entering a name enables **Save as workspace template** by default. **Save only** creates no process. **Save and run** starts the workspace immediately. Uncheck the template option for a standalone command. A blank name uses the first command line.
 
 After closing the last tab, select **Review and run** to inspect the command. Edits here affect only this workspace. **Reopen layout** starts the tabs of a saved multi-pane layout. Restoring a workspace never automatically runs custom commands.
 
-Standalone commands can be remembered per workspace and per shell. In an older empty workspace, select **Custom command → Fill in last command** and check the text before running. Windows uses DPAPI to protect newly saved command records, including those in templates created through the UI. Open tab configurations, titles and hand-written templates may contain plaintext. Keep credentials out of commands.
+Standalone commands can be remembered per workspace and per shell. In an older empty workspace, select **Run command → Fill in last command** and check the text before running. Windows uses DPAPI to protect newly saved command records, including those in templates created through the UI. Open tab configurations, titles and hand-written templates may contain plaintext. Keep credentials out of commands.
 
 ## Session restore
 
@@ -259,7 +259,7 @@ If a snapshot is unreadable, the service tries the previous valid `state.backup`
 When `restore_sessions` is enabled, the local proxy correlates successful Codex requests with their originating tab. The CLI sends a temporary per-process identifier to the proxy. Only the configured server token goes upstream. Neither value is saved in workspace state.
 
 - Codex tabs resume their saved thread IDs, even in the same directory. A new tab with no turns reopens empty. Older state files without an ID open the session picker. An ID must still exist on the configured remote.
-- Restored custom commands stay paused. Select **查看并运行** to inspect the command, then **运行命令** to run it once. Explicitly creating a workspace from a template still runs its commands.
+- Restored custom commands stay paused. Select **Review and run** to inspect the command, then **Run command** to run it once. Explicitly creating a workspace from a template still runs its commands.
 - If a terminal fails to launch during restore, the tab stays available for retry. The API accepts `POST /api/terminals/{tid}/start` for a paused or failed tab. Starting it twice returns HTTP 409. Use POST for restart as well.
 - If a template fails to launch, cmux-win closes the terminals it started for that template. This cannot undo side effects of commands that already ran.
 
