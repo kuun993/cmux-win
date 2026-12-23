@@ -235,8 +235,17 @@ async function main() {
     assert.match(call('cmux', 'profiles'), /default/);
     assert.ok('checks' in JSON.parse(call('cmux', 'doctor')));
     assert.equal(JSON.parse(call('cmux', 'resources')).alive, 0);
-    execFileSync(join(app, 'cmux-desktop-host.exe'), ['--smoke', `${endpoint}/?v=${version}`],
-      {cwd: app, timeout: 60_000});
+    const desktop = join(app, 'cmux-desktop-host.exe');
+    execFileSync(desktop, ['--check-renderer'], {cwd: app, timeout: 15_000});
+    console.log('Installed Windows Terminal control passed its native probe. Starting WebView2 smoke test.');
+    // The bridge waits for two animation frames. Keep those frames running
+    // if another window covers the test window on the hosted desktop.
+    const browserArgs = [process.env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS,
+      '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'].filter(Boolean).join(' ');
+    execFileSync(desktop, ['--smoke', `${endpoint}/?v=${version}`], {
+      cwd: app, timeout: 60_000,
+      env: {...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: browserArgs},
+    });
     assert.equal(read(ready), pid);
     assert.ok(JSON.parse(call('cmux', 'status')).ready);
     console.log('Tauri rendered the workbench, tested hotkeys and tray, and closed without stopping the service');
