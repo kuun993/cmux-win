@@ -1967,6 +1967,8 @@ test('save and restart ignores repeat clicks and only reloads a different ready 
   page.on('framenavigated', f => { if (f === page.mainFrame()) loads++; });
   await page.click('#btn-config');
   const btn = page.locator('#config-save-restart');
+  // evaluate() can click the hidden button before the settings request has populated the form.
+  await btn.waitFor({state:'visible'});
   await btn.evaluate((button: HTMLButtonElement) => {button.click(); button.click()});
   await waitFor(() => restart > 0);
   assert.equal(await btn.isDisabled(), true);
