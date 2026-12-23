@@ -1,9 +1,20 @@
-import type { ReactNode } from 'react';
+import { useSyncExternalStore, type ReactNode } from 'react';
 import {trapTab} from '../runtime/focus';
+import { t } from '../runtime/i18n.ts';
 export {trapTab};
 import { labels, type TaskState } from './api';
 
 export type Run = (operation: () => Promise<void>) => void;
+
+function onLanguageChange(render: () => void) {
+  window.addEventListener('cmux-language-change', render);
+  return () => window.removeEventListener('cmux-language-change', render);
+}
+
+// Subscribe without remounting the panel or dropping unsaved form state.
+export function useLanguage() {
+  return useSyncExternalStore(onLanguageChange, () => document.documentElement.lang);
+}
 
 interface ButtonProps {
   action: string;
@@ -35,11 +46,21 @@ export function cancelConfirmation() {
 }
 
 // The shared dialog lives outside the panel. Keep Escape and Tab on the topmost dialog.
-async function dialogResult<T>(result: Promise<T>): Promise<T> {
+type DialogText = () => readonly [title: string, description: string, confirm: string, field?: string];
+
+async function dialogResult<T>(result: Promise<T>, text: DialogText): Promise<T> {
   const dialog = document.getElementById('modal-dialog');
   const cancel = document.getElementById('dialog-cancel');
   if (!dialog || !cancel) return result;
   activeCancel = cancel;
+  const unsubscribe = onLanguageChange(() => {
+    const [title, description, confirm, field] = text();
+    dialog.querySelector('#dialog-title')!.textContent = title;
+    dialog.querySelector('#dialog-desc')!.textContent = description;
+    dialog.querySelector('#dialog-confirm')!.textContent = confirm;
+    cancel.textContent = t('取消', 'Cancel');
+    if (field) dialog.querySelector('.dialog-field span')!.textContent = field;
+  });
   const previous = document.activeElement;
   const keydown = (event: KeyboardEvent) => {
     if (event.key === 'Escape' && !event.isComposing) cancel.click();
@@ -51,20 +72,26 @@ async function dialogResult<T>(result: Promise<T>): Promise<T> {
   try {
     return await result;
   } finally {
+    unsubscribe();
     activeCancel = null;
     dialog.removeEventListener('keydown', keydown);
     if (previous instanceof HTMLElement && dialog.classList.contains('hidden')) previous.focus();
   }
 }
 
-export function confirmAction(title: string, description: string, label: string, danger = false) {
-  return dialogResult(confirmDialog(title, description, label, danger));
+export function confirmAction(text: () => [title: string, description: string, confirm: string], danger = false) {
+  return dialogResult(confirmDialog(...text(), danger), text);
 }
 
 export function confirmFinish(path: string, branch: string) {
+  const text = () => [
+    t('确认移除工作树？', 'Remove this worktree?'),
+    t('仅移除 ' + path + '，保留本地分支和提交。', 'Remove only ' + path + ' and keep the local branch and commits.'),
+    t('确认收尾', 'Remove worktree'),
+    t('输入分支名确认 ' + branch, 'Type the branch name to confirm ' + branch),
+  ] as const;
+  const [title, description, confirmText, label] = text();
   return dialogResult(showDialog({
-    title: '确认移除工作树？', description: '仅移除 ' + path + '，保留本地分支和提交。',
-    fields: [{ name: 'confirm', label: '输入分支名确认 ' + branch }],
-    confirmText: '确认收尾', danger: true,
-  }));
+    title, description, fields: [{ name: 'confirm', label }], confirmText, danger: true,
+  }), text);
 }

@@ -8,6 +8,8 @@
   "default_remote_cwd": "/workspace",
   "shell": "powershell.exe",
   "shell_profile": "powershell",
+  "terminal_buffer_mb": 16,
+  "terminal_scrollback": 50000,
   "files_host": "files.example.com",
   "upload_dir": "/tmp/cmux-uploads",
   "restore_sessions": true,

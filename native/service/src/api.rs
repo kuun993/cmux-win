@@ -7,7 +7,7 @@ use axum::{
         Path as RoutePath, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, Method, StatusCode, Uri},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header::CACHE_CONTROL},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -23,6 +23,8 @@ pub type App = Arc<Server>;
 pub type SharedBook = Arc<Mutex<Book>>;
 pub struct Server {
     pub paths: Paths,
+    instance: String,
+    stopping: std::sync::OnceLock<bool>,
     pub book: SharedBook,
     pub remote: Remote,
     pub retry: mpsc::UnboundedSender<(String, u64, u64)>,
@@ -49,6 +51,11 @@ impl Server {
             let b = self.book.lock().await;
             let t = b.terms.get(tid).context("终端不存在")?;
             ensure!(generation.is_none_or(|v| v == t.generation), "终端已切换");
+            // A terminal emulator can answer a query from historical output after
+            // exit. Dropping that reply keeps this read-only socket attached.
+            if generation.is_some() && !t.alive() {
+                return Ok(());
+            }
             (t.writer.clone().context("终端未运行")?, t.generation)
         };
         timeout(Duration::from_secs(5), tx.send(terminal::frame(bytes)?))
@@ -92,7 +99,17 @@ async fn local(State(port): State<u16>, req: Request, next: Next) -> Response {
     if !host_ok(req.headers(), port) {
         return error(StatusCode::FORBIDDEN, "Local origin required");
     }
-    next.run(req).await
+    // A different installation can take over the same loopback port while
+    // WebView2 retains the profile. Never serve a cached workbench after that.
+    let path = req.uri().path();
+    let workbench = path == "/" || path.starts_with("/static/") || path.starts_with("/api/");
+    let mut response = next.run(req).await;
+    if workbench {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 async fn route(State(app): State<App>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
@@ -152,7 +169,9 @@ async fn handle(
     };
     ensure!(body.is_object(), "需要 JSON 对象");
     let v = match (method, parts.as_slice()) {
-        ("GET", ["ready"]) => json!({"app":"cmux-win","version":app.paths.version}),
+        ("GET", ["ready"]) => {
+            json!({"app":"cmux-win","version":app.paths.version,"instance":app.instance})
+        }
         ("GET", ["update"]) => update::status(&app.paths),
         ("POST", ["update"]) => {
             ensure!(
@@ -200,15 +219,19 @@ async fn handle(
                     _ => {}
                 }
             }
-            let b = app.book.lock().await;
-            let t = b.terms.get(*tid).context("终端不存在")?;
-            let raw = String::from_utf8_lossy(&t.buffer[t.buffer.len().saturating_sub(tail)..]);
+            let (state, chunks) = {
+                let b = app.book.lock().await;
+                let t = b.terms.get(*tid).context("终端不存在")?;
+                (t.state.clone(), t.buffer.snapshot(tail))
+            };
+            let raw = String::from_utf8(chunks.concat())
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
             let text = if strip {
                 history::ANSI.replace_all(&raw, "").into_owned()
             } else {
-                raw.into_owned()
+                raw
             };
-            json!({"state":t.state,"text":text})
+            json!({"state":state,"text":text})
         }
         ("POST", ["terminals", tid, "input"]) => {
             app.send(tid, s(&body, "data").as_bytes(), false, None)
@@ -217,12 +240,18 @@ async fn handle(
         }
         ("POST", ["shutdown" | "restart"]) => {
             let restart = suffix == "restart";
-            let quit = app.quit.clone();
-            tokio::spawn(async move {
-                sleep(Duration::from_millis(100)).await;
-                let _ = quit.send(Some(restart));
-            });
-            json!({"ok":true})
+            // Multiple windows can request a restart during the response grace period.
+            let pending = app.stopping.set(restart).is_err();
+            if pending {
+                ensure!(app.stopping.get() == Some(&restart), "服务正在执行其他操作");
+            } else {
+                let quit = app.quit.clone();
+                tokio::spawn(async move {
+                    sleep(Duration::from_millis(100)).await;
+                    let _ = quit.send(Some(restart));
+                });
+            }
+            json!({"ok":true,"instance":app.instance,"pending":pending})
         }
         _ => {
             app.book
@@ -311,14 +340,15 @@ async fn ws_term(
         .on_upgrade(move |ws| stream(app, tid, ws))
 }
 async fn stream(app: App, tid: String, mut ws: WebSocket) {
-    let (init, buf, mut rx, generation) = {
+    let (init, mut replay, mut position, mut rx, generation) = {
         let book = app.book.lock().await;
         let Some(t) = book.terms.get(&tid) else {
             return;
         };
         (
-            json!({"type":"init","terminal":t.meta()}).to_string(),
-            t.buffer.clone(),
+            json!({"type":"init","terminal":t.attach_meta(app.remote.scrollback())}).to_string(),
+            t.buffer.snapshot(t.buffer.len()),
+            t.buffer.end(),
             t.output.subscribe(),
             t.generation,
         )
@@ -326,17 +356,32 @@ async fn stream(app: App, tid: String, mut ws: WebSocket) {
     if ws.send(Message::Text(init.into())).await.is_err() {
         return;
     }
-    if !buf.is_empty() && ws.send(Message::Binary(buf.into())).await.is_err() {
-        return;
-    }
     let mut quit = app.quit.subscribe();
     loop {
+        for chunk in replay.drain(..) {
+            if ws.send(Message::Binary(chunk)).await.is_err() {
+                return;
+            }
+        }
         tokio::select! {
             _ = quit.changed() => break,
-            data = rx.recv() => {
-                let Ok(chunk) = data else { break };
-                if ws.send(Message::Binary(chunk)).await.is_err() { break }
-            }
+            data = rx.recv() => match data {
+                Ok(chunk) => {
+                    position += chunk.len() as u64;
+                    if ws.send(Message::Binary(chunk)).await.is_err() { break }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // A large replay can outlast the live broadcast queue. Catch
+                    // up exactly once from the first unsent byte when retained.
+                    let book = app.book.lock().await;
+                    let Some(t) = book.terms.get(&tid).filter(|t| t.generation == generation) else { break };
+                    if position < t.buffer.start() { break }
+                    replay = t.buffer.snapshot((t.buffer.end() - position) as usize);
+                    position = t.buffer.end();
+                    rx = t.output.subscribe();
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
             msg = ws.recv() => {
                 let Some(Ok(msg)) = msg else { break };
                 if incoming(&app, &tid, generation, msg).await.is_err() { break }
@@ -391,20 +436,61 @@ async fn reconnect(app: App, tid: String, generation: u64, delay: u64) {
         return;
     }
     let mut book = app.book.lock().await;
-    if let Some(term) = book
+    let Some(term) = book
         .terms
         .get_mut(&tid)
-        .filter(|t| t.generation == generation && t.state == "reconnecting")
+        .filter(|t| t.generation == generation && !t.alive() && t.state == "reconnecting")
+    else {
+        return;
+    };
+    if term.start(&app, None, true).await.is_err() {
+        terminal::schedule(&app, term);
+        app.emit(json!({"type":"terminal","terminal":term.meta()}));
+        return;
+    }
+    // A resumed Codex thread has its own acknowledgement and timeout.
+    if term.state == "restoring" {
+        app.emit(json!({"type":"terminal","terminal":term.meta()}));
+        return;
+    }
+    // Spawning the local SSH/Codex process is not a successful connection.
+    // Avoid announcing "idle" between short attempts. Never override a newer
+    // process, a disconnect, or an explicit status reported by the agent.
+    let attempt = term.generation;
+    term.state = "reconnecting".into();
+    term.detail = format!("正在重连 ({}/5)", term.retries);
+    app.emit(json!({"type":"terminal","terminal":term.meta()}));
+    drop(book);
+    sleep(Duration::from_secs(1)).await;
+    let mut book = app.book.lock().await;
+    if let Some(term) = book.terms.get_mut(&tid)
+        && term.generation == attempt
+        && term.alive()
+        && term.state == "reconnecting"
     {
-        if term.start(&app, None, true).await.is_err() {
-            terminal::schedule(&app, term);
-        }
+        term.state = "idle".into();
+        term.detail.clear();
+        app.emit(json!({"type":"terminal","terminal":term.meta()}));
+    }
+}
+fn update_activity(app: &App, term: &mut terminal::Term) {
+    if let Some(activity) = app.remote.take_activity(&term.tid)
+        && term.observe_codex(activity)
+    {
         app.emit(json!({"type":"terminal","terminal":term.meta()}));
     }
 }
 async fn remote_event(app: &App, event: Value) {
     match s(&event, "type") {
-        "session" => app.book.lock().await.save(app),
+        "session" | "activity" => {
+            let mut book = app.book.lock().await;
+            if event["type"] == "session" {
+                book.save(app);
+            }
+            if let Some(term) = book.terms.get_mut(s(&event, "tid")) {
+                update_activity(app, term);
+            }
+        }
         _ => app.emit(event),
     }
 }
@@ -425,7 +511,7 @@ async fn checkpoint(app: &App, wake: bool, save: bool) {
         && app.remote.config()["restore_history"] == true
         && book.terms.values().any(|t| t.dirty)
     {
-        book.save(app)
+        book.save(app);
     }
 }
 async fn maintenance(
@@ -444,7 +530,17 @@ async fn maintenance(
             Some((tid, generation, delay)) = retry.recv() => {
                 tokio::spawn(reconnect(app.clone(), tid, generation, delay));
             }
-            Ok(event) = events.recv() => remote_event(&app, event).await,
+            event = events.recv() => match event {
+                Ok(event) => remote_event(&app, event).await,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let mut book = app.book.lock().await;
+                    book.save(&app);
+                    for term in book.terms.values_mut() {
+                        update_activity(&app, term);
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
             _ = timer.tick() => {
                 ticks = (ticks + 1) % 5;
                 checkpoint(&app, previous.elapsed().as_secs() > 10, ticks == 0).await;
@@ -462,6 +558,8 @@ pub async fn serve(paths: Paths) -> Result<()> {
     let (quit, mut stop) = watch::channel(None);
     let app = Arc::new(Server {
         paths,
+        instance: id("service"),
+        stopping: Default::default(),
         remote,
         retry,
         quit,
@@ -471,6 +569,8 @@ pub async fn serve(paths: Paths) -> Result<()> {
         start: Instant::now(),
     });
     app.remote.start_proxy().await;
+    // A fast upstream can reply while other restored PTYs are still starting.
+    let remote_events = app.remote.subscribe();
     app.book.lock().await.restore(&app).await;
     let root = &app.paths.root;
     let static_dir = root.join("static");
@@ -490,7 +590,7 @@ pub async fn serve(paths: Paths) -> Result<()> {
         .layer(middleware::from_fn_with_state(app.remote.port(), local));
     let ready = app.paths.data.join("server.ready");
     atomic(&ready, std::process::id().to_string().as_bytes())?;
-    tokio::spawn(maintenance(app.clone(), retries, app.remote.subscribe()));
+    tokio::spawn(maintenance(app.clone(), retries, remote_events));
     let mut shutdown = stop.clone();
     let svc = axum::serve(listener, router).with_graceful_shutdown(async move {
         let _ = shutdown.changed().await;

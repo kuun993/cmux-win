@@ -1,5 +1,5 @@
 //! Each CLI receives a temporary local route. Only the configured remote
-//! credential is sent upstream. Track selection metadata, never conversations.
+//! credential is sent upstream. Track selection and activity, never conversations.
 use super::*;
 use axum::{
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
@@ -14,29 +14,139 @@ use tokio_tungstenite::{
 };
 
 pub(super) const ROUTE_ENV: &str = "CMUX_WIN_CODEX_ROUTE";
-pub(super) fn valid_thread(id: &str) -> bool {
+pub(crate) fn valid_thread(id: &str) -> bool {
     id.len() == 36
         && Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string().eq_ignore_ascii_case(id))
 }
 
 #[derive(Default)]
 struct Tracker {
-    pending: HashMap<Value, bool>,
-    empty: Option<String>,
+    pending: HashMap<Value, PendingSelection>,
+    selected: Option<Selection>,
 }
+
+struct PendingSelection {
+    start: bool,
+    resume: Option<String>,
+    activity: Option<CodexActivity>,
+}
+
+struct Selection {
+    id: String,
+    empty: bool,
+    activity: CodexActivity,
+    turn: Option<String>,
+}
+
+fn activity(status: &Value) -> Option<CodexActivity> {
+    match field(status, "type") {
+        "idle" => Some(CodexActivity::Idle),
+        "active" => {
+            let waiting = status["activeFlags"].as_array().is_some_and(|flags| {
+                flags
+                    .iter()
+                    .any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput")
+            });
+            Some(if waiting {
+                CodexActivity::Blocked
+            } else {
+                CodexActivity::Working
+            })
+        }
+        _ => None,
+    }
+}
+
 impl Tracker {
-    fn observe(&mut self, text: &str, from_cli: bool) -> Option<(String, bool)> {
-        if !from_cli && self.pending.is_empty() && self.empty.is_none() {
+    fn notification(&mut self, method: &str, params: &Value) -> Option<&Selection> {
+        let thread_id = params["threadId"].as_str()?;
+        // Some servers send a status notification before acknowledging
+        // resume. Do not publish it until the requested thread is selected.
+        if method == "thread/status/changed" && !self.pending.is_empty() {
+            let status = activity(&params["status"])?;
+            for pending in self.pending.values_mut() {
+                if pending.resume.as_deref() == Some(thread_id) {
+                    pending.activity = Some(status);
+                }
+            }
+        }
+        let selected = self.selected.as_mut()?;
+        if thread_id != selected.id {
+            return None;
+        }
+        let turn = params["turn"]["id"].as_str();
+        let was_empty = selected.empty;
+        let next = match method {
+            "thread/status/changed" => {
+                let status = activity(&params["status"])?;
+                // The server often emits idle immediately after turn/completed.
+                // The service may not have consumed the completion yet.
+                if status == CodexActivity::Idle
+                    && matches!(
+                        selected.activity,
+                        CodexActivity::Done | CodexActivity::Error
+                    )
+                {
+                    return None;
+                }
+                status
+            }
+            "turn/started" => {
+                selected.empty = false;
+                // A resumed blocked turn may be replayed after its status,
+                // including when the response omitted the turn history.
+                let same_turn =
+                    selected.turn.is_none() || turn.is_none() || selected.turn.as_deref() == turn;
+                if let Some(id) = turn {
+                    selected.turn = Some(id.to_owned());
+                }
+                if same_turn && selected.activity == CodexActivity::Blocked {
+                    CodexActivity::Blocked
+                } else {
+                    CodexActivity::Working
+                }
+            }
+            "turn/completed" => {
+                if selected.turn.is_some() && selected.turn.as_deref() != turn {
+                    return None;
+                }
+                match params["turn"]["status"].as_str() {
+                    Some("completed") => CodexActivity::Done,
+                    Some("failed") => CodexActivity::Error,
+                    _ => CodexActivity::Idle,
+                }
+            }
+            _ => return None,
+        };
+        if method == "turn/completed" {
+            selected.turn = None;
+        }
+        if selected.activity == next && selected.empty == was_empty {
+            return None;
+        }
+        selected.activity = next;
+        Some(selected)
+    }
+
+    fn observe(&mut self, text: &str, from_cli: bool) -> Option<&Selection> {
+        // Skip streamed text/tool deltas without allocating their JSON trees.
+        if !from_cli
+            && self.pending.is_empty()
+            && (self.selected.is_none()
+                || !["thread/status/changed", "turn/started", "turn/completed"]
+                    .iter()
+                    .any(|method| text.contains(method)))
+        {
             return None;
         }
         let msg: Value = serde_json::from_str(text).ok()?;
         let method = field(&msg, "method");
         let params = &msg["params"];
-        if !from_cli && method == "turn/started" {
-            if self.empty.is_some() && self.empty.as_deref() == params["threadId"].as_str() {
-                return self.empty.take().map(|id| (id, false));
+        if !from_cli && !method.is_empty() {
+            if msg.get("id").is_some() {
+                return None;
             }
-            return None;
+            return self.notification(method, params);
         }
         let key = &msg["id"];
         if !key.is_i64() && !key.is_u64() && !key.is_string() {
@@ -47,25 +157,55 @@ impl Tracker {
                 && (params["ephemeral"].is_null() || params["ephemeral"] == false)
                 && (params["threadSource"].is_null() || params["threadSource"] == "user")
             {
-                self.pending.insert(key.clone(), method == "thread/start");
+                self.pending.insert(
+                    key.clone(),
+                    PendingSelection {
+                        start: method == "thread/start",
+                        resume: params["threadId"]
+                            .as_str()
+                            .filter(|id| method == "thread/resume" && valid_thread(id))
+                            .map(str::to_owned),
+                        activity: None,
+                    },
+                );
             }
             return None;
         }
-        if !method.is_empty() {
-            return None;
-        }
-        let start = self.pending.remove(key)?;
+        let pending = self.pending.remove(key)?;
         let thread = &msg["result"]["thread"];
         let id = thread["id"].as_str()?;
-        if msg.get("error").is_some() || thread["ephemeral"] == true || !valid_thread(id) {
+        if msg.get("error").is_some()
+            || thread["ephemeral"] == true
+            || !valid_thread(id)
+            || pending
+                .resume
+                .is_some_and(|expected| !id.eq_ignore_ascii_case(&expected))
+        {
             return None;
         }
-        let empty = start
-            && thread["turns"]
-                .as_array()
-                .is_some_and(|turns| turns.is_empty());
-        self.empty = empty.then(|| id.to_string());
-        Some((id.to_owned(), empty))
+        let turns = thread["turns"].as_array();
+        let running = turns
+            .and_then(|turns| turns.last())
+            .filter(|turn| turn["status"] == "inProgress");
+        // The current status wins over the history snapshot. Older servers
+        // only provide turns, or acknowledge selection without any status.
+        let activity = activity(&thread["status"]).or(pending.activity).unwrap_or(
+            if thread["status"].is_null() && running.is_some() {
+                CodexActivity::Working
+            } else {
+                CodexActivity::Idle
+            },
+        );
+        self.selected = Some(Selection {
+            id: id.to_owned(),
+            empty: pending.start && turns.is_some_and(Vec::is_empty),
+            activity,
+            turn: running
+                .filter(|_| activity != CodexActivity::Idle)
+                .and_then(|turn| turn["id"].as_str())
+                .map(str::to_owned),
+        });
+        self.selected.as_ref()
     }
 }
 
@@ -76,35 +216,35 @@ struct Route {
 }
 
 impl Route {
-    fn change(&self, update: impl FnOnce(&mut Value) -> bool) {
+    fn change(&self, update: impl FnOnce(&mut Session) -> Option<&'static str>) {
         let mut state = self.remote.state.lock().unwrap();
         if let Some(session) = state.sessions.get_mut(&self.tid)
             && session.route == self.route
-            && update(&mut session.changes)
+            && let Some(kind) = update(session)
         {
-            let _ = self
-                .remote
-                .events
-                .send(json!({"type":"session","tid":self.tid}));
+            let _ = self.remote.events.send(json!({"type":kind,"tid":self.tid}));
         }
     }
 
     fn lost(&self, lost: bool) {
-        self.change(|changes| {
-            changes["upstream_lost"] = json!(lost);
-            false
+        self.change(|session| {
+            session.changes["upstream_lost"] = json!(lost);
+            None
         });
     }
 
     fn observe(&self, tracker: &Mutex<Tracker>, text: &str, from_cli: bool) {
-        if let Some((id, empty)) = tracker.lock().unwrap().observe(text, from_cli) {
-            self.change(|changes| {
-                if changes["thread_id"] == id && changes["thread_empty"] == empty {
-                    return false;
+        if let Some(selected) = tracker.lock().unwrap().observe(text, from_cli) {
+            self.change(|session| {
+                session.activity = Some(selected.activity);
+                let changes = &mut session.changes;
+                if changes["thread_id"] == selected.id && changes["thread_empty"] == selected.empty
+                {
+                    return Some("activity");
                 }
-                changes["thread_id"] = json!(id);
-                changes["thread_empty"] = json!(empty);
-                true
+                changes["thread_id"] = json!(selected.id);
+                changes["thread_empty"] = json!(selected.empty);
+                Some("session")
             });
         }
     }
@@ -287,13 +427,161 @@ mod tests {
         let response = json!({"id":0,"result":{"thread":{"id":ID,"turns":[]}}});
         let turn = |id| json!({"method":"turn/started","params":{"threadId":id}}).to_string();
         assert!(t.observe(&request.to_string(), true).is_none());
-        assert_eq!(
-            t.observe(&response.to_string(), false),
-            Some((ID.into(), true))
-        );
+        let started = t.observe(&response.to_string(), false).unwrap();
+        assert_eq!(started.id, ID);
+        assert!(started.empty);
+        assert_eq!(started.activity, CodexActivity::Idle);
         assert!(t.observe(&turn(OTHER), false).is_none());
-        assert_eq!(t.observe(&turn(ID), false), Some((ID.into(), false)));
+        let active = t.observe(&turn(ID), false).unwrap();
+        assert_eq!(active.id, ID);
+        assert!(!active.empty);
+        assert_eq!(active.activity, CodexActivity::Working);
         assert!(t.observe(&turn(ID), false).is_none());
+    }
+    #[test]
+    fn resumed_status_precedes_history_and_legacy_uses_only_the_last_turn() {
+        use CodexActivity::*;
+        let mut t = Tracker::default();
+        for (data, expected) in [
+            (
+                json!({"status":{"type":"active","activeFlags":[]}}),
+                Working,
+            ),
+            (
+                json!({"status":{"type":"active","activeFlags":["waitingOnApproval"]}}),
+                Blocked,
+            ),
+            (
+                json!({"status":{"type":"active","activeFlags":["waitingOnUserInput"]}}),
+                Blocked,
+            ),
+            (
+                json!({"status":{"type":"idle"},"turns":[{"status":"inProgress"}]}),
+                Idle,
+            ),
+            (
+                json!({"turns":[{"status":"inProgress"},{"status":"completed"}]}),
+                Idle,
+            ),
+            (
+                json!({"turns":[{"status":"completed"},{"status":"inProgress"}]}),
+                Working,
+            ),
+            (json!({}), Idle),
+        ] {
+            t.observe(r#"{"id":"resume","method":"thread/resume"}"#, true);
+            let mut thread = data;
+            thread["id"] = json!(ID);
+            let reply = json!({"id":"resume","result":{"thread":thread}});
+            let state = t.observe(&reply.to_string(), false).unwrap();
+            assert_eq!(state.activity, expected);
+            assert!(!state.empty);
+        }
+    }
+    #[test]
+    fn notifications_are_scoped_to_the_current_thread_and_turn() {
+        let mut t = Tracker::default();
+        t.observe(r#"{"id":0,"method":"thread/resume"}"#, true);
+        let reply = json!({"id":0,"result":{"thread":{"id":ID,"turns":[{"id":"a","status":"inProgress"}]}}});
+        t.observe(&reply.to_string(), false).unwrap();
+        let status = |id, kind| {
+            json!({"method":"thread/status/changed","params":{
+                "threadId":id,"status":{"type":kind,"activeFlags":["waitingOnApproval"]}
+            }})
+            .to_string()
+        };
+        let turn = |method, id| {
+            json!({"method":method,"params":{"threadId":ID,"turn":{"id":id}}}).to_string()
+        };
+        assert!(t.observe(&status(OTHER, "active"), false).is_none());
+        assert!(t.observe(&status(ID, "active"), true).is_none());
+        assert_eq!(
+            t.observe(&status(ID, "active"), false).unwrap().activity,
+            CodexActivity::Blocked
+        );
+        assert!(t.observe(&status(ID, "notLoaded"), false).is_none());
+        assert!(t.observe(&turn("turn/started", "a"), false).is_none());
+        assert_eq!(
+            t.observe(&turn("turn/started", "b"), false)
+                .unwrap()
+                .activity,
+            CodexActivity::Working
+        );
+        assert!(t.observe(&turn("turn/completed", "a"), false).is_none());
+        assert_eq!(
+            t.observe(&turn("turn/completed", "b"), false)
+                .unwrap()
+                .activity,
+            CodexActivity::Idle
+        );
+        assert!(t.observe(&status(ID, "idle"), false).is_none());
+    }
+    #[test]
+    fn live_turn_results_distinguish_success_failure_and_interruption() {
+        let mut tracker = Tracker::default();
+        tracker.observe(r#"{"id":0,"method":"thread/resume"}"#, true);
+        let reply = json!({"id":0,"result":{"thread":{"id":ID}}});
+        tracker.observe(&reply.to_string(), false).unwrap();
+        for (status, expected) in [
+            ("completed", CodexActivity::Done),
+            ("failed", CodexActivity::Error),
+            ("interrupted", CodexActivity::Idle),
+        ] {
+            let mut event =
+                json!({"method":"turn/started","params":{"threadId":ID,"turn":{"id":status}}});
+            tracker.observe(&event.to_string(), false).unwrap();
+            event["method"] = json!("turn/completed");
+            event["params"]["turn"]["status"] = json!(status);
+            assert_eq!(
+                tracker.observe(&event.to_string(), false).unwrap().activity,
+                expected
+            );
+            let idle = json!({"method":"thread/status/changed","params":{
+                "threadId":ID,"status":{"type":"idle"}
+            }});
+            assert!(tracker.observe(&idle.to_string(), false).is_none());
+            assert_eq!(tracker.selected.as_ref().unwrap().activity, expected);
+        }
+    }
+    #[test]
+    fn early_status_is_only_applied_after_matching_resume_succeeds() {
+        let mut t = Tracker::default();
+        let request = json!({"id":0,"method":"thread/resume","params":{"threadId":ID}});
+        let status = json!({"method":"thread/status/changed","params":{"threadId":ID,
+            "status":{"type":"active","activeFlags":["waitingOnApproval"]}}});
+        for id in [OTHER, ID] {
+            t.observe(&request.to_string(), true);
+            assert!(t.observe(&status.to_string(), false).is_none());
+            let reply = json!({"id":0,"result":{"thread":{"id":id}}});
+            let observed = t.observe(&reply.to_string(), false);
+            assert_eq!(
+                observed.map(|s| s.activity),
+                (id == ID).then_some(CodexActivity::Blocked)
+            );
+        }
+    }
+    #[test]
+    fn replayed_turn_start_cannot_clear_a_resumed_approval() {
+        let mut t = Tracker::default();
+        t.observe(r#"{"id":0,"method":"thread/resume"}"#, true);
+        let reply = json!({"id":0,"result":{"thread":{"id":ID,
+            "status":{"type":"active","activeFlags":["waitingOnApproval"]},"turns":[]}}});
+        assert_eq!(
+            t.observe(&reply.to_string(), false).unwrap().activity,
+            CodexActivity::Blocked
+        );
+        let start = json!({"method":"turn/started","params":{"threadId":ID,"turn":{"id":"a"}}});
+        assert!(t.observe(&start.to_string(), false).is_none());
+        assert_eq!(
+            t.selected.as_ref().unwrap().activity,
+            CodexActivity::Blocked
+        );
+        let granted = json!({"method":"thread/status/changed","params":{"threadId":ID,
+            "status":{"type":"active","activeFlags":[]}}});
+        assert_eq!(
+            t.observe(&granted.to_string(), false).unwrap().activity,
+            CodexActivity::Working
+        );
     }
     #[test]
     fn ignore_notifications_background_ephemeral_and_error() {
@@ -320,6 +608,8 @@ mod tests {
             t.observe(r#"{"method":"thread/started","id":0}"#, false)
                 .is_none()
         );
-        assert_eq!(t.observe(&reply, false), Some((ID.into(), false)));
+        let selected = t.observe(&reply, false).unwrap();
+        assert_eq!(selected.id, ID);
+        assert!(!selected.empty);
     }
 }

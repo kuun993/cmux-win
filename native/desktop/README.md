@@ -17,7 +17,8 @@ Start-Process -FilePath $hostExe -ArgumentList $url
 
 ## 窗口和权限
 
-- 原生标题栏跟随工作台的深浅主题，保留 Windows 拖动、双击最大化、贴靠和窗口按钮。工作台仍支持原来的拖动区域。宿主关闭 Tauri 的文件拖放拦截，保留页面已有的 HTML5 文件拖入。
+- 桌面窗口隐藏系统标题栏，保留边缘缩放。最小化、最大化或还原、关闭按钮位于工作台工具栏右侧。拖动工作区标题、工具栏空白处或左上角标志区可移动窗口，双击可最大化或还原。关闭窗口会保留服务和终端，左下角的“停止服务”会结束所有终端。
+- 宿主关闭 Tauri 的文件拖放拦截，保留页面已有的 HTML5 文件拖入。
 - 在“诊断”中可收起到托盘，双击图标或使用菜单恢复窗口。只有用户勾选时才注册 Ctrl+Alt+M。通知点击也会尝试恢复窗口。
 - 入口只接受 `http://127.0.0.1:<port>/?v=X.Y.Z`。主窗口只允许该完整地址的导航，拒绝新窗口。每次启动通过 [Tauri 权限配置](https://v2.tauri.app/security/capabilities/) 将唯一的 `desktop` 命令限定在当前服务来源和工作台 WebView。
 - [WebView2 初始化脚本可能在子框架执行](https://docs.rs/tauri/2/tauri/webview/struct.WebviewWindowBuilder.html#method.initialization_script)。因此 `bridge.js` 只在地址匹配的顶层文档创建 `window.cmuxDesktop.api`。Rust 再核对窗口、完整页面地址和本次启动的随机值。预览 iframe 需要保留 `sandbox` 且不能设置 `allow-same-origin`。外部浏览器只接收 HTTP 和 HTTPS 链接。
@@ -31,7 +32,7 @@ cargo clippy --locked --manifest-path native/desktop/Cargo.toml --all-targets --
 node --test tests/delivery-bridge.test.ts
 ```
 
-Rust 单元测试覆盖启动参数和链接策略。浏览器测试依赖已构建的前端、playwright-core 和 Chromium，用模拟 IPC 检查工作台渲染、目录按钮、托盘、快捷键、文件拖入和预览隔离。
+Rust 单元测试覆盖启动参数和链接策略。浏览器测试依赖已构建的前端、playwright-core 和 Chromium，用模拟 IPC 检查工作台渲染、窗口按钮和拖动区域、目录按钮、托盘、快捷键、文件拖入和预览隔离。
 
 在可运行 GUI 的 Windows 环境中，使用没有活动工作区的测试服务，并确保 Ctrl+Alt+M 空闲。沿用上述 `$hostExe` 和 `$url` 运行原生冒烟测试。
 
@@ -46,7 +47,9 @@ if ($result.ExitCode -ne 0) { throw "Desktop smoke failed ($($result.ExitCode))"
 
 在 **配置 → 默认本地终端** 下方选择 **终端渲染引擎**，保存配置，关闭弹窗。首选项保存在当前窗口所属的本地站点，切换服务端口后需要重新选择。默认使用 xterm.js。自动选择会在桌面宿主支持时尝试原生控件，手动指定 Windows Terminal 时还会在不支持的窗口显示回退提示。
 
-标签栏显示 **WT 原生** 时，桌面宿主使用独立的子窗口显示当前终端内容。键盘、输入法和终端协议应答始终由 xterm.js 处理。选择文字、翻阅历史或打开弹窗时暂时露出 xterm.js，回到底部后恢复原生显示。切换设置会重新连接现有终端，不重启 Shell。重连时只能重放服务保留的缓冲区。此实验不启动 wt.exe，也不读取 Windows Terminal 的个人配置。
+标签栏显示 **WT 原生** 时，Windows Terminal 绘制当前屏幕和原生缓存内的历史记录。上翻超过原生缓存范围时，由 xterm.js 显示更早的内容，滚回后自动恢复。拖选文字时只叠加选区高亮。光标跟随当前输入位置，切换分屏、翻阅历史或终端程序隐藏光标时收起。键盘、输入法、复制和终端协议应答由 xterm.js 处理。打开弹窗或原生高亮不可用时，暂时显示 xterm.js。
+
+切换渲染引擎会重新连接现有终端，不重启 Shell。重连时只能重放服务保留的缓冲区。此实验不启动 wt.exe，也不读取 Windows Terminal 的个人配置。
 
 Windows 安装包从 [CI.Microsoft.Terminal.Wpf 1.25.260303002](https://www.nuget.org/packages/CI.Microsoft.Terminal.Wpf/1.25.260303002) 提取微软签名的 x64 控件。构建时检查压缩包、DLL 哈希和发布者，运行时仅加载与宿主同目录且匹配固定哈希的 DLL。[原生接口](https://github.com/microsoft/terminal/blob/9ae724aa5b080aafbeea2bbf88db630b182cc802/src/cascadia/TerminalControl/HwndTerminal.hpp) 版本与 Rust 声明须一起核对。仅编译宿主的开发环境需要把同一份控件放在宿主旁，否则自动使用兼容显示。
 

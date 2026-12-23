@@ -1,5 +1,5 @@
-//! Persist only account-protected, printable history. The layout remains
-//! recoverable independently of DPAPI and of the optional blob store.
+//! Protect terminal output independently of the workspace layout. Saved
+//! commands are encrypted on Windows, both per workspace and per shell.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use regex::Regex;
@@ -7,11 +7,12 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::LazyLock};
 
+pub const RAW_LIMIT: usize = 128 * 1024;
 pub static ANSI: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]P_X^][^\x1b\x07]*(?:\x07|\x1b\\|$)|[@-_])").unwrap()
 });
 fn plain(raw: &[u8]) -> String {
-    let raw = &raw[raw.len().saturating_sub(131072)..];
+    let raw = &raw[raw.len().saturating_sub(RAW_LIMIT)..];
     let mut text = ANSI
         .replace_all(&String::from_utf8_lossy(raw), "")
         .replace("\r\n", "\n")
@@ -54,6 +55,69 @@ fn protect(data: &[u8], decrypt: bool) -> Option<Vec<u8>> {
 fn protect(_: &[u8], _: bool) -> Option<Vec<u8>> {
     None
 }
+
+// Scripts need lossless storage, separate from sanitized terminal output.
+fn command_path(data: &Path, shell: &str) -> Result<PathBuf> {
+    ensure!(
+        matches!(shell, "powershell" | "cmd" | "gitbash" | "wsl"),
+        "无效的终端类型"
+    );
+    Ok(data.join(format!("last-command-{shell}.dat")))
+}
+
+fn command_bytes(bytes: &[u8], decrypt: bool) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    return protect(bytes, decrypt).context(if decrypt {
+        "无法解密命令"
+    } else {
+        "无法加密命令"
+    });
+    #[cfg(not(windows))]
+    {
+        let _ = decrypt;
+        Ok(bytes.to_vec())
+    }
+}
+
+pub fn encode_launcher(spec: &Value) -> Result<String> {
+    // Keep just the launch inputs. The current workspace name is authoritative.
+    let launch = json!({
+        "command": spec["command"], "shell_profile": spec["shell_profile"],
+        "local_cwd": spec["local_cwd"], "wsl_distro": spec["wsl_distro"]
+    });
+    Ok(STANDARD.encode(command_bytes(&serde_json::to_vec(&launch)?, false)?))
+}
+
+pub fn decode_launcher(text: &str) -> Result<Value> {
+    let bytes = command_bytes(&STANDARD.decode(text)?, true)?;
+    let launch: Value = serde_json::from_slice(&bytes)?;
+    ensure!(!s(&launch, "command").trim().is_empty(), "保存的命令无效");
+    Ok(launch)
+}
+
+pub fn remember_command(data: &Path, shell: &str, command: &str) -> Result<()> {
+    let path = command_path(data, shell)?;
+    let bytes = command_bytes(command.as_bytes(), false)?;
+    // atomic writes through a private NamedTempFile (0600 on Unix).
+    atomic(&path, &bytes)
+}
+
+pub fn last_command(data: &Path, shell: &str) -> Result<String> {
+    let bytes = match fs::read(command_path(data, shell)?) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(String::from_utf8(command_bytes(&bytes, true)?)?)
+}
+
+pub fn forget_command(data: &Path, shell: &str) -> Result<()> {
+    match fs::remove_file(command_path(data, shell)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 pub fn encode(raw: &[u8]) -> Option<String> {
     if raw.is_empty() {
         return None;
@@ -269,6 +333,24 @@ pub fn clear(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remember_only_the_last_script_for_each_shell() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let script = "  cd '项目 目录'\nkimi resume\n";
+        remember_command(dir, "powershell", "old").unwrap();
+        remember_command(dir, "powershell", script).unwrap();
+        assert_eq!(last_command(dir, "powershell").unwrap(), script);
+        assert_eq!(last_command(dir, "cmd").unwrap(), "");
+        assert!(last_command(dir, "../other").is_err());
+        let file = command_path(dir, "powershell").unwrap();
+        #[cfg(windows)]
+        assert_ne!(fs::read(&file).unwrap(), script.as_bytes());
+        forget_command(dir, "powershell").unwrap();
+        assert!(!file.exists());
+        assert_eq!(last_command(dir, "powershell").unwrap(), "");
+    }
+
     #[test]
     fn clearing_reports_unreadable_snapshots_and_still_removes_other_history() {
         let d = tempfile::tempdir().unwrap();

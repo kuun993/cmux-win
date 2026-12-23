@@ -276,7 +276,19 @@ fn shell_args(pid: &str, spec: &Value) -> Result<Vec<String>> {
             !cmd.trim().is_empty() && !cmd.contains('\0'),
             "命令不能为空"
         );
-        args.push(cmd.into());
+        // /K takes a single command line. Sending extra lines as terminal
+        // input would instead type them into the first interactive program.
+        if pid == "cmd" && cmd.contains(['\r', '\n']) {
+            args.push(
+                cmd.lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" & "),
+            );
+        } else {
+            args.push(cmd.into());
+        }
     }
     Ok(args)
 }
@@ -328,10 +340,14 @@ impl Remote {
                 spec["shell_profile"] = json!(pid);
                 directory_options(pid, body, &mut spec)?;
                 if kind == "custom" {
-                    let cmd = field(body, "command").trim();
-                    ensure!(!cmd.is_empty() && !cmd.contains('\0'), "命令不能为空");
+                    let cmd = field(body, "command");
+                    ensure!(
+                        !cmd.trim().is_empty() && !cmd.contains('\0'),
+                        "命令不能为空"
+                    );
                     spec["command"] = json!(cmd);
-                    spec["title"] = json!(cmd.chars().take(40).collect::<String>());
+                    let first = cmd.trim_start().lines().next().unwrap_or_default();
+                    spec["title"] = json!(first.chars().take(40).collect::<String>());
                     spec["subtitle"] = json!(format!("本机 · {label} · 自定义"));
                 } else {
                     spec["title"] = spec["wsl_distro"]
@@ -345,7 +361,11 @@ impl Remote {
             }
             _ => bail!("未知类型"),
         }
-        if !title.is_empty() {
+        if kind == "custom" && !title.trim().is_empty() {
+            let name = title.trim();
+            ensure!(!name.chars().any(char::is_control), "命令名称格式无效");
+            spec["title"] = json!(name.chars().take(80).collect::<String>());
+        } else if kind != "custom" && !title.is_empty() {
             spec["title"] = json!(title);
         }
         Ok(spec)
@@ -501,6 +521,19 @@ pub(super) async fn ssh_check(State(remote): State<Remote>, Json(data): Json<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multiline_commands_use_the_selected_shell() {
+        let script = "cd work\r\n\r\nkimi resume";
+        let body = json!({"kind":"custom","command":script});
+        assert_eq!(
+            shell_args("cmd", &body).unwrap(),
+            ["/K", "cd work & kimi resume"]
+        );
+        for shell in ["powershell", "gitbash", "wsl"] {
+            assert_eq!(shell_args(shell, &body).unwrap().last().unwrap(), script);
+        }
+    }
+
     #[test]
     fn utf16_distributions_and_argv() {
         let bytes: Vec<_> = " Ubuntu 24.04 \r\n Debian\r\n"

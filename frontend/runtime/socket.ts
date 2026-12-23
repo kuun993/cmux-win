@@ -2,6 +2,7 @@ import {parseStateEvent, type StateEvent, type TerminalInput} from './protocol.t
 
 interface Handlers {
   ready?: (reconnected: boolean) => void;
+  disconnected?: () => void;
   receive: (data: string | ArrayBuffer) => void;
 }
 
@@ -10,6 +11,7 @@ export class Channel {
   private socket?: WebSocket;
   private timer?: ReturnType<typeof setTimeout>;
   private connected = false;
+  private paused = false;
   private failures = 0;
   private readonly path: string;
   private readonly handlers: Handlers;
@@ -38,6 +40,7 @@ export class Channel {
       this.socket = undefined;
       const delay = Math.min(8000, 500 * 2 ** Math.min(this.failures++, 4));
       this.timer = setTimeout(() => this.connect(), delay);
+      this.handlers.disconnected?.();
     };
   }
 
@@ -47,7 +50,25 @@ export class Channel {
     return true;
   }
 
+  // WebSocket has no receive-side flow control. Leave the PTY running and
+  // reattach at the last accepted stream offset when rendering catches up.
+  pause() {
+    const socket = this.socket;
+    if (!socket) return;
+    this.paused = true;
+    this.socket = undefined;
+    socket.close();
+    this.handlers.disconnected?.();
+  }
+
+  resume() {
+    if (!this.paused) return;
+    this.paused = false;
+    this.connect();
+  }
+
   dispose() {
+    this.paused = false;
     clearTimeout(this.timer);
     const socket = this.socket;
     this.socket = undefined;

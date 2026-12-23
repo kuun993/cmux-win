@@ -8,6 +8,20 @@ cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进�
 
 首次启动可直接打开项目目录、选择 WSL 发行版、连接 SSH 开发机或创建开发任务。安装版还支持在资源管理器中右键打开文件夹。按 `Ctrl+K` 查看全部命令。用 `Ctrl+=` 和 `Ctrl+-` 调整终端字号，`Ctrl+0` 恢复默认 14 px。在同一窗口切换工作区会记住分屏焦点和各终端字号，并在缓冲区允许时恢复滚动位置。打开「诊断」可检查环境和 SSH 登录、查看服务内存、设置托盘和 `Ctrl+Alt+M` 唤起窗口。托盘和全局快捷键只在 WebView2 桌面窗口可用。
 
+在「配置 → 界面语言 / Language」选择简体中文或 English，点击「保存配置」即可切换。英文界面可从 **Settings → Language → Save settings** 切回。语言偏好保存在当前客户端，切换时无需重启服务，终端会话、命令和用户输入保持原样。程序输出、系统和远端服务返回的部分消息会保留原文。
+
+侧栏会区分「程序运行中」和 AI 的「运行中」。例如，Kimi Code 完成回复后可以显示「已完成」，即使仍能继续输入。详见[终端和 AI 状态](#终端和-ai-状态)。
+
+在本地或远程终端中，拖动选中文字后按 `Ctrl+C` 可复制到本机剪贴板。没有选区时，`Ctrl+C` 会向终端发送中断信号。如果程序接管了鼠标，请按住 `Shift` 拖动选取。
+
+本机终端、自定义命令和本机任务可用 `Ctrl+V` 或 `Ctrl+Shift+V` 粘贴文字。SSH 和远端 Codex 标签用 `Ctrl+Shift+V` 粘贴文字，`Ctrl+V` 留给远端程序处理。
+
+通过「远程 Codex」打开的标签会让可识别的用户消息和图片标签跟随深浅主题，切换主题时历史消息也会一起换色。在 PowerShell 或 SSH 中手动运行 Codex 时保留原有终端配色。
+
+终端默认将 `Shift+Enter` 映射为 `Alt+Enter`（ESC 后接回车），在支持该组合键的程序中换行。`Enter` 保持原有行为。在「配置 → 终端换行快捷键」可改用 `Ctrl+Enter`、`Alt+Enter` 或交给终端程序处理。保存后立即生效。
+
+「WT 原生」模式下，翻阅历史和选择文字保留原生字体与行距。上翻超出 Windows Terminal 的历史范围时，暂时由 xterm.js 显示更早的内容，滚回后自动恢复原生渲染。聚焦的分屏会高亮标签和左边缘。断线期间仍能翻阅和复制，重新连接并确认终端可用后恢复输入。
+
 - [文件面板](docs/workspace-files.md)支持在本机、WSL、SSH 之间拖拽文件，粘贴截图，查看或编辑文本。单文件上限 32 MiB。
 - [并行开发任务](docs/workspace-tasks.md)为每个需求创建独立的本机 Git 工作树、分支、终端和端口。单批最多 8 个任务。支持检查 Diff、只读查询 PR、交回审阅意见，并可按需启动可信服务和验证页面。
 - 终端输出中的本地地址会显示为预览按钮。点击后打开对应环境的[浏览器面板](docs/browser.zh-CN.md)，可接管 Agent 正在使用的页面再交还。页面加载成功后仍需核对实际功能。
@@ -31,15 +45,34 @@ cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进�
 - **SSH 工作区**支持多服务器、按标签绑定连接和断线重连，可用远端 tmux 保留进程。
 - **远程 Codex**：通过本机回环代理连接远端 `codex app-server` WebSocket，沿用远端登录、模型、Skills 和文件环境
 - **本地终端**：PowerShell、CMD、Git Bash、WSL（自动检测，可在配置里选择默认终端）
-- **自定义命令**：新建独立工作区并在所选本地终端中执行一条命令
-- **工作区模板**：`templates.json` 定义嵌套分屏、多标签、终端类型、远端目录和初始命令；`Ctrl+K` 可把当前工作区保存为模板
-- **通知**：Codex OSC 7501 状态 + 通用 OSC 9 / 99 / 777 通知；支持 `POST /api/notify` 和 `cmux-win cli notify`；通知中心、未读角标、浏览器通知
+- **自定义命令**支持多行。用 `Enter` 换行，按 `Ctrl+Enter` 或点「创建并运行」在所选本地终端执行。
+- **工作区模板**支持命名的启动命令、多标签和分屏。侧栏点「＋」新建命令模板，点「保存当前」保存工作区布局。
+- **通知**：程序上报的 OSC 7501 状态和通用 OSC 9 / 99 / 777 通知；支持 `POST /api/notify` 和 `cmux-win cli notify`；通知中心、未读角标、浏览器通知
 - [浏览器自动化](docs/browser.zh-CN.md) 支持 `cmux browser open` 创建隔离页面，通过页面 ID 跨命令执行 `snapshot`、`click`、`fill`、`eval` 和 `screenshot`。加 `--profile ID` 可打开远端预览。
 - **内置浏览器**：右侧浏览器面板，输入 `localhost:<端口>` 可通过原始 TCP 隧道访问远端本地服务，支持刷新和在系统浏览器打开
 - **文件上传**：拖拽文件或点击上传按钮，把本地文件传到远端 `upload_dir`，并自动把远端路径填入当前终端
-- **界面**：深浅主题、命令面板（`Ctrl+K`）、侧栏折叠、自绘弹窗、Windows 原生标题栏和窗口控件
+- **界面**：深浅主题、命令面板（`Ctrl+K`）、侧栏折叠、自绘弹窗、桌面版窗口按钮集成在工具栏右侧。拖动工作区标题或工具栏空白处可移动窗口，双击可最大化或还原。
 - **持久化**：`state.json` 保存当前工作区、布局、通知和每个 Codex 标签的会话 ID，模板单独保存在 `templates.json`。
 - **自动化**：HTTP/WS API 与 `cmux-win cli`
+
+### 终端和 AI 状态
+
+支持 [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) 的程序可直接报告「就绪」「运行中」「等待你」「已完成」「本轮失败」。以主任务为准，子任务完成不改变主任务状态。远程 Codex 还会通过代理同步当前会话的状态。已完成只表示本轮结束，退出终端才显示「已退出」。
+
+仅检测到本机 PowerShell、CMD 或 Git Bash 有持续运行的子进程时，显示「程序运行中」。不会因为静默时间长或正文出现 done 就判定成功。子进程检测不覆盖 Shell 内置命令、WSL 和 SSH 远端进程。
+
+如果本机 CLI 没有上报状态，或中间终端过滤了控制序列，可在 cmux-win 的本机 PowerShell 里用以下命令生成可选的 hooks 配置。命令只打印片段。将所需条目合并到已有配置中，保留其他 hooks，再启动对应 CLI。
+
+| 程序 | 生成配置片段 | 用户配置文件 |
+|---|---|---|
+| [Kimi Code](https://moonshotai.github.io/kimi-code/en/customization/hooks) | `cmux agent-hook-config kimi` | `~/.kimi-code/config.toml` |
+| [Claude Code](https://code.claude.com/docs/en/hooks) | `cmux agent-hook-config claude` | `~/.claude/settings.json` |
+| [Codex](https://developers.openai.com/codex/hooks/) | `cmux agent-hook-config codex` | `~/.codex/hooks.json` 或 `$CODEX_HOME/hooks.json` |
+| [Gemini CLI](https://geminicli.com/docs/hooks/reference/) | `cmux agent-hook-config gemini` | `~/.gemini/settings.json` |
+
+若 `cmux` 不在 PATH 中，可用 `& $env:CMUX_WIN_EXE cli agent-hook-config claude`。Codex 需在 `/hooks` 中审阅并信任配置。Windows 的 Codex 和 Gemini 片段按 PowerShell 生成。使用其他 Shell 或旧版 CLI 时请核对命令和事件名，旧版 Kimi 的 `~/.kimi/config.toml` 不适合直接套用新版片段。
+
+钩子只把程序标识、状态和本次终端启动编号发给本机服务，不转发提示词或回复。各 CLI 能报告的事件不同，例如 Gemini 的配置只覆盖就绪、开始、工具授权、继续执行和结束。没有可靠信号时，仍可能看不到某一轮的结果。
 
 ### Windows 安装包
 
@@ -74,14 +107,20 @@ npm start
 | `shell_profile` | 默认本地终端：`powershell` / `cmd` / `gitbash` / `wsl` |
 | `files_host` | 远端文件/隧道服务使用的 Host 头（如 `files.example.com`） |
 | `upload_dir` | 远端上传目录 |
+| `terminal_scrollback` | 每个终端可上翻的历史行数上限，默认 50,000 行，可设 10,000–200,000 行 |
+| `terminal_buffer_mb` | 每个标签在服务内存中保留的输出，默认 16 MiB，可设 1–64 MiB，按需占用 |
 | `restore_sessions` | 重启时是否恢复工作区与终端 |
 | `restore_history` | 默认关闭。使用 Windows DPAPI 加密保存每个标签最后 32,768 个字符，恢复为静态文本 |
 
-配置也可以在界面「配置」弹窗里修改并保存；端口类修改需要重启，弹窗提供「保存并重启服务」。
+在「配置」中可直接修改终端和远端目录等常用选项。展开「其他配置」可设置会话恢复和文件上传。展开「高级配置」可调整历史行数、输出缓存、后台保留视图和网络参数。修改本机端口后，选择「保存并重启服务」。重启期间请等待新服务就绪，超时可点「重新检查服务」。如修改了工作台的本地服务端口，请重新打开 cmux-win。
+
+历史和缓存设置保存后立即生效。默认在本机保留最近 2 个后台终端视图，可选 0、1、2 或 4 个。「后台保留视图」让最近使用的终端保留画面、滚动位置和选区，切回更快。其他标签会在后台从输出缓存重建画面，完成后再显示。你仍可向上滚动查看保留的历史，实际可回看的行数取决于缓存大小、每行长度和控制序列。调小上限可能丢弃早期记录，调大后无法找回。重启服务后能恢复的输出由 `restore_history` 单独控制。
 
 ### SSH 和多服务器
 
-在侧栏「管理服务器」添加连接。切换服务器只影响新建终端，已有标签、文件上传、预览和保存的布局仍使用各自的服务器。修改连接地址前请先关闭关联标签。旧版顶层配置继续作为 `default` 使用。
+打开侧栏「管理服务器」即可看到默认连接和所有已添加的服务器。列表会标出「当前选用」，点「选用」可直接切换。默认连接点「配置」修改，其他连接点「编辑」修改或删除。点「添加服务器」才会打开新建表单。
+
+切换服务器只影响新建终端，已有标签、文件上传、预览和保存的布局仍使用各自的服务器。修改连接地址前请先关闭关联标签。旧版顶层配置继续作为 `default` 使用。
 
 在 Windows 启用 OpenSSH 客户端，先执行 `ssh devbox` 确认主机密钥。用户名、端口、密钥和跳板机可以沿用 SSH 配置别名。`config.json` 的最小示例如下。
 
@@ -96,7 +135,7 @@ npm start
 
 - 目录留空时进入 SSH 主目录。远端 Unix 主机装有 tmux 时可以启用会话保留。每个标签各有一个会话，关闭标签只会断开连接。在终端执行 `exit` 可结束会话，远端执行 `tmux ls` 可查看保留的会话。通过模板新建时会分配新会话。
 - 可选的 `integration: true` 在 SSH 登录时更新远端用户的 `~/.local/share/cmux-win/bin/cmux`，只调整当前会话的 PATH。支持 `cmux notify "构建完成"` 和 `cmux browser open http://localhost:5173/demo` 预览提示。无需 sudo，不修改登录脚本。SSH 文件面板需要远端可以执行 `node`。终端复用器可能过滤 OSC 通知。
-- SSH 返回 255 后会间隔 1、2、4、8、16 秒重试。普通 SSH 重连会启动新 shell。认证和主机密钥错误也可能返回 255，请修复后手动重试。Codex 上游 WebSocket 意外断开且 CLI 退出时，可按已记录的会话 ID 恢复。
+- SSH 返回 255 后会间隔 1、2、4、8、16 秒重试。重试进度显示在标签栏右侧，重试用尽后可查看历史并点「重新连接」。断线期间的按键不会补发。同一服务的输出仍在缓冲区时，只追加重连期间遗漏的内容。普通 SSH 重连会启动新 shell。认证和主机密钥错误也可能返回 255，请修复后手动重试。Codex 上游 WebSocket 意外断开且 CLI 退出时，可按已记录的会话 ID 恢复。
 - SSH 预览通过 `ssh -W` 连接，需要非交互式认证，且服务器允许转发。原有上传按钮需额外配置 `remote_host`、`files_host` 和独立的 `token_file` 路径，配置后预览也使用文件服务。
 - 每个 Codex 服务器单独填写 `remote_host`、`remote_port`（默认 443）、`remote_ingress_host` 和 `token_file`。新增服务器默认开启 TLS。旧版默认服务器可设置 `tls` 为 `true`，对 WebSocket、上传和预览隧道启用 TLS。证书需匹配 `remote_host`。明文连接只适用于受信任的本地传输。
 
@@ -115,7 +154,20 @@ npm start -- cli new codex /work --profile default
 2. 用 Nginx/Traefik/Caddy 等把 WebSocket 暴露到 `remote_host:remote_port`，Host 对应 `remote_ingress_host`；本机代理会自动改写 Host 并注入 `Authorization: Bearer <token>`。
 3. 如需上传和隧道服务，在远端以工作区所属用户执行 `node remote/remotefiles.ts`，需要 Node.js 24。服务提供 `/upload`、`/download`、`/tunnel` 和 `/health`，默认监听 `0.0.0.0:18793`。用 `CMUX_FILES_HOST`、`CMUX_FILES_PORT` 修改监听地址，`CMUX_FILES_ROOTS` 限制可访问目录，`CMUX_FILES_TOKEN_FILE` 指定令牌文件。将 `files_host` 的请求转发到该服务。
 
+### 自定义命令与工作区模板
+
+例如，要在项目目录打开 Kimi 会话选择器，点「自定义命令」，填写名称「采购订单」，选择 PowerShell，工作目录填 `D:\work\project`，启动命令填 `kimi resume`。可恢复的对话由 Kimi 自身和工作目录决定。
+
+- 填名称会默认勾选「保存为工作区模板」。点「仅保存」不会启动进程，点「保存并运行」可立即打开工作区。取消勾选可只运行命令。留空名称时默认用命令首行命名工作区。
+- 点侧栏的模板会优先切换到对应工作区。关闭最后一个标签后，点「查看并运行」可核对命令，修改只影响当前工作区。多分屏模板可点「重新打开布局」。关闭整个工作区仍保留模板，之后点击会重新启动。恢复工作区不会自动执行自定义命令。
+- 模板右侧「⋯」可编辑、复制、删除或新开独立实例。模板更改不会重启已有终端。要调整多个标签和分屏，先在工作区摆好布局，再选「用当前工作区更新布局」。点「保存当前」或用 `Ctrl+K` 可另存为新模板。任务标签不包含在模板中。
+- 不使用模板时「记住命令」会按工作区保留最近的启动配置，各终端类型也会记住最近一次成功启动的命令。旧版空工作区可点「自定义命令 → 填入最近命令」，核对后再运行。
+- 安装版模板保存在 `%LOCALAPPDATA%\cmux-win\templates.json`。Windows 使用当前用户密钥保护通过界面新建的命令记录。旧模板中的明文 `command` 仍可使用。标签配置、标题和手写模板可能包含明文，请勿写入密钥。
+- CMD 把非空行用 ` & ` 串联。需要多行脚本语法时请选 PowerShell、Git Bash 或 WSL。
+
 ### 恢复会话
+
+开启「诊断 → 恢复终端输出」后，重启前已有加密记录的标签可点「上次输出」查看最后 32,768 个字符。全屏程序重绘不影响这份静态文本。远程 Codex 加载已有对话时先显示「恢复中」，收到状态后再显示运行、等待或就绪。
 
 服务读取会话失败时尝试上一次可用的 `state.backup`，诊断页显示恢复结果。恢复输出需要使用原 Windows 用户，历史可能包含敏感内容。该加密仅覆盖终端回显。任务需求、命令、通知、工作目录与布局仍存入本机数据目录，避免在这些位置填写敏感信息。恢复的任务和服务需手动启动。
 

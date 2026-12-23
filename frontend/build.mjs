@@ -10,8 +10,8 @@ const shared = {
 };
 await build({...shared, entryPoints: ['frontend/runtime/index.ts'], globalName: 'CmuxRuntime', outfile: target + '/runtime.js'});
 await build({...shared, entryPoints: ['frontend/panels.ts'], outfile: target + '/panels.js'});
-// Distribute the licenses along with the React runtime in offline packages.
-const license = await Promise.all(['react', 'react-dom', 'scheduler'].map(async name => {
+// Distribute bundled runtime licenses in offline packages.
+const license = await Promise.all(['react', 'react-dom', 'scheduler', '@xterm/addon-unicode11'].map(async name => {
   return name + '\n' + await readFile('node_modules/' + name + '/LICENSE', 'utf8');
 }));
 await writeFile(target + '/licenses.txt', license.join('\n'));

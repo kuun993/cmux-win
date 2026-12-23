@@ -1,5 +1,11 @@
+mod activity;
+mod buffer;
+
+use activity::{Report, Source};
+
 use super::*;
-use crate::{api::App, history::ANSI};
+use crate::{api::App, history::ANSI, remote::CodexActivity};
+use buffer::OutputBuffer;
 use bytes::Bytes;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -11,25 +17,32 @@ use tokio::{
 };
 
 static OSC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x1b\](7501;state=|9;|777;notify;|99;)([^\x07\x1b]*)(?:\x07|\x1b\\)").unwrap()
+    Regex::new(r"\x1b\](7501;|133;|9;|777;notify;|99;)([^\x07\x1b]*)(?:\x07|\x1b\\)").unwrap()
 });
 static URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^\w./@-])(?:(https?)://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):([0-9]{1,5})(/[A-Za-z0-9_./%+~-]{1,256})?").unwrap()
 });
-const LIMIT: usize = 512 * 1024;
 pub struct Term {
     pub tid: String,
     pub wid: String,
     pub spec: Value,
     pub created: f64,
-    pub buffer: Vec<u8>,
+    pub buffer: OutputBuffer,
+    // The same tab may launch several PTYs, but its output is one append-only
+    // stream. A service restart creates a new stream even for restored tab IDs.
+    output_stream: String,
     pub state: String,
     pub detail: String,
+    source: Source,
+    program: Option<String>,
     pub writer: Option<mpsc::Sender<Vec<u8>>>,
     pub output: broadcast::Sender<Bytes>,
     pub generation: u64,
     pub retries: u32,
     pub encrypted: Option<String>,
+    // Keep the prior run accessible even when a full-screen program clears
+    // the visible buffer or a new checkpoint replaces the encrypted tail.
+    pub restored_output: Option<String>,
     pub dirty: bool,
     cancel: Option<oneshot::Sender<()>>,
     dimensions: (u16, u16),
@@ -38,20 +51,24 @@ pub struct Term {
     tail: String,
 }
 impl Term {
-    pub fn new(wid: &str, spec: Value) -> Self {
+    pub fn new(wid: &str, spec: Value, buffer_limit: usize) -> Self {
         Self {
             tid: id("t"),
             wid: wid.to_owned(),
             spec,
             created: now(),
-            buffer: vec![],
+            buffer: OutputBuffer::new(buffer_limit),
+            output_stream: id("out"),
             state: "paused".into(),
             detail: String::new(),
+            source: Source::Terminal,
+            program: None,
             writer: None,
             output: broadcast::channel(64).0,
             generation: 0,
             retries: 0,
             encrypted: None,
+            restored_output: None,
             dirty: false,
             cancel: None,
             dimensions: (35, 130),
@@ -66,7 +83,20 @@ impl Term {
     pub fn meta(&self) -> Value {
         json!({"id":self.tid,"workspace_id":self.wid,"title":s(&self.spec,"title"),"subtitle":s(&self.spec,"subtitle"),
  "kind":self.spec["kind"],"state":self.state,"state_detail":self.detail,"created_at":self.created,
- "alive":self.alive(),"preview_urls":self.urls,"spec":self.spec,"exitstatus":self.exit})
+ "activity_source":self.source.label(),"program":self.program,
+ "alive":self.alive(),"preview_urls":self.urls,"spec":self.spec,"exitstatus":self.exit,
+ "has_restored_output":self.restored_output.is_some()})
+    }
+    pub fn attach_meta(&self, scrollback: u64) -> Value {
+        let mut info = self.meta();
+        info["output_stream"] = json!(self.output_stream);
+        info["terminal_scrollback"] = json!(scrollback);
+        info["buffer_start"] = json!(self.buffer.start());
+        info["buffer_length"] = json!(self.buffer.len());
+        if self.buffer.start() > 0 {
+            info["replay_modes"] = json!(self.buffer.replay_modes());
+        }
+        info
     }
     pub fn sync_remote(&mut self, app: &App) -> bool {
         let Some(changes) = app.remote.session(&self.tid) else {
@@ -85,13 +115,46 @@ impl Term {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
+        self.reset_activity();
         self.state = "paused".into();
         self.retries = 0;
     }
     pub fn mark_input(&mut self) {
-        self.tail.clear();
+        self.reset_activity();
         self.state = "working".into();
-        self.detail.clear()
+    }
+    fn initial_state(&mut self) {
+        self.reset_activity();
+        if self.spec["kind"] == "codex"
+            && self.spec["thread_empty"] != true
+            && remote::valid_thread(s(&self.spec, "thread_id"))
+        {
+            self.state = "restoring".into();
+            self.detail = "正在恢复 Codex 会话".into();
+        }
+    }
+    pub fn observe_codex(&mut self, activity: CodexActivity) -> bool {
+        if !self.alive() || self.spec["kind"] != "codex" {
+            return false;
+        }
+        let state = match activity {
+            CodexActivity::Working => "working",
+            CodexActivity::Blocked => "blocked",
+            CodexActivity::Idle => "idle",
+            CodexActivity::Done => "done",
+            CodexActivity::Error => "error",
+        };
+        // Keep explicit OSC detail and completion until work starts again.
+        if (self.state == state && self.source != Source::Terminal)
+            || (matches!(self.state.as_str(), "done" | "error") && state == "idle")
+        {
+            return false;
+        }
+        self.state = state.into();
+        self.detail.clear();
+        self.source = Source::Proxy;
+        self.program = Some("codex".into());
+        true
     }
     pub fn resize(&mut self, rows: u64, cols: u64) -> Result<Vec<u8>> {
         ensure!(
@@ -144,6 +207,23 @@ impl Term {
             .env("CMUX_WIN", "1");
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
+        // Never let a service started from another terminal pass that tab's
+        // hook destination to an unrelated PTY.
+        cmd.env_remove("CMUX_WIN_TERMINAL_ID")
+            .env_remove("CMUX_WIN_GENERATION")
+            .env_remove("CMUX_WIN_EXE");
+        if !matches!(s(&spec, "kind"), "ssh" | "codex") && spec["shell_profile"] != "wsl" {
+            cmd.env("CMUX_WIN_TERMINAL_ID", &self.tid)
+                .env("CMUX_WIN_GENERATION", (self.generation + 1).to_string())
+                .env("CMUX_WIN_PORT", app.paths.port.to_string())
+                .env("CMUX_WIN_EXE", env::current_exe()?);
+            if env::var_os("PI_PROGRAM_STATUS").is_none() {
+                cmd.env("PI_PROGRAM_STATUS", "1");
+            }
+        }
+        if matches!(s(&spec, "kind"), "shell" | "custom") && spec["shell_profile"] != "wsl" {
+            cmd.env("CMUX_WIN_TRACK_SHELL", "1").stderr(Stdio::piped());
+        }
         if spec["kind"] == "task" {
             cmd.env("PORT", spec["env_port"].to_string());
         }
@@ -173,9 +253,8 @@ impl Term {
         self.generation += 1;
         self.exit = None;
         self.urls.clear();
-        self.detail.clear();
         self.tail.clear();
-        self.state = "idle".into();
+        self.initial_state();
         let writer = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
                 if stdin.write_all(&frame).await.is_err() {
@@ -184,6 +263,39 @@ impl Term {
             }
         });
         let (app, tid, generation) = (app.clone(), self.tid.clone(), self.generation);
+        if self.state == "restoring" {
+            // Older CLIs may open a picker without sending a resume request.
+            let (app, tid) = (app.clone(), tid.clone());
+            tokio::spawn(async move {
+                sleep(Duration::from_secs(30)).await;
+                let mut book = app.book.lock().await;
+                if let Some(term) = book.terms.get_mut(&tid)
+                    && term.generation == generation
+                    && term.state == "restoring"
+                    && term.observe_codex(CodexActivity::Idle)
+                {
+                    app.emit(json!({"type":"terminal","terminal":term.meta()}));
+                }
+            });
+        }
+        if let Some(mut status) = child.stderr.take() {
+            let (app, tid) = (app.clone(), tid.clone());
+            tokio::spawn(async move {
+                while let Ok(active @ 0..=1) = status.read_u8().await {
+                    let mut book = app.book.lock().await;
+                    let Some(term) = book
+                        .terms
+                        .get_mut(&tid)
+                        .filter(|t| t.alive() && t.generation == generation)
+                    else {
+                        break;
+                    };
+                    if term.observe_shell(active == 1) {
+                        app.emit(json!({"type":"terminal","terminal":term.meta()}));
+                    }
+                }
+            });
+        }
         tokio::spawn(async move {
             let mut child = child;
             tokio::select! {
@@ -204,56 +316,47 @@ impl Term {
         });
         Ok(())
     }
-    fn observe(&mut self, chunk: &[u8]) -> (bool, Vec<(String, String)>) {
-        self.buffer.extend_from_slice(chunk);
-        if self.buffer.len() > LIMIT {
-            self.buffer.drain(..self.buffer.len() - LIMIT);
-        }
+    fn observe(&mut self, chunk: &[u8]) -> (bool, Vec<Value>, bool) {
+        self.buffer.push(chunk);
         self.dirty = true;
         let mut changed = false;
         let mut notices = vec![];
+        let mut agent_status = false;
         self.tail.push_str(&String::from_utf8_lossy(chunk));
         let mut consumed = 0;
         if self.tail.contains('\x1b') {
-            for m in OSC.captures_iter(&self.tail) {
-                consumed = m.get(0).unwrap().end();
+            let tail = std::mem::take(&mut self.tail);
+            for m in OSC.captures_iter(&tail) {
+                let sequence = m.get(0).unwrap();
+                consumed = sequence.end();
                 let text = m[2].trim();
-                match &m[1] {
-                    "7501;state=" => {
-                        let i = text
-                            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                            .unwrap_or(text.len());
-                        if i == 0 {
-                            continue;
+                let notice = match &m[1] {
+                    "7501;" => {
+                        if text == "?" {
+                            self.answer_probe();
+                        } else if sequence.len() <= 4096
+                            && let Some(report) = Report::parse(text)
+                        {
+                            agent_status = true;
+                            changed |= self.apply_report(report, &mut notices);
                         }
-                        let name = if &text[..i] == "clear" {
-                            "idle"
-                        } else {
-                            &text[..i]
-                        };
-                        let detail = text[i..].trim();
-                        if name != self.state || detail != self.detail {
-                            self.state = name.into();
-                            self.detail = detail.into();
-                            changed = true;
-                            if matches!(name, "done" | "blocked") {
-                                notices.push((s(&self.spec, "title").into(), detail.into()));
-                            }
-                        }
+                        continue;
                     }
-                    "777;notify;" => {
-                        if let Some((title, msg)) = text.split_once(';') {
-                            notices.push((title.into(), msg.into()))
+                    "133;" => {
+                        if text.split(';').next() == Some("A") {
+                            changed |= self.observe_shell(false);
                         }
+                        continue;
                     }
-                    "99;" => {
-                        if let Some((_, msg)) = text.split_once(';') {
-                            notices.push(("终端通知".into(), msg.into()))
-                        }
-                    }
-                    _ => notices.push(("终端通知".into(), text.into())),
+                    "777;notify;" => text.split_once(';'),
+                    "99;" => text.split_once(';').map(|(_, msg)| ("终端通知", msg)),
+                    _ => Some(("终端通知", text)),
+                };
+                if let Some((title, message)) = notice {
+                    notices.push(json!({"terminal_id":self.tid, "title":title, "message":message,"state":"notify"}));
                 }
             }
+            self.tail = tail;
         }
         let suffix = &self.tail[self
             .tail
@@ -302,7 +405,7 @@ impl Term {
             self.tail
                 .drain(..self.tail.ceil_char_boundary(self.tail.len() - keep));
         }
-        (changed, notices)
+        (changed, notices, agent_status)
     }
 }
 pub fn frame(data: &[u8]) -> Result<Vec<u8>> {
@@ -327,25 +430,17 @@ async fn pump(app: App, tid: String, generation: u64, mut stream: ChildStdout, c
         else {
             return;
         };
-        let (changed, notes) = term.observe(&buf[..n]);
+        let (changed, notes, agent_status) = term.observe(&buf[..n]);
+        if agent_status && term.spec["kind"] == "codex" {
+            // The proxy sees the frame before the CLI renders it. Its event
+            // may still be queued while this newer OSC report holds the book.
+            app.remote.take_activity(&tid);
+        }
         let _ = term.output.send(Bytes::copy_from_slice(&buf[..n]));
         if changed {
             app.emit(json!({"type":"terminal","terminal":term.meta()}));
         }
-        if !notes.is_empty() {
-            let state = if matches!(term.state.as_str(), "done" | "blocked") {
-                term.state.clone()
-            } else {
-                "notify".into()
-            };
-            for (title, message) in notes {
-                book.notify(
-                    &app,
-                    &json!({"title":title,"message":message,"terminal_id":tid,"state":state}),
-                );
-            }
-            book.save(&app);
-        }
+        book.notify_all(&app, notes);
     }
     let status = child.wait().await.ok().and_then(|v| v.code());
     let mut book = app.book.lock().await;
@@ -360,6 +455,7 @@ async fn pump(app: App, tid: String, generation: u64, mut stream: ChildStdout, c
     app.remote.revoke(&tid);
     t.exit = status;
     t.writer = None;
+    t.reset_activity();
     if start.elapsed().as_secs() >= 60 {
         t.retries = 0
     }
@@ -367,6 +463,7 @@ async fn pump(app: App, tid: String, generation: u64, mut stream: ChildStdout, c
         schedule(&app, t);
     } else {
         t.state = "exited".into();
+        t.detail.clear();
     }
     app.emit(json!({"type":"terminal","terminal":t.meta()}));
     book.save(&app);
@@ -395,6 +492,195 @@ pub fn schedule(app: &App, t: &mut Term) {
 mod tests {
     use super::*;
     #[test]
+    fn only_a_saved_nonempty_codex_thread_starts_restoring() {
+        let id = uuid::Uuid::new_v4().to_string();
+        for (spec, expected) in [
+            (json!({"kind":"codex","thread_id":id}), "restoring"),
+            (
+                json!({"kind":"codex","thread_id":id,"thread_empty":true}),
+                "idle",
+            ),
+            (json!({"kind":"codex"}), "idle"),
+            (json!({"kind":"codex","thread_id":"invalid"}), "idle"),
+            (json!({"kind":"ssh","thread_id":id}), "idle"),
+            (json!({"kind":"shell"}), "idle"),
+        ] {
+            let mut term = Term::new("w", spec, 1024);
+            term.initial_state();
+            assert_eq!(term.state, expected);
+        }
+    }
+    #[test]
+    fn activity_preserves_explicit_details_completion_and_notifications() {
+        let mut term = Term::new(
+            "w",
+            json!({"kind":"codex","thread_id":uuid::Uuid::new_v4().to_string()}),
+            1024,
+        );
+        term.writer = Some(mpsc::channel(1).0);
+        term.initial_state();
+        assert!(term.observe_codex(CodexActivity::Working));
+        assert!(term.detail.is_empty());
+        assert!(term.observe_codex(CodexActivity::Blocked));
+        let approval = b"\x1b]7501;state=approval:app=codex\x07";
+        assert_eq!(term.observe(approval).1.len(), 1);
+        assert!(term.observe(approval).1.is_empty());
+        term.observe(b"\x1b]7501;state=working:app=codex build\x07");
+        assert!(!term.observe_codex(CodexActivity::Working));
+        assert_eq!(term.detail, "build");
+        term.observe(b"\x1b]7501;state=done:app=codex\x07");
+        assert!(!term.observe_codex(CodexActivity::Idle));
+        assert_eq!(term.state, "done");
+        assert!(term.observe_codex(CodexActivity::Working));
+        assert!(term.observe_codex(CodexActivity::Idle));
+        assert_eq!(term.state, "idle");
+        term.stop();
+        assert!(!term.observe_codex(CodexActivity::Working));
+        assert_eq!(term.state, "paused");
+    }
+
+    #[test]
+    fn app_metadata_is_not_a_status_or_notification_message() {
+        let mut t = Term::new("w", json!({"kind":"codex","title":"Codex"}), 1024);
+        t.observe(b"\x1b]7501;state=working:ap");
+        assert!(t.observe(b"p=codex\x1b\\").0);
+        assert_eq!(t.state, "working");
+        assert!(t.detail.is_empty());
+        let (_, notes, _) = t.observe(b"\x1b]7501;state=done:app=codex\x07");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["title"], "Codex");
+        assert_eq!(notes[0]["message"], "");
+        let (_, notes, _) = t.observe(b"\x1b]7501;state=approval:app=codex Check: build\x07");
+        assert_eq!(t.state, "blocked");
+        assert_eq!(t.detail, "Check: build");
+        assert_eq!(notes[0]["message"], t.detail);
+        t.stop();
+        assert!(t.detail.is_empty());
+    }
+
+    #[test]
+    fn probe_is_answered_once_and_only_root_program_reports_drive_the_tab() {
+        let mut term = Term::new("w", json!({"kind":"shell","title":"PowerShell"}), 8192);
+        term.initial_state();
+        let (sender, mut reader) = mpsc::channel(4);
+        term.writer = Some(sender);
+        assert!(term.observe_shell(true));
+        assert_eq!(term.meta()["activity_source"], "process");
+        assert!(!term.observe(b"Worked for 12s - done\x1b]7501;?").0);
+        assert!(reader.try_recv().is_err());
+        assert!(!term.observe(b"\x1b\\\x1b[c").0);
+        assert_eq!(
+            reader.try_recv().unwrap(),
+            frame(b"\x1b]7501;?:states=idle,working,done,blocked,error\x1b\\").unwrap()
+        );
+        assert!(reader.try_recv().is_err());
+
+        assert!(term.observe(b"\x1b]7501;app=kimi-code:state=idle\x07").0);
+        assert!(!term.observe_shell(true));
+        assert_eq!(term.meta()["activity_source"], "program");
+        assert_eq!(term.meta()["program"], "kimi-code");
+        assert!(
+            term.observe(b"\x1b]7501;state=working:app=kimi-code:msg=YnVpbGQ=\x07")
+                .0
+        );
+        for body in [
+            "state=done:id=worker/2",
+            "id=child:state=clear",
+            "state=blocked: id =bad id",
+            "state=done:id=",
+            "state=done:msg=Cg==",
+            "state=error:title=!!!",
+            "app=cli:state=unknown",
+            "state=failed",
+        ] {
+            let (changed, notes, status) = term.observe(format!("\x1b]7501;{body}\x07").as_bytes());
+            assert!(!changed && notes.is_empty() && !status, "{body}");
+        }
+        assert_eq!(term.state, "working");
+        assert!(term.detail.is_empty());
+        let (_, notes, _) = term.observe(b"\x1b]7501;state=blocked:app=kimi-code:kind=permission\x07\x1b]9;hello\x07\x1b]7501;state=done:app=kimi-code\x07");
+        assert_eq!(
+            notes.iter().map(|n| s(n, "state")).collect::<Vec<_>>(),
+            ["blocked", "notify", "done"]
+        );
+        assert_eq!(term.state, "done");
+        assert!(term.observe(b"\x1b]7501;state=clear\x07").0);
+        assert_eq!(term.meta()["activity_source"], "terminal");
+        assert!(term.meta()["program"].is_null());
+    }
+
+    #[test]
+    fn hooks_do_not_duplicate_osc_or_cross_pty_lifetimes() {
+        let mut term = Term::new("w", json!({"kind":"shell"}), 1024);
+        let mut notes = vec![];
+        let hook = |state| json!({"generation":3,"app":"claude-code","state":state});
+        term.generation = 3;
+        assert!(term.hook(&hook("working"), &mut notes).is_err());
+        term.writer = Some(mpsc::channel(1).0);
+        term.initial_state();
+        assert!(term.hook(&hook("working"), &mut notes).unwrap());
+        assert!(term.hook(&hook("blocked"), &mut notes).unwrap());
+        assert!(!term.hook(&hook("blocked"), &mut notes).unwrap());
+        assert!(
+            term.observe(b"\x1b]7501;state=blocked:app=claude-code\x07")
+                .1
+                .is_empty()
+        );
+        assert!(term.hook(&hook("error"), &mut notes).unwrap());
+        assert_eq!(notes.len(), 2);
+        assert_eq!(term.state, "error");
+        assert!(term.observe_shell(false));
+        assert!(term.observe_shell(true));
+        assert_eq!(term.meta()["activity_source"], "process");
+        assert!(term.hook(&hook("idle"), &mut notes).unwrap());
+        assert!(!term.observe_shell(true));
+        assert!(term.hook(&hook("working"), &mut notes).unwrap());
+        assert!(term.observe(b"\x1b]133;A\x07").0);
+        assert_eq!(term.state, "idle");
+        term.stop();
+        term.writer = Some(mpsc::channel(1).0);
+        term.initial_state();
+        assert!(term.hook(&hook("done"), &mut notes).is_err());
+        assert!(term.meta()["program"].is_null());
+        assert_eq!(term.state, "idle");
+    }
+
+    #[test]
+    fn shell_activity_does_not_override_agent_status_or_produce_notifications() {
+        let mut t = Term::new("w", json!({"kind":"shell"}), 1024);
+        t.state = "idle".into();
+        assert!(t.observe_shell(true));
+        assert!(!t.observe_shell(true));
+        assert_eq!(t.meta()["state"], "working");
+        assert!(t.observe_shell(false));
+        assert_eq!(t.meta()["state"], "idle");
+        assert!(t.detail.is_empty());
+        assert!(t.observe_shell(true));
+        for name in ["blocked", "working", "done"] {
+            t.observe(format!("\x1b]7501;state={name} explicit\x07").as_bytes());
+            assert!(!t.observe_shell(false));
+            assert!(!t.observe_shell(true));
+            assert_eq!(t.state, name);
+            assert_eq!(t.detail, "explicit");
+        }
+    }
+
+    #[test]
+    fn explicit_input_and_approval_requests_share_the_waiting_state() {
+        for name in ["waiting", "approval"] {
+            let mut t = Term::new("w", json!({"kind":"shell"}), 1024);
+            let event = format!("\x1b]7501;state={name} confirm\x07");
+            assert_eq!(t.observe(event.as_bytes()).1.len(), 1);
+            assert_eq!(t.state, "blocked");
+            assert_eq!(t.detail, "confirm");
+            assert!(!t.observe_shell(true));
+            assert!(t.observe(event.as_bytes()).1.is_empty());
+            t.mark_input();
+            assert_eq!(t.state, "working");
+        }
+    }
+
+    #[test]
     fn reconnect_needs_a_disconnected_remote_and_a_resumable_thread() {
         assert!(disconnected(&json!({"kind":"ssh"}), Some(255), false));
         assert!(!disconnected(&json!({"kind":"ssh"}), Some(0), false));
@@ -410,7 +696,7 @@ mod tests {
     }
     #[test]
     fn stream_decoder() {
-        let mut t = Term::new("w", json!({"kind":"shell"}));
+        let mut t = Term::new("w", json!({"kind":"shell"}), 1024);
         t.observe(b"dev server: \x1b[36mhttp://local");
         t.observe(b"host:5173/demo\x1b[0m\n[cmux preview] http://localhost:8123/demo?test=1\n");
         assert_eq!(
@@ -418,7 +704,7 @@ mod tests {
             ["http://localhost:5173", "http://localhost:8123/demo"]
         );
         t.observe(b"notlocalhost:3000\nlocalhost:77777\n\x1b]7501;sta");
-        let (_, notes) = t.observe(b"te=blocked Wait\x07\x1b]777;notify;Title;test\x1b\\");
+        let (_, notes, _) = t.observe(b"te=blocked Wait\x07\x1b]777;notify;Title;test\x1b\\");
         assert_eq!(t.state, "blocked");
         assert_eq!(notes.len(), 2);
         assert_eq!(t.urls.len(), 2);

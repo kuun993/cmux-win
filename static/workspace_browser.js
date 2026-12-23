@@ -2,27 +2,28 @@
 // No message listener, script evaluator or connection from the preview page.
 (() => {
   'use strict';
+  const { t: tr } = CmuxRuntime;
   const panel = document.getElementById('browser-panel');
   const get = id => document.getElementById('wb-' + id);
   panel.insertAdjacentHTML('afterbegin', `
     <div class="wb-bar wb-modes">
-      <button id="wb-quick" aria-pressed="true">快速预览</button>
-      <button id="wb-live" aria-pressed="false">自动化 <span id="wb-count"></span></button>
-      <button id="wb-scale">原始大小</button>
-      <button id="wb-expand" title="展开浏览器" aria-label="展开浏览器">⛶</button>
-      <button id="wb-hide" class="icon-tiny" title="收起浏览器，保留页面" aria-label="收起浏览器">${iconSvg('close')}</button>
+      <button id="wb-quick" aria-pressed="true"></button>
+      <button id="wb-live" aria-pressed="false"><span id="wb-live-label"></span> <span id="wb-count"></span></button>
+      <button id="wb-scale"></button>
+      <button id="wb-expand">⛶</button>
+      <button id="wb-hide" class="icon-tiny">${iconSvg('close')}</button>
     </div>
-    <section id="wb-view" aria-label="自动化浏览器">
+    <section id="wb-view">
       <form class="wb-bar" id="wb-form">
-        <select class="browser-url" id="wb-host" aria-label="端口位置"><option value="">本机</option></select>
-        <input id="wb-address" class="browser-url" aria-label="新页面地址" required spellcheck="false"
-               autocomplete="off" placeholder="端口或 http(s) 地址">
-        <button class="btn small primary" id="wb-open">新开</button>
+        <select class="browser-url" id="wb-host"></select>
+        <input id="wb-address" class="browser-url" required spellcheck="false" autocomplete="off">
+        <button class="btn small primary" id="wb-open"></button>
+        <button type="button" class="btn small" id="wb-external" disabled>${iconSvg('external')}<span id="wb-external-label"></span></button>
       </form>
       <div class="wb-bar" id="wb-controls">
-        <select class="browser-url" id="wb-surfaces" aria-label="自动化页面"></select>
-        <button class="btn small" id="wb-take">人工接管</button>
-        <button class="btn small danger-outline" id="wb-stop" title="关闭此页面并释放会话">停止</button>
+        <select class="browser-url" id="wb-surfaces"></select>
+        <button class="btn small" id="wb-take"></button>
+        <button class="btn small danger-outline" id="wb-stop"></button>
       </div>
       <div id="wb-meta">
         <span id="wb-state"></span><span id="wb-url" dir="ltr"></span>
@@ -30,48 +31,104 @@
       <div id="wb-stage">
         <div id="wb-empty">
           ${iconSvg('globe')}
-          <strong>查看自动化页面</strong>
-          <span>输入地址新开页面，或在本机终端执行</span>
+          <strong id="wb-empty-title"></strong>
+          <span id="wb-empty-open"></span>
           <code>cmux browser open localhost:5173</code>
-          <span>页面同步显示在这里，可随时接管和恢复。</span>
+          <span id="wb-empty-guide"></span>
         </div>
-        <img id="wb-screen" alt="自动化页面实时画面" draggable="false" class="hidden">
+        <img id="wb-screen" draggable="false" class="hidden">
       </div>
       <div id="wb-message" role="status"></div>
       <div id="wb-actions"></div>
       <div class="wb-bar hidden" id="wb-inputs">
-        <button id="wb-back" class="btn small" title="后退">←</button>
-        <button id="wb-forward" class="btn small" title="前进">→</button>
-        <button id="wb-reload" class="btn small icon-only" title="刷新">${iconSvg('refresh')}</button>
-        <input id="wb-text" class="browser-url" aria-label="发送文字" maxlength="8192"
-               spellcheck="false" autocomplete="off" placeholder="中文输入后发送">
-        <button id="wb-send" class="btn small">发送</button>
+        <button id="wb-back" class="btn small">←</button>
+        <button id="wb-forward" class="btn small">→</button>
+        <button id="wb-reload" class="btn small icon-only">${iconSvg('refresh')}</button>
+        <input id="wb-text" class="browser-url" maxlength="8192" spellcheck="false" autocomplete="off">
+        <button id="wb-send" class="btn small"></button>
       </div>
       <div id="wb-guide"></div>
     </section>`);
 
   const labels = {
-    open: '打开', goto: '跳转', reload: '刷新', back: '后退', forward: '前进', wait: '等待',
-    snapshot: '快照', screenshot: '截图', url: '读取地址', click: '点击', dblclick: '双击',
-    hover: '悬停', focus: '聚焦', fill: '填写', type: '输入', check: '选中', uncheck: '取消选中',
-    select: '选择', eval: '本机脚本', press: '按键',
+    open: ['打开', 'Open'], goto: ['跳转', 'Navigate'], reload: ['刷新', 'Reload'],
+    back: ['后退', 'Back'], forward: ['前进', 'Forward'], wait: ['等待', 'Wait'],
+    snapshot: ['快照', 'Snapshot'], screenshot: ['截图', 'Screenshot'], url: ['读取地址', 'Read URL'],
+    click: ['点击', 'Click'], dblclick: ['双击', 'Double-click'], hover: ['悬停', 'Hover'],
+    focus: ['聚焦', 'Focus'], fill: ['填写', 'Fill'], type: ['输入', 'Type'],
+    check: ['选中', 'Check'], uncheck: ['取消选中', 'Uncheck'], select: ['选择', 'Select'],
+    eval: ['本机脚本', 'Local script'], press: ['按键', 'Press key'],
   };
-  const sources = { cli: '终端', desktop: '手动新开', task: '任务' };
+  const sources = { cli: ['终端', 'Terminal'], desktop: ['手动新开', 'Manual'], task: ['任务', 'Task'] };
+  const retryFrame = ['画面暂不可用，正在重试', 'Preview unavailable. Retrying…'];
   const screen = get('screen');
   const select = get('surfaces');
   const address = get('address');
+  const external = get('external');
   const host = get('host');
   let current = null;
   let known = new Set();
   let revision = 0;
   let loading = false;
+  let openingExternal = false;
   let switching = false;
   let inputs = Promise.resolve();
   let timer;
   let drawing = false;
   const visible = () => !document.hidden && panel.classList.contains('wb-active') &&
     !panel.classList.contains('hidden');
-  const message = text => { get('message').textContent = text; };
+  let notice = '';
+  function message(text) {
+    notice = text;
+    get('message').textContent = Array.isArray(text) ? tr(...text) : text;
+  }
+
+  function openingFailed(error) {
+    message(['打开失败　' + error.message, 'Could not open the page. ' + error.message]);
+  }
+
+  function resizeLabels() {
+    get('scale').textContent = panel.classList.contains('wb-native')
+      ? tr('适应窗口', 'Fit to window') : tr('原始大小', 'Actual size');
+    get('expand').title = get('expand').ariaLabel = panel.classList.contains('wb-wide')
+      ? tr('还原浏览器', 'Restore browser') : tr('展开浏览器', 'Expand browser');
+  }
+
+  function renderLanguage() {
+    get('quick').textContent = tr('快速预览', 'Quick preview');
+    get('live-label').textContent = tr('自动化', 'Automation');
+    resizeLabels();
+    get('hide').title = tr('收起浏览器，保留页面', 'Hide browser and keep pages open');
+    get('hide').ariaLabel = tr('收起浏览器', 'Hide browser');
+    get('view').ariaLabel = tr('自动化浏览器', 'Automation browser');
+    host.ariaLabel = tr('端口位置', 'Port location');
+    address.ariaLabel = tr('新页面地址', 'New page address');
+    address.placeholder = tr('端口或网址', 'Port or URL');
+    get('open').textContent = tr('新开', 'Open');
+    get('open').title = tr('新开页面', 'Open a new page');
+    external.ariaLabel = tr('在本机浏览器打开', 'Open in local browser');
+    get('external-label').textContent = tr('本机打开', 'Open locally');
+    select.ariaLabel = tr('自动化页面', 'Automation page');
+    get('stop').title = tr('关闭此页面并释放会话', 'Close this page and end the session');
+    get('stop').textContent = tr('停止', 'Stop');
+    get('empty-title').textContent = tr('查看自动化页面', 'View an automation page');
+    get('empty-open').textContent = tr('输入地址新开页面，或在本机终端执行',
+      'Enter an address to open a page or run this command in a local terminal');
+    get('empty-guide').textContent = tr('页面同步显示在这里，可随时接管和恢复。',
+      'Watch the page live here. Take over or resume automation at any time.');
+    screen.alt = tr('自动化页面实时画面', 'Live view of the automation page');
+    for (const action of ['back', 'forward', 'reload']) {
+      get(action).title = get(action).ariaLabel = tr(...labels[action]);
+    }
+    get('text').ariaLabel = tr('发送文字', 'Send text');
+    get('text').placeholder = tr('中文输入后发送', 'Type text to send');
+    get('send').textContent = tr('发送', 'Send');
+    refreshProfiles();
+    renderSurfaces();
+    renderControls(current);
+    updateExternal();
+    message(notice);
+  }
 
   async function request(action, fields = {}) {
     const res = await fetch('/api/browser/view', {
@@ -84,20 +141,30 @@
     return data;
   }
 
+  function renderControls(row) {
+    const manual = !!row?.paused;
+    get('take').textContent = manual ? tr('恢复自动化', 'Resume automation') : tr('人工接管', 'Take over');
+    get('state').textContent = !row ? '' : manual ? tr('已接管', 'Manual')
+      : row.busy ? tr('执行中', 'Running') : tr('自动化', 'Automation');
+    get('actions').textContent = row ? tr('最近操作　', 'Recent actions · ') +
+      row.actions.map(a => Array.isArray(labels[a]) ? tr(...labels[a]) : a).join(' › ') : '';
+    get('guide').textContent = !row ? '' : manual
+      ? tr('点击画面后可打字、粘贴和滚动。恢复后终端可继续操作。',
+        'Click the page to type, paste or scroll. Resume automation to return control to the terminal.')
+      : tr('接管会拦截后续命令。停止将关闭当前页面。',
+        'Taking over blocks new commands. Stopping closes the current page.');
+  }
+
   function update(row) {
     const manual = !!row?.paused;
     current = row;
+    updateExternal();
+    renderControls(row);
     get('controls').classList.toggle('hidden', !row);
     get('inputs').classList.toggle('hidden', !manual);
     get('empty').classList.toggle('hidden', !!row);
-    get('take').textContent = manual ? '恢复自动化' : '人工接管';
     get('take').disabled = switching;
-    get('state').textContent = manual ? '已接管' : row ? (row.busy ? '执行中' : '自动化') : '';
     get('url').textContent = get('url').title = row?.url || '';
-    get('actions').textContent = row ? '最近操作　' + row.actions.map(a => labels[a]).join(' › ') : '';
-    get('guide').textContent = !row ? '' : manual
-      ? '点击画面后可打字、粘贴和滚动。恢复后终端可继续操作。'
-      : '接管会拦截后续命令。停止将关闭当前页面。';
     get('view').classList.toggle('wb-manual', manual);
     screen.tabIndex = manual ? 0 : -1;
     if (!manual) get('text').value = '';
@@ -127,12 +194,12 @@
     try {
       const { jpeg, ...row } = await request('frame', { surface: current.surface });
       if (version !== revision || !visible()) return;
-      if (get('message').textContent === '画面暂不可用，正在重试') message('');
+      if (notice === retryFrame) message('');
       update(row);
       screen.src = 'data:image/jpeg;base64,' + jpeg;
       screen.classList.remove('hidden');
     } catch (e) {
-      if (version === revision) message('画面暂不可用，正在重试');
+      if (version === revision) message(retryFrame);
     } finally {
       drawing = false;
       if (visible() && current) schedule(version !== revision ? 0 : current.paused ? 220 : 400);
@@ -141,6 +208,9 @@
 
   function mode(live) {
     panel.classList.toggle('wb-active', live);
+    // Both modes edit the same target. Existing pages retain their own URL.
+    if (live) get('form').prepend(host);
+    else els.browserUrl.before(host);
     get('live').setAttribute('aria-pressed', String(live));
     get('quick').setAttribute('aria-pressed', String(!live));
     if (panel.classList.contains('hidden')) toggleBrowser(true);
@@ -148,15 +218,10 @@
   }
 
   let rows = [];
-  async function refresh(target, wait = false) {
-    const previous = known;
-    const result = await request('list', wait ? { known: [...known] } : {});
-    if (wait && previous !== known) return;
-    rows = result.surfaces;
-    get('count').textContent = rows.length || '';
+  function renderSurfaces() {
     const names = rows.map(row => {
       const label = row.profile_id ? (profileById(row.profile_id)?.name || row.profile_id)
-        : sources[row.source];
+        : Array.isArray(sources[row.source]) ? tr(...sources[row.source]) : row.source;
       return [row.surface, label + ' · ' + row.surface];
     });
     if (JSON.stringify(names) !== select.dataset.names) {
@@ -164,12 +229,21 @@
       select.replaceChildren(...names.map(([id, label]) => new Option(label, id)));
       select.value = current?.surface || '';
     }
+  }
+
+  async function refresh(target, wait = false) {
+    const previous = known;
+    const result = await request('list', wait ? { known: [...known] } : {});
+    if (wait && previous !== known) return;
+    rows = result.surfaces;
+    get('count').textContent = rows.length || '';
+    renderSurfaces();
     const incoming = rows.filter(row => row.source !== 'desktop' && !known.has(row.surface)).pop();
     known = new Set(rows.map(row => row.surface));
     const active = rows.find(row => row.surface === current?.surface);
     if (target) {
       const row = rows.find(item => item.surface === target);
-      if (!row) throw new Error('该自动化页面已关闭，请重新打开');
+      if (!row) throw new Error(tr('该自动化页面已关闭，请重新打开', 'This automation page has closed. Please reopen it.'));
       choose(row);
     } else if (incoming && !active?.paused && !loading && !switching) {
       choose(incoming);
@@ -182,13 +256,26 @@
     refreshProfiles();
   }
 
+  let sourceTerminal;
+  let sourceProfile;
   function refreshProfiles() {
-    const profiles = statusInfo.profiles || [];
-    if (host.dataset.names !== JSON.stringify(profiles.map(p => [p.id, p.name]))) {
-      const selected = host.value;
-      host.dataset.names = JSON.stringify(profiles.map(p => [p.id, p.name]));
-      host.replaceChildren(new Option('本机', ''), ...profiles.map(p => new Option(p.name, p.id)));
-      if (profiles.some(p => p.id === selected)) host.value = selected;
+    const term = state.terminals[focusedTerminalId];
+    const profile = terminalBrowserProfile(term) || '';
+    const changed = sourceTerminal !== term?.id || sourceProfile !== profile;
+    const selected = changed ? profile : host.value;
+    sourceTerminal = term?.id;
+    sourceProfile = profile;
+    const profiles = (statusInfo.profiles || []).filter(p => p.remote_host || p.ssh_target);
+    const names = JSON.stringify([document.documentElement.lang, profiles.map(p => [p.id, p.name])]);
+    if (changed || host.dataset.names !== names) {
+      host.dataset.names = names;
+      host.replaceChildren(new Option(tr('本机', 'Local'), ''), ...profiles.map(p => new Option(p.name, p.id)));
+      // Never silently visit Windows localhost while a profile is still
+      // loading or after a previously selected server has been removed.
+      if (selected && !profiles.some(p => p.id === selected)) {
+        host.add(new Option(tr('服务器不可用', 'Server unavailable'), selected));
+      }
+      host.value = selected;
     }
   }
 
@@ -200,31 +287,38 @@
         delay = 100;
       }
     } catch (e) {
-      if (visible()) message('浏览器服务未连接');
+      if (visible()) message(['浏览器服务未连接', 'Browser service disconnected']);
     } finally {
       setTimeout(watch, delay);
     }
   }
 
-  async function resolveUrl(raw, profile_id) {
-    let value = raw.trim();
-    if (/^\d+$/.test(value)) value = 'localhost:' + value;
-    if (!/^\w+:\/\//i.test(value)) value = 'http://' + value;
-    const url = new URL(value);
-    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port === '0') {
-      throw new Error('请使用不含账号密码的 HTTP(S) 地址');
-    }
-    if (profile_id) {
-      if (!['localhost', '127.0.0.1', '[::1]', '0.0.0.0'].includes(url.hostname)) {
-        throw new Error('远端预览仅支持 localhost 或端口号');
-      }
-      const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
-      const result = await api('/api/port-forward', { method: 'POST', body: { profile_id, port } });
-      url.hostname = '127.0.0.1';
-      url.port = String(result.local_port);
-    }
-    return url.href;
+  function updateExternal() {
+    const typed = address.value.trim();
+    external.disabled = openingExternal || (!typed && !current?.url);
+    external.title = typed ? tr('用本机默认浏览器打开输入的地址', 'Open this address in your default browser')
+      : current ? tr('用本机默认浏览器打开当前页面，不共享自动化登录状态',
+        'Open this page in your default browser without sharing the automation session')
+        : tr('输入地址或选择自动化页面', 'Enter an address or select an automation page');
   }
+
+  address.oninput = updateExternal;
+  external.onclick = async () => {
+    const typed = address.value.trim();
+    if (openingExternal || (!typed && !current?.url)) return;
+    openingExternal = true;
+    updateExternal();
+    message('');
+    try {
+      const url = typed ? await resolveBrowserUrl(browserAddress(typed), host.value) : current.url;
+      await openExternalPage(url);
+    } catch (e) {
+      message(['本机打开失败　' + e.message, 'Could not open locally. ' + e.message]);
+    } finally {
+      openingExternal = false;
+      updateExternal();
+    }
+  };
 
   async function open({ url, profile_id, surface, workspace_id, task_id } = {}) {
     mode(true);
@@ -233,17 +327,17 @@
       if (!current) address.focus();
       return current;
     }
-    if (loading) throw new Error('请等待新页面打开');
+    if (loading) throw new Error(tr('请等待新页面打开', 'Please wait for the new page to open.'));
     loading = get('open').disabled = true;
-    message('正在打开页面…');
+    message(['正在打开页面…', 'Opening page…']);
     try {
       const result = await request('open', {
-        url: await resolveUrl(url, profile_id), profile_id, workspace_id, task_id,
+        url: await resolveBrowserUrl(browserAddress(url), profile_id), profile_id, workspace_id, task_id,
       });
       await refresh(result.surface);
       return result;
     } catch (e) {
-      message('打开失败　' + e.message);
+      openingFailed(e);
       throw e;
     } finally {
       loading = get('open').disabled = false;
@@ -251,23 +345,28 @@
   }
 
   host.onfocus = refreshProfiles;
-  get('form').onsubmit = e => {
+  get('form').onsubmit = async e => {
     e.preventDefault();
-    open({ url: address.value, profile_id: host.value || undefined }).catch(() => {});
+    const url = address.value, profile = host.value;
+    try {
+      await open({ url, profile_id: profile || undefined });
+      // Follow the current surface after redirects or tab changes. Don't
+      // discard an address typed while the previous page was opening.
+      if (address.value === url && profile === host.value) address.value = '';
+      updateExternal();
+    } catch (e) { openingFailed(e); }
   };
   get('quick').onclick = () => mode(false);
   get('live').onclick = () => open().catch(e => message(e.message));
   get('hide').onclick = () => toggleBrowser(false);
   get('scale').onclick = () => {
-    const full = panel.classList.toggle('wb-native');
-    get('scale').textContent = full ? '适应窗口' : '原始大小';
+    panel.classList.toggle('wb-native');
+    resizeLabels();
     get('stage').scrollTo(0, 0);
   };
   get('expand').onclick = () => {
-    const full = panel.classList.toggle('wb-wide');
-    const label = full ? '还原浏览器' : '展开浏览器';
-    get('expand').title = label;
-    get('expand').setAttribute('aria-label', label);
+    panel.classList.toggle('wb-wide');
+    resizeLabels();
   };
   select.onchange = () => choose(rows.find(row => row.surface === select.value));
   get('stop').onclick = async () => {
@@ -351,7 +450,10 @@
 
   new MutationObserver(() => schedule(0)).observe(panel, { attributes: true, attributeFilter: ['class'] });
   document.addEventListener('visibilitychange', () => schedule(0));
-  window.workspaceBrowser = { open, verify: surface => request('verify', { surface }) };
+  window.workspaceBrowser = { open, refreshProfiles, verify: surface => request('verify', { surface }) };
+  els.browserUrl.before(host);
+  window.addEventListener('cmux-language-change', renderLanguage);
+  renderLanguage();
   update(null);
   watch();
 })();

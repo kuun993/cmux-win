@@ -1,7 +1,14 @@
-import type {Layout, Workspace, Snapshot} from './protocol.ts';
+import type {Layout, Workspace, Snapshot, TerminalInfo} from './protocol.ts';
 
 type Pane = Extract<Layout, {type: 'leaf'}>;
-const priority = ['failed', 'reconnecting', 'blocked', 'paused', 'working', 'done', 'idle', 'exited'];
+const priority = ['failed', 'reconnecting', 'blocked', 'error', 'restoring', 'paused', 'working', 'done', 'process', 'ready', 'idle', 'exited'];
+
+// A background dev server must not mask an agent's completed turn in a split.
+export function displayState(term?: TerminalInfo) {
+  if (term?.state === 'working' && term.activity_source === 'process') return 'process';
+  if (term?.state === 'idle' && (term.activity_source === 'program' || term.activity_source === 'proxy')) return 'ready';
+  return term?.state ?? 'idle';
+}
 
 export function iterLeaves(root?: Layout | null): Pane[] {
   if (!root) return [];
@@ -29,6 +36,6 @@ export function allWorkspaceTerminals(ws: Workspace | null) {
 
 export function summarize(ws: Workspace, terminals: Snapshot['terminals']) {
   const ids = allWorkspaceTerminals(ws);
-  const states = new Set(ids.map(id => terminals[id]?.state ?? 'idle'));
+  const states = new Set(ids.map(id => displayState(terminals[id])));
   return {count: ids.length, state: priority.find(item => states.has(item)) ?? 'idle'};
 }

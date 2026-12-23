@@ -12,7 +12,7 @@
     toggle_maximize: () => call('toggle_maximize'),
     choose_directory: () => call('choose_directory'),
     open_external: url => call('open_external', {url}),
-    to_tray: () => call('to_tray'),
+    to_tray: () => call('to_tray', document.documentElement.lang === 'en' ? {english: true} : {}),
     hotkey: enabled => call('hotkey', {enabled}),
     notify: (title, message) => call('notify', {title, message}),
     close: () => call('close'),
@@ -22,8 +22,6 @@
   // app.js otherwise requests a second, browser-level notification channel.
   Object.defineProperty(window, 'Notification', {value: undefined});
   document.addEventListener('DOMContentLoaded', () => {
-    // The system frame owns the caption buttons and native snap behavior.
-    document.getElementById('win-controls')?.remove();
     const root = document.documentElement;
     const syncTheme = () => {
       const theme = root.dataset.theme === 'light' ? 'light' : 'dark';
@@ -33,11 +31,12 @@
     new MutationObserver(syncTheme).observe(root, {attributeFilter: ['data-theme']});
   }, {once: true});
   document.addEventListener('mousedown', event => {
-    if (event.isTrusted && event.button === 0 && event.detail === 1 &&
-        event.target.closest('.cmux-drag-region') &&
-        !event.target.closest('button, a, input, select, textarea')) {
-      call('drag').catch(() => {});
-    }
+    if (!event.isTrusted || event.button !== 0 ||
+        !event.target.closest('.cmux-drag-region') ||
+        event.target.closest('button, a, input, select, textarea, label, [contenteditable]')) return;
+    // Windows can consume mouseup during a native drag, before a DOM dblclick fires.
+    if (event.detail === 1) call('drag').catch(() => {});
+    if (event.detail === 2) document.getElementById('win-max')?.click();
   });
 
   if (smoke) window.addEventListener('load', async () => {
@@ -46,8 +45,12 @@
       await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
       const project = document.querySelector('#first-run [data-tool="project"]');
       const frame = document.getElementById('browser-frame');
+      const controlsReady = ['win-min', 'win-max', 'win-close'].every(id => {
+        const button = document.querySelector('#topbar #win-controls #' + id);
+        return button?.offsetWidth && button.offsetHeight;
+      });
       if (!window.studio || !project?.offsetWidth || !project.offsetHeight ||
-          document.getElementById('win-controls') ||
+          !controlsReady ||
           !frame?.hasAttribute('sandbox') || frame.sandbox.contains('allow-same-origin') ||
           typeof window.cmuxDesktop.api.choose_directory !== 'function' ||
           typeof (await api.is_maximized()).maximized !== 'boolean') {
@@ -59,6 +62,19 @@
       const grid = await api.render({kind: 'layout', id: 0, layout});
       if (!(grid.cols > 1 && grid.rows > 1)) throw new Error('Invalid native terminal dimensions');
       await api.render({kind: 'output', id: 0, data: 'Windows Terminal · 中文 \x1b[32mOK\x1b[0m'});
+      if (!grid.nativeViewport) throw new Error('Native scrolling unavailable');
+      await api.render({kind: 'viewport', id: 0, offset: 0, caret: [1, 0]});
+      await api.render({kind: 'viewport', id: 0, offset: 1, caret: null});
+      if (!grid.selectionOverlay ||
+          !await api.render({kind: 'selection', id: 0, rects: [[0, 0, 2, 1]]}) ||
+          !await api.render({kind: 'selection', id: 0, rects: []})) {
+        throw new Error('Native terminal selection unavailable');
+      }
+      if (!grid.preeditClip ||
+          await api.render({kind: 'preedit', id: 0, rect: [8, 4, 36, 18]}) !== true ||
+          await api.render({kind: 'preedit', id: 0, rect: null}) !== true) {
+        throw new Error('Native terminal IME clipping unavailable');
+      }
       await api.render({kind: 'hide', id: 0});
       await api.render({kind: 'close', id: 0});
       await call('smoke');

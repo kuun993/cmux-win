@@ -21,9 +21,11 @@
   padding: 7px 9px;
   background: var(--panel);
 }
-.wb-bar select { font-family: inherit; }
+.wb-bar select, #wb-host { font-family: inherit; }
 .wb-bar .browser-url { flex: 1 1 95px; }
-#wb-host { flex: 0 1 84px; }
+#wb-host { flex: 0 1 104px; min-width: 68px; text-overflow: ellipsis; }
+#wb-form:lang(en) #wb-host { flex-basis: 90px; }
+#wb-form:lang(en) .btn { padding-inline: 6px; }
 .wb-modes {
   border-bottom: 1px solid var(--border);
   background: var(--panel-2);

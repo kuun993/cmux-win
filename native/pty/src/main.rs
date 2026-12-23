@@ -98,8 +98,9 @@ fn run() -> Result<u32> {
         "invalid launch"
     );
     #[cfg(windows)]
-    windows::supervise(_parent_pid)?;
+    let job = windows::supervise(_parent_pid)?;
 
+    let track_shell = std::env::var_os("CMUX_WIN_TRACK_SHELL").is_some();
     let mut command = CommandBuilder::new(&argv[0]);
     command.args(&argv[1..]);
     command.cwd(cwd);
@@ -107,7 +108,9 @@ fn run() -> Result<u32> {
     // of merging in machine and user registry values on Windows.
     command.env_clear();
     for (key, value) in std::env::vars_os() {
-        command.env(key, value);
+        if key != "CMUX_WIN_TRACK_SHELL" {
+            command.env(key, value);
+        }
     }
 
     let pair = native_pty_system().openpty(size(rows, cols)?)?;
@@ -129,10 +132,27 @@ fn run() -> Result<u32> {
         Ok(())
     });
 
+    // Count the helper and any ConPTY infrastructure before starting the shell.
+    #[cfg(windows)]
+    let baseline = windows::active_count(job).map(|n| n + 1);
     let mut child = pair.slave.spawn_command(command)?;
     drop(pair.slave);
     let pid = child.process_id().unwrap_or_default();
     let master = Arc::new(Mutex::new(Some(pair.master)));
+    if track_shell && pid != 0 {
+        #[cfg(windows)]
+        if let Some(baseline) = baseline {
+            watch_shell(move || windows::active_count(job).map(|count| count > baseline));
+        }
+        #[cfg(unix)]
+        {
+            let pty = Arc::clone(&master);
+            watch_shell(move || {
+                let foreground = pty.lock().ok()?.as_ref()?.process_group_leader()?;
+                Some(foreground as u32 != pid)
+            });
+        }
+    }
     let resize = Arc::clone(&master);
     let mut killer = child.clone_killer();
     thread::spawn(move || {
@@ -156,6 +176,28 @@ fn run() -> Result<u32> {
     drop(master.lock().unwrap().take());
     let _ = output.join();
     Ok(status.exit_code())
+}
+
+// stderr belongs to the helper. The shell's stderr travels through the PTY.
+// Debounce short-lived prompt helpers and report only edges to the service.
+fn watch_shell(sample: impl Fn() -> Option<bool> + Send + 'static) {
+    let _ = thread::Builder::new()
+        .name("shell-activity".into())
+        .spawn(move || {
+            let mut reported = false;
+            let mut previous = None;
+            loop {
+                thread::sleep(std::time::Duration::from_millis(250));
+                let active = sample();
+                if active == Some(!reported) && previous == active {
+                    reported = !reported;
+                    if io::stderr().write_all(&[u8::from(reported)]).is_err() {
+                        break;
+                    }
+                }
+                previous = active;
+            }
+        });
 }
 
 fn main() {

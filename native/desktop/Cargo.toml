@@ -13,7 +13,7 @@ url = "2"
 [target.'cfg(windows)'.dependencies]
 libloading = "0.9"
 sha2 = "0.11"
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Diagnostics_Debug"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }
 rfd = { version = "0.18", default-features = false }
 tauri = { version = "2.13", default-features = false, features = ["wry", "dynamic-acl", "common-controls-v6", "tray-icon", "custom-protocol"] }
 tauri-plugin-global-shortcut = "2.4"

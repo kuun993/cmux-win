@@ -3,7 +3,7 @@ use super::*;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 const REPO: &str = "kuun993/cmux-win";
-fn version(raw: &str) -> Result<[u16; 3]> {
+pub(super) fn version(raw: &str) -> Result<[u16; 3]> {
     let mut fields = raw.split('.');
     let mut result = [0; 3];
     for item in &mut result {
