@@ -7,6 +7,8 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
+import xterm from '@xterm/xterm';
+import { UnicodeGraphemesAddon } from '@xterm/addon-unicode-graphemes';
 
 const win = process.platform === 'win32';
 test('real terminal reports shell-expanded values and keeps tabs and splits isolated', async (t) => {
@@ -143,6 +145,54 @@ test('terminal websocket reads initial metadata, applies sizes, supports binary 
   }
   ws.close();
 });
+// This also runs in the Windows PTY job. Wait for xterm to parse the first
+// prompt before allowing the child to redraw, so ConPTY cannot skip that frame.
+test('real PTY redraws a fixed-width prompt in xterm without stale input or status rows', async t => {
+  const {api, url, data} = await start(t);
+  writeFileSync(join(data, 'redraw.cjs'), String.raw`
+    const out = process.stdout;
+    const border = '-'.repeat(out.columns - 1);
+    const prompt = [border, '> input', border, 'Never Ask'].join('\r\n');
+    process.stdin.setRawMode(true);
+    process.stdin.on('data', key => {
+      if (key.toString() !== 'g') return;
+      out.write('\x1b[?2026h\x1b[4A\r' +
+        ['Ran a command','Result','Ready',...prompt.split('\r\n')]
+          .map(line => '\x1b[2K'+line).join('\r\n') + '\x1b[?2026l');
+    });
+    out.write('history\r\n'.repeat(60)+'Working\r\n'+prompt);
+  `);
+  const {terminal} = await api('workspaces', {kind:'shell', local_cwd:data});
+  const ws = new WebSocket(url.replace('http','ws') + '/ws/terminal/' + terminal.id);
+  ws.binaryType = 'arraybuffer';
+  const screen = new xterm.Terminal({allowProposedApi:true, rows:35, cols:130});
+  screen.loadAddon(new UnicodeGraphemesAddon());
+  t.after(() => { ws.close(); screen.dispose(); });
+  let ready = false;
+  ws.onmessage = event => {
+    if (typeof event.data !== 'string') return screen.write(new Uint8Array(event.data));
+    const info = JSON.parse(event.data).terminal;
+    if (info.pty_backend === 'conpty') screen.options.windowsPty = {backend:'conpty'};
+    ready = true;
+  };
+  const lines = () => {
+    const buffer = screen.buffer.active;
+    return Array.from({length:buffer.length}, (_, i) => buffer.getLine(i)!.translateToString(true));
+  };
+  await waitFor(() => ready);
+  assert.equal(screen.options.windowsPty?.backend, win ? 'conpty' : undefined);
+  ws.send(JSON.stringify({type:'input', data:'node redraw.cjs\r'}));
+  await waitFor(() => lines().includes('Never Ask'));
+  assert.ok(lines().includes('Working'));
+  ws.send(JSON.stringify({type:'input', data:'g'}));
+  await waitFor(() => lines().includes('Ready') && lines().lastIndexOf('Never Ask') > lines().indexOf('Ready'));
+  const visible = lines().filter(line => line && !line.startsWith('-'));
+  assert.deepEqual(visible.slice(-5), ['Ran a command','Result','Ready','> input','Never Ask']);
+  assert.equal(visible.filter(line => line === '> input').length, 1);
+  assert.equal(visible.filter(line => line === 'Never Ask').length, 1);
+  assert.ok(!visible.includes('Working'));
+});
+
 test('command recovery never executes on startup, even from the backup', async (t) => {
   const { api, data, stop, launch } = await start(t);
   const marker = join(data, 'once.txt');

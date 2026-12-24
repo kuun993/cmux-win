@@ -14,12 +14,21 @@ Open a folder from Explorer, choose a WSL distribution, connect to an SSH host o
 
 To switch to English, click the gear icon in the lower-left corner, find **Language**, select **English** and click **Save settings**. The language setting applies only to this client. Switching languages keeps terminals running and preserves commands, names and user content. Terminal output and some service messages stay in their original language.
 
+### Reading terminal history
+
+Open **Settings → Terminal renderer** to choose xterm.js (the default) or Windows Terminal. The choice applies to local, SSH, Jupyter and remote Codex tabs. Switching renderers reconnects the view to the running shell.
+
+- Scroll up to read earlier output. If a program captures the mouse in the normal buffer, hold `Shift` and scroll up, then release `Shift` to continue reading. On the alternate screen, the program controls scrolling.
+- In xterm.js, resizing a pane or switching workspaces tries to keep the same text at the top, even when long lines wrap differently.
+- If Windows Terminal and xterm.js report different history lengths, xterm.js displays the history and selection together until you return to the bottom.
+- The workbench suppresses the browser's default right-click menu. Select text and press `Ctrl+C` to copy. Use `Ctrl+Shift+V` to paste in local or remote terminals.
+
 ## Runtime
 
 | Component | Implementation | Compatibility |
 |---|---|---|
 | Desktop | Tauri 2 with native frame, notifications, tray and global shortcut | Edge opens the workspace if the desktop host is unavailable. Set `CMUX_WIN_WINDOW=edge` to select Edge directly |
-| Terminal | Rust ConPTY helper for local processes, WebSockets for Jupyter and xterm.js for rendering | Build `native/pty` with the service when running from source |
+| Terminal | Rust ConPTY helper for local processes, WebSockets for Jupyter, xterm.js and an optional [Windows Terminal renderer](native/desktop/README.md) | Build `native/pty` with the service when running from source |
 | UI | TypeScript workspace layout, transport, onboarding and diagnostics. React task panel | File, browser and some workspace controls still use JavaScript |
 | Service | Rust CLI, HTTP and WebSocket APIs, SSH forwarding, Jupyter connections and Codex proxy | Existing profiles, layouts and CLI entry points remain available |
 | Worker | TypeScript handles tasks, file operations and browser automation on demand | The Windows package bundles Node.js 24 and `playwright-core` |
@@ -111,7 +120,17 @@ Copy `config.example.json` to `config.json` (ignored by git) and edit:
 
 In **Settings**, expand **Other settings** for session recovery and uploads, or **Advanced settings** for history, caching and network settings. For local port changes, choose **Save and restart**. The workbench waits for the new service to respond before reloading. If you change the workbench HTTP port, reopen cmux-win.
 
-Scrollback and buffer limits take effect on save. Lowering either limit can permanently discard older output. By default the client keeps two recent background views with their scroll positions and selections. This local preference allows 0, 1, 2 or 4 views. Other tabs rebuild off screen and appear once their buffered output is ready. You can still scroll up through retained history. Long lines and control sequences can reduce the number of lines available. When scrolling beyond Windows Terminal's native history, xterm.js displays older lines until you scroll back into range. The separate `restore_history` option controls recovery after a service restart.
+### How much history is available?
+
+In **Settings → Advanced settings**, adjust these limits as needed. Changes apply immediately. Raising a limit cannot recover discarded output.
+
+| Setting | What it controls |
+|---|---|
+| Terminal scrollback | How many lines you can scroll back in each open terminal. The default is 50,000 lines. |
+| Output buffer | How much output the service can replay when it rebuilds a tab. Long lines and control sequences consume more of the 16 MiB default per tab. |
+| Background views | How many inactive views keep their screen, selection and scroll position in memory. Choose 0, 1, 2 (default) or 4. |
+
+When rebuilding a view, xterm.js uses the original window sizes for cursor movements and erases. The service keeps up to 32 recent size changes associated with output in memory. Earlier output may look different after replay. After a service restart, only the separate `restore_history` setting controls saved terminal output.
 
 ## Jupyter terminals
 
@@ -240,6 +259,7 @@ cmux-win cli close <workspace_id>
 | `Ctrl+C` | Copy selected terminal text to the local clipboard. With no selection, send the interrupt key. |
 | `Ctrl+V` | Paste text in local shells, custom commands and local tasks. SSH, Jupyter and remote Codex tabs forward the key to the program. |
 | `Ctrl+Shift+V` | Paste clipboard text in local and remote terminals. |
+| `Shift` + wheel up | Start reading local history when a program tracks the mouse in the normal buffer. |
 | `Shift` + drag | Select text when a terminal application handles the mouse. |
 | `Shift+Enter` | Send Alt+Enter (ESC followed by CR) to insert a newline in programs that support it. Choose Ctrl+Enter or Alt+Enter in Settings, or let the terminal program handle the key. |
 | `Ctrl+Shift+T` | New remote Codex workspace |

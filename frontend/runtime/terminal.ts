@@ -1,6 +1,6 @@
 import {NativeLayer} from './native-renderer.ts';
 import {CodexColors} from './codex-colors.ts';
-import {Unicode11Addon} from '@xterm/addon-unicode11';
+import {UnicodeGraphemesAddon} from '@xterm/addon-unicode-graphemes';
 import {parseInit, type TerminalInfo} from './protocol.ts';
 import {Channel} from './socket.ts';
 import type {ITheme, Terminal as XTerm} from '@xterm/xterm';
@@ -34,8 +34,38 @@ function isNewline(event: KeyboardEvent) {
 
 interface ReadingPosition {
   fontSize: number;
+  cols: number;
+  rows: number;
   // null follows live output, including output produced while this view is closed.
   line: number | null;
+}
+
+type ReplaySize = [offset: number, cols: number, rows: number];
+type OutputFrame = {bytes: Uint8Array; reveal?: boolean; size?: ReplaySize; reset?: boolean};
+
+// Cancel any incomplete VT sequence, then reset the parser and show the cursor.
+// Keep this in xterm's byte queue after the last old write, even for split UTF-8.
+const resetXterm = new TextEncoder().encode('\x18\x1bc\x1b[?25h');
+
+function replayPrefix(init: TerminalInfo) {
+  const enabled = [1, 47, 1047, 1049, 9, 1000, 1002, 1003, 1006, 1016, 2004];
+  const on = Array.isArray(init.replay_modes) ? init.replay_modes.filter(m => enabled.includes(m)) : [];
+  const off = Array.isArray(init.replay_modes_off) ? init.replay_modes_off.filter(m => m === 7 || m === 25) : [];
+  return (on.length ? '\x1b[?' + on.join(';') + 'h' : '') + (off.length ? '\x1b[?' + off.join(';') + 'l' : '');
+}
+
+// Optional socket metadata. Keep older services working and never allocate
+// an unbounded grid or reflow a long transcript for an invalid size list.
+function replaySizes(sizes: TerminalInfo['replay_sizes'], start: number, end: number): ReplaySize[] {
+  if (!Array.isArray(sizes) || sizes.length > 32) return [];
+  let previous = start - 1;
+  for (const size of sizes) {
+    if (!Array.isArray(size) || size.length !== 3 || !size.every(Number.isSafeInteger)) return [];
+    const [offset, cols, rows] = size;
+    if (offset <= previous || offset >= end || cols < 2 || cols > 512 || rows < 1 || rows > 256) return [];
+    previous = offset;
+  }
+  return sizes;
 }
 
 export class TerminalView {
@@ -44,8 +74,11 @@ export class TerminalView {
   private readonly fitAddon: Fit;
   private readonly channel: Channel;
   private lastSize = '';
-  private output: {bytes: Uint8Array; reveal: boolean}[] = [];
-  private restoreLine?: number;
+  private pendingFit?: number;
+  private fitFrame?: number;
+  private output: OutputFrame[] = [];
+  private liveGrid?: {cols: number; rows: number};
+  private restore?: ReadingPosition;
   private queuedBytes = 0;
   private alive = false;
   private native?: NativeLayer;
@@ -62,9 +95,9 @@ export class TerminalView {
       // OSC 8 can hide the destination behind an arbitrary label.
       linkHandler: {activate: (_event, uri) => onLink(uri, true)},
     });
-    // Match the two cells used by modern CLIs for emoji such as 🔵 and 🟡.
-    this.term.loadAddon(new Unicode11Addon());
-    this.term.unicode.activeVersion = '11';
+    // Count a joined emoji or a skin-tone sequence as one glyph. Extra cells
+    // wrap full-width prompts and move the next cursor-up erase to the wrong row.
+    this.term.loadAddon(new UnicodeGraphemesAddon());
     this.fitAddon = new FitAddon.FitAddon();
     this.term.loadAddon(this.fitAddon);
     this.term.loadAddon(new WebLinksAddon.WebLinksAddon((_event, uri) => onLink(uri, false)));
@@ -84,11 +117,45 @@ export class TerminalView {
     };
     textarea.addEventListener('compositionupdate', positionPreedit);
     this.term.onRender(positionPreedit);
+    // SGR mouse motion counts as user input in xterm and jumps to the live
+    // prompt. A hover over history has no corresponding cell in the TUI.
+    this.el.addEventListener('mousemove', event => {
+      const {viewportY, baseY} = this.term.buffer.active;
+      if (!event.buttons && viewportY < baseY && this.term.modes.mouseTrackingMode === 'any') {
+        event.stopPropagation();
+      }
+    }, true);
+    // In the normal buffer Shift+wheel starts local reading even when the
+    // program owns the mouse. Keep wheel gestures local until the live edge.
+    let fractionalLines = 0;
+    this.term.attachCustomWheelEventHandler(event => {
+      const {type, viewportY, baseY} = this.term.buffer.active;
+      if (type !== 'normal' || !baseY || this.term.modes.mouseTrackingMode === 'none' ||
+          !event.deltaY || event.ctrlKey || event.altKey || event.metaKey ||
+          (!event.shiftKey && viewportY === baseY)) {
+        fractionalLines = 0;
+        return true;
+      }
+      event.preventDefault();
+      const unit = event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? this.term.rows
+        : event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 1 : 1 / 40;
+      if (fractionalLines * event.deltaY < 0) fractionalLines = 0;
+      fractionalLines += event.deltaY * unit;
+      const lines = Math.trunc(fractionalLines);
+      fractionalLines -= lines;
+      if (lines) this.term.scrollLines(lines);
+      return false;
+    });
     // xterm normally extends a selection on Shift+click. With no anchor this
-    // silently drops the first drag. Keep Shift intact for mouse-aware TUIs.
+    // silently drops the first drag. In scrollback force local selection:
+    // screen coordinates there have no meaning for the live TUI.
     this.el.addEventListener('mousedown', event => {
-      if (event.button === 0 && event.shiftKey && !this.term.hasSelection() &&
-          this.term.modes.mouseTrackingMode === 'none') {
+      const {type, viewportY, baseY} = this.term.buffer.active;
+      if (this.term.modes.mouseTrackingMode !== 'none') {
+        if (type === 'normal' && viewportY < baseY && !event.shiftKey) {
+          Object.defineProperty(event, 'shiftKey', {value: true});
+        }
+      } else if (event.button === 0 && event.shiftKey && !this.term.hasSelection()) {
         Object.defineProperty(event, 'shiftKey', {value: false});
       }
     }, true);
@@ -99,12 +166,13 @@ export class TerminalView {
       this.fit();
     });
     this.native = attach();
-    this.restoreLine = saved?.line ?? undefined;
+    this.restore = saved;
     let stream: string | undefined;
     let codexColors: CodexColors | undefined;
     let position = 0;
     let skip = 0;
     let replayEnd: number | undefined;
+    let sizes: ReplaySize[] = [];
     let attached = false;
     let localTerminal = false;
     this.channel = new Channel('/ws/terminal/' + encodeURIComponent(tid), {
@@ -124,17 +192,27 @@ export class TerminalView {
           skip -= offset;
           const raw = new Uint8Array(data, offset);
           if (!raw.length) return;
-          // Reconnection offsets always refer to the original PTY bytes.
-          position += raw.length;
-          const bytes = codexColors ? codexColors.apply(raw) : raw;
-          const reveal = replayEnd !== undefined && position >= replayEnd;
-          if (bytes.length || reveal) this.enqueue(bytes, reveal);
-          if (reveal) replayEnd = undefined;
+          // Use raw PTY byte offsets before recoloring. A WebSocket frame
+          // can span several window resizes or contain only part of a glyph.
+          for (let from = 0; from < raw.length;) {
+            const size = sizes[0]?.[0] === position ? sizes.shift() : undefined;
+            const to = Math.min(raw.length, from + ((sizes[0]?.[0] ?? Infinity) - position));
+            const part = raw.subarray(from, to);
+            position += part.length;
+            from = to;
+            const bytes = codexColors ? codexColors.apply(part) : part;
+            const reveal = replayEnd !== undefined && position >= replayEnd;
+            if (bytes.length || reveal || size) this.enqueue({bytes, reveal, size});
+            if (reveal) replayEnd = undefined;
+          }
           return;
         }
         const init = parseInit(data, tid);
         if (!init) return;
         localTerminal = ['shell', 'custom', 'task'].includes(init.kind);
+        // ConPTY adds blank rows at the bottom on growth. Pulling history
+        // back into the viewport shifts its absolute cursor addresses.
+        this.term.options.windowsPty = init.pty_backend === 'conpty' ? {backend: 'conpty'} : {};
         this.setScrollback(init.terminal_scrollback);
         const {output_stream: id, buffer_start: start, buffer_length: length} = init;
         const valid = typeof id === 'string' && id.length > 0 &&
@@ -146,10 +224,11 @@ export class TerminalView {
           // Fresh service, missing history or a legacy server: rebuild once
           // from the authoritative snapshot, never on a bare socket open.
           if (attached) {
+            this.cancelPendingFit();
             this.output = [];
             this.queuedBytes = 0;
+            this.liveGrid = undefined;
             this.native?.dispose();
-            this.term.reset();
             this.native = attach();
             this.fit();
           }
@@ -160,15 +239,16 @@ export class TerminalView {
           // Keep a cold view off screen until both renderers reach the same
           // snapshot boundary. A reconnect that can skip bytes stays visible.
           replayEnd = valid && length ? start + length : undefined;
-          if (replayEnd === undefined) this.restoreLine = undefined;
-          this.el.ariaBusy = replayEnd === undefined ? null : 'true';
+          sizes = replayEnd && !this.native ? replaySizes(init.replay_sizes, position, replayEnd) : [];
+          if (replayEnd === undefined) this.restore = undefined;
+          const prefix = valid && start > 0 ? replayPrefix(init) : '';
+          this.el.ariaBusy = attached || prefix || replayEnd !== undefined ? 'true' : null;
           this.native?.schedule();
-          if (valid && start > 0 && Array.isArray(init.replay_modes)) {
-            // This prefix describes discarded bytes and must never advance the
-            // stream offset or be sent back to the PTY as keyboard input.
-            const modes = init.replay_modes.filter(m => [47, 1047, 1049, 9, 1000, 1002, 1003, 1006, 1016, 2004].includes(m));
-            if (modes.length) this.enqueue(new TextEncoder().encode('\x1b[?' + modes.join(';') + 'h'));
-          }
+          // Neither of these local writes advances the PTY byte offset.
+          // A synchronous term.reset() leaves pending writes and partial CSI
+          // sequences in xterm, corrupting the first row of the new snapshot.
+          if (attached) this.enqueue({bytes:resetXterm, reset:true, reveal:!prefix && replayEnd === undefined});
+          if (prefix) this.enqueue({bytes:new TextEncoder().encode(prefix), reveal:replayEnd === undefined});
         }
         attached = true;
         this.setAlive(init.alive);
@@ -206,9 +286,9 @@ export class TerminalView {
     });
   }
 
-  private enqueue(bytes: Uint8Array, reveal = false) {
-    this.output.push({bytes, reveal});
-    this.queuedBytes += bytes.length;
+  private enqueue(frame: OutputFrame) {
+    this.output.push(frame);
+    this.queuedBytes += frame.bytes.length;
     if (this.queuedBytes >= maxQueuedBytes || this.output.length >= maxQueuedFrames) {
       this.channel.pause();
     }
@@ -220,11 +300,16 @@ export class TerminalView {
   private writeNext() {
     const queue = this.output;
     const frame = queue[0];
+    // Apply each size only once all earlier bytes have been parsed. Historical
+    // cursor moves and erases must address the same cells as the original TUI.
+    if (frame.size) {
+      this.liveGrid ??= {cols: this.term.cols, rows: this.term.rows};
+      this.term.resize(frame.size[1], frame.size[2]);
+    }
     const done = () => {
       if (queue !== this.output) return;
       if (frame.reveal) {
-        if (this.restoreLine !== undefined) this.term.scrollToLine(this.restoreLine);
-        this.restoreLine = undefined;
+        this.finishReplay();
         // xterm parses writes before painting its DOM rows. Wait for that
         // paint, including the restored scroll position, before showing them.
         this.term.refresh(0, this.term.rows - 1);
@@ -237,10 +322,33 @@ export class TerminalView {
       queue.shift();
       this.queuedBytes -= frame.bytes.length;
       if (queue.length) this.writeNext();
-      else this.channel.resume();
+      else {
+        this.fitIfReady();
+        this.channel.resume();
+      }
     };
-    if (this.native) this.native.write(frame.bytes, done, frame.reveal);
+    if (this.native && !frame.reset) this.native.write(frame.bytes, done, frame.reveal);
     else this.term.write(frame.bytes, done);
+  }
+
+  private finishReplay() {
+    const saved = this.restore;
+    this.restore = undefined;
+    if (this.native) {
+      if (saved?.line != null) this.term.scrollToLine(saved.line);
+      return;
+    }
+    if (!this.liveGrid && saved?.line == null) return;
+    const term = this.term;
+    this.liveGrid ??= {cols: term.cols, rows: term.rows};
+    // A saved row number is meaningful only at the width at which it was
+    // read. Recreate that grid before anchoring the line in today's layout.
+    if (saved?.line != null) term.resize(saved.cols, saved.rows);
+    const visible = this.el.isConnected && this.el.clientWidth && this.el.clientHeight;
+    const target = (visible ? this.fitAddon.proposeDimensions() : undefined) ?? this.liveGrid;
+    this.fitXterm(target, saved?.line ?? undefined);
+    this.liveGrid = undefined;
+    this.resize(term.cols, term.rows);
   }
 
   setScrollback(lines?: number) {
@@ -252,7 +360,7 @@ export class TerminalView {
   }
 
   private resize(cols: number, rows: number) {
-    if (this.native && !this.native.hasGrid) return;
+    if (this.liveGrid || (this.native && !this.native.hasGrid)) return;
     const next = cols + 'x' + rows;
     if (next !== this.lastSize && this.channel.send({type: 'resize', cols, rows})) this.lastSize = next;
   }
@@ -270,22 +378,87 @@ export class TerminalView {
   input(data: string) { return !this.term.options.disableStdin && this.channel.send({type: 'input', data}); }
 
   fit() {
-    if (!this.el.isConnected || !this.el.clientWidth || !this.el.clientHeight) return;
+    if (this.native || !this.lastSize || !this.alive) return this.applyFit();
+    if (this.pendingFit !== undefined || this.liveGrid || !this.el.isConnected) return;
+    // Coalesce divider/layout changes and let messages arriving in this frame
+    // use the grid that the PTY still sees. Remeasure at the point of resize.
+    this.fitFrame = requestAnimationFrame(() => {
+      this.fitFrame = undefined;
+      this.fitIfReady();
+    });
+    // Bound the wait for continuous output or a missing end marker to
+    // xterm's own synchronized output timeout.
+    this.pendingFit = window.setTimeout(() => this.applyFit(), 1000);
+  }
+
+  private fitIfReady() {
+    // A synchronized repaint can span multiple WebSocket messages. Wait for
+    // the parser to finish both the queued cursor moves and the repaint.
+    if (this.pendingFit !== undefined && this.fitFrame === undefined &&
+        !this.output.length && !this.term.modes.synchronizedOutputMode) this.applyFit();
+  }
+
+  private cancelPendingFit() {
+    if (this.fitFrame !== undefined) cancelAnimationFrame(this.fitFrame);
+    this.fitFrame = undefined;
+    clearTimeout(this.pendingFit);
+    this.pendingFit = undefined;
+  }
+
+  private applyFit() {
+    this.cancelPendingFit();
+    if (this.liveGrid || !this.el.isConnected || !this.el.clientWidth || !this.el.clientHeight) return;
     if (this.native) this.native.schedule();
-    else this.fitAddon.fit();
+    else this.fitXterm();
     this.resize(this.term.cols, this.term.rows);
+  }
+
+  private fitXterm(next = this.fitAddon.proposeDimensions(), savedLine?: number) {
+    if (!next || !Number.isFinite(next.cols) || !Number.isFinite(next.rows)) return;
+    const term = this.term;
+    const buffer = term.buffer.active;
+    const first = Math.min(savedLine ?? buffer.viewportY, buffer.baseY);
+    const changed = next.cols !== term.cols || next.rows !== term.rows;
+    if (first === buffer.baseY || buffer.type !== 'normal') {
+      if (changed) term.resize(next.cols, next.rows);
+      if (savedLine !== undefined) term.scrollToBottom();
+      return;
+    }
+    if (!changed && savedLine === undefined) return;
+    // Numeric row offsets change when long lines wrap. Anchor the first
+    // logical line, which survives when its continuation rows are merged.
+    let line = first;
+    while (line > 0 && buffer.getLine(line)?.isWrapped) line--;
+    const column = (first - line) * term.cols;
+    const marker = term.registerMarker(line - buffer.baseY - buffer.cursorY);
+    try {
+      if (changed) term.resize(next.cols, next.rows);
+      if (!marker || marker.isDisposed) return;
+      let top = marker.line;
+      const limit = Math.min(buffer.baseY, top + Math.floor(column / term.cols));
+      while (top < limit && buffer.getLine(top + 1)?.isWrapped) top++;
+      term.scrollToLine(top);
+      // xterm 6 applies scrollToLine as a relative delta. Its scrollbar
+      // can still have the old height when the buffer has already resized.
+      if (buffer.viewportY !== top) term.scrollToLine(top);
+    } finally {
+      marker?.dispose();
+    }
   }
 
   focus() { this.term.focus(); }
 
   readingPosition(): ReadingPosition {
-    const {viewportY, baseY} = this.term.buffer.active;
     // Switching away again during reconstruction must not save a partial frame.
-    const line = this.restoreLine ?? (viewportY < baseY ? viewportY : null);
-    return {fontSize: this.term.options.fontSize ?? defaultSize, line};
+    if (this.restore) return this.restore;
+    const {viewportY, baseY} = this.term.buffer.active;
+    const {cols, rows} = this.liveGrid ?? this.term;
+    const line = this.el.ariaBusy !== 'true' && viewportY < baseY ? viewportY : null;
+    return {fontSize: this.term.options.fontSize ?? defaultSize, cols, rows, line};
   }
 
   dispose() {
+    this.cancelPendingFit();
     this.output = [];
     this.native?.dispose();
     this.channel.dispose();

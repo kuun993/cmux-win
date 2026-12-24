@@ -23,10 +23,13 @@ export interface TerminalInfo {
   activity_source?: 'terminal' | 'process' | 'program' | 'proxy';
   program?: string | null;
   // Present on terminal socket init only. Older services replay without offsets.
+  pty_backend?: 'conpty';
   output_stream?: string;
   buffer_start?: number;
   buffer_length?: number;
   replay_modes?: number[];
+  replay_modes_off?: number[];
+  replay_sizes?: [offset: number, cols: number, rows: number][];
   terminal_scrollback?: number;
   has_restored_output?: boolean;
   preview_urls?: string[];

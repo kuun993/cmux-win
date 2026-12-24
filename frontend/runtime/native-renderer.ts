@@ -99,6 +99,7 @@ export class NativeLayer {
   private lastPreedit = '';
   private overlayFailed = false;
   private shown = false;
+  private readingLocalHistory = false;
   private observer: MutationObserver;
   private resize: ResizeObserver;
   private listeners: {dispose(): void}[] = [];
@@ -176,7 +177,8 @@ export class NativeLayer {
     if (!(event instanceof CustomEvent) || !Array.isArray(event.detail)) return;
     const [id, x, y, delta, keys, alt] = event.detail;
     const {grid, screen} = this;
-    if (id !== this.id || !grid || !this.shown || this.hidden || !screen.isConnected ||
+    if (id !== this.id || !grid || ((!this.shown || this.hidden) && !this.readingLocalHistory) ||
+        this.el.ariaBusy === 'true' || !screen.isConnected ||
         !delta || document.hidden || document.querySelector(overlays)) return;
     const rect = screen.getBoundingClientRect();
     const width = grid.pixelWidth ?? rect.width * devicePixelRatio;
@@ -261,9 +263,20 @@ export class NativeLayer {
     });
   };
 
+  private useLocalHistory() {
+    const {baseY, viewportY} = this.term.buffer.active;
+    // The two parsers can wrap or discard different rows. Keep the display
+    // and selection on one grid for the rest of this reading gesture.
+    if (viewportY === baseY) this.readingLocalHistory = false;
+    else if (this.grid && (!this.grid.nativeViewport ||
+        (this.grid.historyRows !== undefined && this.grid.historyRows !== baseY))) {
+      this.readingLocalHistory = true;
+    }
+    return this.readingLocalHistory;
+  }
+
   private geometry() {
     const {el, term} = this;
-    const {baseY, viewportY} = term.buffer.active;
     const r = el.getBoundingClientRect();
     const ratio = devicePixelRatio;
     if (!el.isConnected || document.hidden || r.width < 48 || r.height < 32 ||
@@ -272,7 +285,7 @@ export class NativeLayer {
         // Older desktop hosts cannot expose just the WebView's IME text.
         (!this.grid?.preeditClip && this.composition.classList.contains('active')) ||
         (this.grid && (!this.grid.selectionOverlay || this.overlayFailed) && term.hasSelection()) ||
-        (this.grid && baseY - viewportY > (this.grid.nativeViewport ? this.grid.historyRows ?? Infinity : 0))) return;
+        this.useLocalHistory()) return;
     const x = Math.ceil(r.left * ratio), y = Math.ceil(r.top * ratio);
     return {x, y, width: Math.floor(r.right * ratio) - x, height: Math.floor(r.bottom * ratio) - y,
       hidden: this.el.ariaBusy === 'true' || undefined,
@@ -356,7 +369,7 @@ export class NativeLayer {
           this.lastPreedit = bounds;
         }
       }
-      if (!this.stopped && this.shown && !this.hidden && this.grid?.nativeViewport) {
+      if (!this.stopped && this.shown && !this.hidden && this.grid?.nativeViewport && !this.useLocalHistory()) {
         const {baseY, viewportY, cursorX, cursorY} = this.term.buffer.active;
         const offset = Math.max(0, baseY - viewportY);
         // The DOM renderer omits the cursor when a TUI explicitly hides it.

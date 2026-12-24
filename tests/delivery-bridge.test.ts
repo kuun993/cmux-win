@@ -53,6 +53,16 @@ test('desktop bridge scopes IPC to the main workbench and preserves file drops',
   `);
   await page.goto(url);
   await page.waitForFunction("calls.some(x => x.op === 'smoke')");
+  // Edge fallback has no WebView2 settings. Suppress its browser menu without
+  // swallowing the event that terminal and workbench handlers receive.
+  assert.deepEqual(await page.evaluate(() => {
+    const target = document.querySelector('#sidebar')!;
+    let received = false;
+    target.addEventListener('contextmenu', () => { received = true; }, {once:true});
+    const event = new MouseEvent('contextmenu', {bubbles:true, cancelable:true, button:2});
+    target.dispatchEvent(event);
+    return [event.defaultPrevented, received];
+  }), [true, true]);
   const controls = page.locator('#topbar #win-controls');
   assert.ok(await controls.isVisible());
   assert.equal(await controls.getByRole('button').count(), 3);

@@ -734,7 +734,7 @@ test('Codex wheel reports use the visible cell of the scaled WT grid', options, 
     Object.assign(window, {cmuxDesktop:{api:{render:async (r:{kind:string; id:number; offset?:number}) => {
       if (r.kind === 'layout') {
         Object.assign(window, {paneId:r.id});
-        return {cols:99, rows:28, pixelWidth:1040, pixelHeight:586, nativeViewport:true, historyRows:9001};
+        return {cols:99, rows:28, pixelWidth:1040, pixelHeight:586, nativeViewport:true, historyRows:83};
       }
       if (r.kind === 'viewport') Object.assign(window, {offset:r.offset});
     }}}});
@@ -772,6 +772,73 @@ test('Codex wheel reports use the visible cell of the scaled WT grid', options, 
   await page.waitForFunction('window.offset === 0');
   assert.match(await page.innerText('.xterm-rows'), /line109\b/);
   assert.equal(wheels.length, 4);
+  assert.deepEqual(errors, []);
+});
+
+test('reading Codex history keeps the same rows during mouse tracking, output and resize', options, async t => {
+  const {page, errors} = await desktop(t);
+  const term = {id:'read', workspace_id:'w', title:'Codex', kind:'codex', alive:true, state:'idle', spec:{}};
+  const snap = {active_workspace:'w', terminals:{read:term}, notifications:[], workspaces:[{
+    id:'w', name:'Codex', layout:{type:'leaf', id:'leaf', active:0, tabs:['read']},
+  }]};
+  const row = 'P0    长时间运行稳定性    待验证';
+  const transcript = Array.from({length:110}, (_, i) =>
+    i === 12 ? row : i === 100 ? '› 现在的能力如何？' : 'line'+i).join('\r\n')+'\r\n';
+  const mouse: string[] = [];
+  let socket!: import('playwright-core').WebSocketRoute;
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
+  await page.routeWebSocket('**/ws/terminal/read', ws => {
+    socket = ws;
+    ws.onMessage(raw => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === 'input' && frame.data.startsWith('\x1b[<')) mouse.push(frame.data);
+    });
+    ws.send(JSON.stringify({type:'init', terminal:term}));
+    ws.send(Buffer.from(transcript+'\x1b[?1003h\x1b[?1006h'));
+  });
+  await page.addInitScript(`
+    if (window === window.top) localStorage.setItem('cmux-win:renderer', 'windows');
+    window.paint = {rows:82, hides:0, closed:0};
+    window.cmuxDesktop = {api:{render:async r => {
+      if (r.kind==='layout') return {cols:99,rows:28,nativeViewport:true,historyRows:paint.rows};
+      if (r.kind==='output' && r.data.includes('tail')) return {historyRows:paint.rows=84};
+      if (r.kind==='hide') paint.hides++;
+      if (r.kind==='close') paint.closed++;
+    }}};
+  `);
+  await page.reload();
+  const path = 'views.get("read").term';
+  const native = page.locator('.term-view[data-renderer=windows]');
+  await native.waitFor();
+  await page.waitForFunction(path + '.modes.mouseTrackingMode === "any"');
+  assert.equal(await page.evaluate(path+'.buffer.active.baseY'), 83);
+  const screen = (await page.locator('.xterm-screen').boundingBox())!;
+  await page.evaluate(path+'.scrollToLine(10)');
+  await page.mouse.move(screen.x+55, screen.y+66);
+  assert.equal(await page.evaluate(path+'.buffer.active.viewportY'), 10);
+  await native.waitFor({state:'hidden'});
+  // The native history catches up. Don't swap renderers mid-read.
+  socket.send(Buffer.from('tail\r\n'));
+  await page.waitForFunction('paint.rows === 84 && '+path+'.buffer.active.baseY === 84');
+  await page.setViewportSize({width:1150, height:800});
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.startsWith("line10")');
+  const visible = await page.innerText('.xterm-rows');
+  assert.equal(visible.split(row).length, 2);
+  assert.doesNotMatch(visible, /现在的能力如何/);
+  assert.equal(await native.count(), 0);
+  await page.mouse.wheel(0, -120);
+  await page.waitForFunction(path+'.buffer.active.viewportY < 10');
+  await page.mouse.wheel(0, 12000);
+  await native.waitFor();
+  assert.equal(await page.evaluate(path+'.buffer.active.viewportY'), 84);
+  // A client requesting mouse reports still allows explicit local history.
+  await page.keyboard.down('Shift');
+  await page.mouse.wheel(0, -120);
+  await page.keyboard.up('Shift');
+  await page.waitForFunction(path+'.buffer.active.viewportY < 84');
+  assert.deepEqual(await page.evaluate('paint'), {rows:84, hides:1, closed:0});
+  assert.deepEqual(mouse, []);
   assert.deepEqual(errors, []);
 });
 
@@ -1191,6 +1258,304 @@ test('rebuilding a trimmed Codex view hides intermediate screens and restores wh
   assert.deepEqual(errors, []);
 });
 
+async function xtermOnly(t: TestContext, history: Buffer, sizes?: number[][], backend?: 'conpty') {
+  const {page, errors} = await desktop(t);
+  const term = {id:'plain', workspace_id:'w', title:backend ? 'PowerShell' : 'Codex',
+    kind:backend ? 'shell' : 'codex', alive:true, state:'idle', spec:{}};
+  const snap = {active_workspace:'w', terminals:{plain:term}, notifications:[], workspaces:[{
+    id:'w', name:'Codex', layout:{type:'leaf', id:'leaf', active:0, tabs:['plain']},
+  }]};
+  const resizes: number[][] = [];
+  const inputs: string[] = [];
+  let socket!: import('playwright-core').WebSocketRoute;
+  let metadata: Record<string, unknown> = {};
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
+  await page.routeWebSocket('**/ws/terminal/plain', ws => {
+    socket = ws;
+    ws.onMessage(raw => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === 'resize') resizes.push([frame.cols, frame.rows]);
+      if (frame.type === 'input') inputs.push(frame.data);
+    });
+    ws.send(JSON.stringify({type:'init', terminal:{...term, output_stream:'plain', buffer_start:0,
+      buffer_length:history.length, replay_sizes:sizes, pty_backend:backend, ...metadata}}));
+    for (let i=0; i<history.length; i+=65536) ws.send(history.subarray(i, i+65536));
+  });
+  await page.evaluate(() => localStorage.setItem('cmux-win:renderer', 'xterm'));
+  await page.reload();
+  await page.waitForFunction('views.get("plain")?.term.options.disableStdin === false');
+  assert.equal(await page.locator('.term-view[data-renderer]').count(), 0);
+  const reconnect = async (snapshot: string, next: Record<string, unknown>) => {
+    history = Buffer.from(snapshot);
+    metadata = next;
+    const previous = socket;
+    await previous.close();
+    await waitFor(() => socket !== previous);
+  };
+  return {page, errors, resizes, inputs, reconnect, send:(s:string) => socket.send(Buffer.from(s))};
+}
+
+test('xterm keeps history selection local until returning to a mouse-aware prompt', options, async t => {
+  const history = Array.from({length:200}, (_, i) => 'row-'+i+' terminal history\r\n').join('');
+  const {page, errors, inputs} = await xtermOnly(t, Buffer.from(history+'\x1b[?1003;1006h'));
+  const term = 'views.get("plain").term';
+  const [cols, rows] = await page.evaluate<number[]>('['+term+'.cols,'+term+'.rows]');
+  const box = (await page.locator('.xterm-screen').boundingBox())!;
+  await page.evaluate(term+'.scrollToLine(50)');
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.startsWith("row-50 ")');
+  const x = box.x + 0.1 * box.width / cols, y = box.y + 0.5 * box.height / rows;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 6 * box.width / cols, y, {steps:3});
+  await page.mouse.up();
+  assert.equal(await page.evaluate(term+'.buffer.active.viewportY'), 50);
+  assert.equal(await page.evaluate(term+'.getSelection()'), 'row-50');
+  assert.equal(inputs.length, 0);
+  await page.evaluate(term+'.clearSelection();'+term+'.scrollToBottom()');
+  await page.mouse.click(x, y);
+  await waitFor(() => inputs.some(s => s.startsWith('\x1b[<0;')));
+  assert.deepEqual(errors, []);
+});
+
+test('xterm discards pending output and incomplete control sequences only on stream replacement', options, async t => {
+  const {page, errors, inputs, send, reconnect} = await xtermOnly(t, Buffer.alloc(0), undefined, 'conpty');
+  const term = 'views.get("plain").term';
+  const lines = page.locator('.xterm-rows');
+  await page.evaluate(term+'.parser.registerOscHandler(9001, () => new Promise(resolve => { window.releaseOld = () => resolve(true) }))');
+  send('\x1b]9001;hold\x07Old prompt\r\n\x1b[?25l\x1b[3');
+  await page.waitForFunction('!!window.releaseOld');
+  await reconnect('New prompt', {output_stream:'replacement'});
+  await page.waitForSelector('.term-view[aria-busy=true]');
+  await page.evaluate('releaseOld()');
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.includes("ew prompt")');
+  assert.equal((await lines.innerText()).trim(), 'New prompt');
+  await page.waitForSelector('.xterm-cursor');
+  // A same-stream reconnect must finish a split escape instead of resetting.
+  send('\x1b[3');
+  await reconnect('New prompt\x1b[31mOK', {output_stream:'replacement'});
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.includes("OK")');
+  assert.equal((await lines.innerText()).trim(), 'New promptOK');
+  assert.deepEqual(inputs, []);
+  assert.deepEqual(errors, []);
+});
+
+test('xterm restores wrap, cursor visibility and arrow keys after the history prefix was evicted', options, async t => {
+  const {page, errors, inputs, reconnect, send} = await xtermOnly(t, Buffer.alloc(0));
+  const term = 'views.get("plain").term';
+  const width = await page.evaluate<number>(term+'.cols');
+  await reconnect('old border'.padEnd(width+3, '─')+'\r\x1b[2KResult', {
+    buffer_start:65536, replay_modes:[1], replay_modes_off:[7,25],
+  });
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.includes("Result")');
+  assert.equal((await page.innerText('.xterm-rows')).trim(), 'Result');
+  assert.equal(await page.locator('.xterm-cursor').count(), 0);
+  await page.evaluate(term+'.focus()');
+  await page.keyboard.press('ArrowUp');
+  await waitFor(() => inputs.length > 0);
+  assert.deepEqual(inputs, ['\x1bOA']);
+  send('\x1b[?7;25h\x1b[?1l');
+  await page.waitForSelector('.xterm-cursor');
+  assert.equal(await page.evaluate(term+'.modes.wraparoundMode'), true);
+  assert.deepEqual(errors, []);
+});
+
+test('xterm erases full-width prompts containing split emoji clusters without leaving extra rows', options, async t => {
+  const {page, errors, send} = await xtermOnly(t, Buffer.alloc(0), undefined, 'conpty');
+  const term = 'views.get("plain").term';
+  const width = await page.evaluate<number>(term+'.cols');
+  const border = '╭'+'─'.repeat(width-2)+'╮';
+  // Each prompt is exactly one terminal row. Split inside the emoji sequence,
+  // then clear both rows using the cursor movement of a normal-screen TUI.
+  for (const [first, last] of [['👩🏽‍','💻'], ['👍','🏼'], ['👨‍👩‍','👧‍👦'], ['⚠','️']]) {
+    send(border+'\r\n│ 中文 '+first);
+    send(last+' '.repeat(width-10)+'│\x1b[1A\r\x1b[2Kcommand\r\n\x1b[2K');
+  }
+  send('中文 👩🏽‍💻 ⚠️ e\u0301 OK');
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.includes("OK")');
+  const lines = (await page.innerText('.xterm-rows')).trim().split('\n');
+  assert.deepEqual(lines, ['command','command','command','command','中文 👩🏽‍💻 ⚠️ e\u0301 OK']);
+  await page.evaluate(term+'.select(5,4,5)');
+  assert.equal(await page.evaluate(term+'.getSelection()'), '👩🏽‍💻 ⚠️');
+  assert.deepEqual(errors, []);
+});
+
+test('xterm finishes a live Kimi-style redraw before narrowing the grid', options, async t => {
+  const {page, errors, inputs, resizes, send} = await xtermOnly(t, Buffer.alloc(0), undefined, 'conpty');
+  const term = 'views.get("plain").term';
+  await page.setViewportSize({width:1740, height:805});
+  await page.waitForFunction(term+'.cols > 130');
+  const width = await page.evaluate<number>(term+'.cols');
+  const edge = '─'.repeat(width - 2);
+  const box = ['╭'+edge+'╮','│ › █'.padEnd(width - 1)+'│','╰'+edge+'╯',
+    'Never Ask'.padEnd(width-8)+'sessions','context: 42%'.padStart(width)];
+  const cursor = '\x1b[3A\x1b[5G\x1b[?25l';
+  send('history\r\n'.repeat(55) + ['Working', ...box].join('\r\n') + cursor);
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.includes("Working")');
+  // A split synchronized repaint can outlive an individual WebSocket message.
+  send('\x1b[?2026h');
+  await page.waitForFunction(term+'.modes.synchronizedOutputMode');
+  const before = resizes.length;
+  await page.setViewportSize({width:1110, height:805});
+  await page.setViewportSize({width:940, height:805});
+  await page.evaluate('fitAllViews()');
+  const result = ['Ran a command','  cwd: D:/','  … (25 rows)','','Tip',...box];
+  send('\x1b[2A\r' + result.map(line => '\x1b[2K'+line).join('\r\n') + '\x1b[?2026l' + cursor);
+  await page.waitForFunction(term+'.cols < 100 && document.querySelector(".xterm-rows").innerText.includes("Ran a command")');
+  const text = await page.innerText('.xterm-rows');
+  assert.equal(text.split('│ › █').length - 1, 1);
+  assert.equal(text.split('Never Ask').length - 1, 1);
+  assert.doesNotMatch(text, /Working/);
+  await waitFor(() => resizes.length > before);
+  assert.equal(resizes.length - before, 1);
+  // A missing end marker must not permanently lock the size.
+  send('\x1b[?2026h');
+  await page.waitForFunction(term+'.modes.synchronizedOutputMode');
+  await page.setViewportSize({width:1740, height:805});
+  await page.waitForFunction(term+'.cols === '+width);
+  send('\x1b[?2026l');
+  assert.deepEqual(inputs, []);
+  assert.deepEqual(errors, []);
+});
+
+test('xterm waits for outstanding writes even without synchronized output markers', options, async t => {
+  const {page, errors, send} = await xtermOnly(t, Buffer.alloc(0), undefined, 'conpty');
+  const term = 'views.get("plain").term';
+  const width = await page.evaluate<number>(term+'.cols');
+  // Hold a parser callback open across two paints to model a busy terminal.
+  await page.evaluate(`{
+    const view = views.get('plain');
+    view.term.parser.registerOscHandler(9001, () => new Promise(resolve => {
+      window.finishWrite = () => resolve(true);
+    }));
+  }`);
+  send('Old prompt'.padEnd(width-1) + '\x1b]9001;hold\x07\r\x1b[2KResult\r\nNew prompt');
+  await page.waitForFunction('!!window.finishWrite');
+  await page.evaluate(`{
+    const view = views.get('plain');
+    view.el.style.width = '50%';
+    view.fit();
+  }`);
+  await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  assert.equal(await page.evaluate(term+'.cols'), width);
+  await page.evaluate('finishWrite()');
+  await page.waitForFunction(term+'.cols < '+width+' && document.querySelector(".xterm-rows").innerText.includes("New prompt")');
+  const text = await page.innerText('.xterm-rows');
+  assert.doesNotMatch(text, /Old prompt/);
+  assert.match(text, /Result/);
+  assert.deepEqual(errors, []);
+});
+
+test('xterm keeps the ConPTY screen origin when a full viewport grows', options, async t => {
+  const {page, errors, send} = await xtermOnly(t, Buffer.alloc(0), undefined, 'conpty');
+  const term = 'views.get("plain").term';
+  const rows = await page.evaluate<number>(term+'.rows');
+  send('history\r\n'.repeat(65) + 'Working\r\n› █\r\nNever Ask');
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.includes("Working")');
+  const base = await page.evaluate<number>(term+'.buffer.active.baseY');
+  await page.setViewportSize({width:1050, height:985});
+  await page.waitForFunction(term+'.rows > '+(rows+6));
+  // ConPTY repaints using coordinates relative to the original top row.
+  send('\x1b['+(rows-2)+';1H\x1b[2KRan a command\r\n\x1b[2K› █\r\n\x1b[2KNever Ask');
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.includes("Ran a command")');
+  const text = await page.innerText('.xterm-rows');
+  assert.equal(text.split('Never Ask').length - 1, 1);
+  assert.doesNotMatch(text, /Working/);
+  assert.equal(await page.evaluate(term+'.buffer.active.baseY'), base);
+  assert.deepEqual(errors, []);
+});
+
+test('xterm alone keeps the same Chinese history in view during output, mouse motion and reflow', options, async t => {
+  const rows = Array.from({length:12000}, (_, i) => 'R'+i+'  '+'长时间运行稳定性'.repeat(6)+'\r\n');
+  const {page, errors, inputs, send} = await xtermOnly(t,
+    Buffer.from(rows.join('')+'\x1b[?1003;1006h'), [[0,140,32]]);
+  const term = 'views.get("plain").term';
+  const first = 'document.querySelector(".xterm-rows").firstElementChild.textContent';
+  const cells = (await page.locator('.xterm-screen').boundingBox())!;
+  assert.ok(await page.evaluate(term+'.buffer.active.viewportY === '+term+'.buffer.active.baseY'));
+  await page.evaluate(`{
+    const term=${term}, b=term.buffer.active;
+    for(let i=0; i<b.baseY; i++) {
+      if(b.getLine(i).translateToString(true).startsWith("R3200 ")) { term.scrollToLine(i); break; }
+    }
+  }`);
+  await page.waitForFunction(first+'.startsWith("R3200 ")');
+  await page.mouse.move(cells.x+50, cells.y+50);
+  const base = await page.evaluate<number>(term+'.buffer.active.baseY');
+  send('tail\r\n'.repeat(250));
+  await page.waitForFunction(term+'.buffer.active.baseY >= '+(base+250));
+  assert.match(await page.evaluate<string>(first), /^R3200 /);
+  for (const [width,height] of [[1710,905],[1050,730],[1620,840]]) {
+    const originalCols = await page.evaluate<number>(term+'.cols');
+    await page.setViewportSize({width, height});
+    await page.waitForFunction(term+'.cols !== '+originalCols);
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    assert.match(await page.evaluate<string>(first), /^R3200 /);
+    assert.equal(await page.evaluate(term+'.markers.length'), 0);
+  }
+  await page.mouse.wheel(0, -120);
+  await page.waitForFunction(first+'.startsWith("R3197 ")');
+  // Evict the view and narrow the workspace while it is away.
+  await page.evaluate('disposeView("plain")');
+  await page.setViewportSize({width:1050, height:730});
+  await page.evaluate('renderLayout()');
+  await page.waitForFunction(term+'.options.disableStdin === false');
+  assert.match(await page.evaluate<string>(first), /^R3197 /);
+  assert.deepEqual(inputs, []);
+  assert.deepEqual(errors, []);
+});
+
+test('xterm alone replays overwritten prompts at their original widths after a cold switch', options, async t => {
+  const wide = Buffer.from('› 现在的能力如何？'+' '.repeat(120)+'\r\x1b[2KP0 长时间运行稳定性\r\n');
+  // At 32 columns the tail wraps. Erase it first and then the row above it.
+  const narrow = Buffer.from('› 待清除'+' '.repeat(30)+'\r\x1b[2K\x1b[1A\r\x1b[2KP1 历史记录\r\n');
+  const data = Buffer.concat([wide, narrow, Buffer.from('完成')]);
+  const sizes = [[0,155,24], [wide.length,32,24], [wide.length+narrow.length,130,40]];
+  const {page, resizes, errors} = await xtermOnly(t, data, sizes);
+  const check = async () => {
+    await page.waitForFunction('document.querySelector(".xterm-rows")?.innerText.includes("完成")');
+    const text = await page.innerText('.xterm-rows');
+    assert.doesNotMatch(text, /现在的能力如何|待清除/);
+    assert.deepEqual(text.split('\n').map(s => s.trim()).filter(Boolean), ['P0 长时间运行稳定性','P1 历史记录','完成']);
+  };
+  await check();
+  await page.setViewportSize({width:1250, height:830});
+  await page.evaluate('disposeView("plain"); renderLayout()');
+  await page.waitForFunction('views.get("plain")?.term.options.disableStdin === false');
+  await check();
+  assert.ok(resizes.length > 0);
+  assert.ok(resizes.every(([cols, rows]) => !sizes.some(([,c,r]) => cols===c && rows===r)));
+  assert.deepEqual(errors, []);
+});
+
+test('xterm restores a real PTY after a wide prompt was erased and the window narrowed', options, async t => {
+  const {page, api, data, errors} = await desktop(t);
+  await writeFile(join(data, 'rewrite.cjs'), [
+    'const width = process.stdout.columns;',
+    'process.stdout.write("STALE-PROMPT".padEnd(width - 1) + "\\r\\x1b[2K" + "ROW-STABLE-" + width + "\\r\\n");',
+  ].join('\n'));
+  await page.setViewportSize({width:1660,height:900});
+  const {terminal} = await api('workspaces', {kind:'shell', local_cwd:data});
+  await page.reload();
+  const term = 'views.get('+JSON.stringify(terminal.id)+')?.term';
+  await page.waitForFunction(term+'?.options.disableStdin === false && '+term+'.cols > 110');
+  assert.equal(await page.evaluate(term+'.options.windowsPty.backend'), process.platform === 'win32' ? 'conpty' : undefined);
+  const width = await page.evaluate<number>(term+'.cols');
+  await api('terminals/'+terminal.id+'/input', {data:'node rewrite.cjs\r'});
+  const visible = page.locator('.xterm-rows');
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.includes("ROW-STABLE-'+width+'")');
+  assert.doesNotMatch(await visible.innerText(), /STALE-PROMPT/);
+  await page.setViewportSize({width:970,height:730});
+  await page.waitForFunction(term+'.cols < 100');
+  // Use the same eviction and attachment path as a cold workspace switch.
+  await page.evaluate('disposeView('+JSON.stringify(terminal.id)+'); renderLayout()');
+  await page.waitForFunction(term+'?.options.disableStdin === false');
+  const text = await visible.innerText();
+  assert.doesNotMatch(text, /STALE-PROMPT/);
+  assert.equal(text.split('ROW-STABLE-'+width).length, 2);
+  assert.deepEqual(errors, []);
+});
+
 test('large terminal replay restores the saved line and allows scrolling past WT history', options, async t => {
   const {page, errors} = await desktop(t);
   const term = {id:'large', workspace_id:'w', title:'Replay', kind:'shell', alive:true, state:'idle', spec:{}};
@@ -1233,6 +1598,9 @@ test('large terminal replay restores the saved line and allows scrolling past WT
     for (let i = 0; i < 2; i++) { disposeView("large"); renderLayout(); }
   `);
   await page.waitForFunction(termPath + '.buffer.active.viewportY === 10000', null, {timeout:20000});
+  await native.waitFor({state:'hidden'});
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.startsWith("row10000 ")');
+  await page.evaluate(termPath + '.scrollToBottom()');
   await native.waitFor();
   assert.deepEqual(errors, []);
 });
