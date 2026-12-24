@@ -8,6 +8,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { start, waitFor } from './harness.ts';
 import { exercise } from '../windows/soak.ts';
+import { checkJupyterHttpForm } from '../windows/smoke.ts';
 
 test('an upgrade cannot reuse a cached workbench from an earlier service', async t => {
   const { url } = await start(t);
@@ -260,6 +261,7 @@ test(
     const file = join(data, '界面.png');
     assert.equal(run('screenshot', '--surface', surface, '-o', file).path, file);
     assert.equal(readFileSync(file).subarray(1, 4).toString(), 'PNG');
+    checkJupyterHttpForm((...args) => run(surface, ...args));
     assert.equal(run('close', '--surface', surface).closed, true);
   }
 );

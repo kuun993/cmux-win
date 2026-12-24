@@ -61,6 +61,22 @@ async function waitFor(condition: () => boolean | Promise<boolean>, description 
   throw new Error('Timed out waiting for ' + description);
 }
 
+// Exercise the shipped form through the CLI without saving a server or making a remote request.
+export function checkJupyterHttpForm(browser: (...args: string[]) => unknown) {
+  const address = 'input[name=jupyter_url]';
+  const consent = '#jupyter-allow-http';
+  browser('click', '#btn-profiles');
+  browser('click', '#profile-new');
+  browser('select', '#profile-kind', 'jupyter');
+  browser('fill', address, 'http://lab.invalid:8888/');
+  browser('wait', '--selector', '#jupyter-http-warning');
+  browser('wait', '--selector', consent + ':not(:checked)');
+  browser('check', consent);
+  browser('fill', address, 'http://second.invalid:8888/');
+  browser('wait', '--selector', consent + ':not(:checked)');
+  browser('click', '#profile-cancel');
+}
+
 async function main() {
   const {LOCALAPPDATA: local, APPDATA: roaming, GITHUB_EVENT_NAME: event} = process.env;
   assert.ok(process.platform === 'win32' && process.env.GITHUB_ACTIONS === 'true' && local && roaming &&
@@ -265,6 +281,7 @@ async function main() {
     assert.equal(snapshot.ready_state, 'complete');
     assert.match(snapshot.title, /cmux-win/);
     assert.match(snapshot.snapshot, /cmux-win/);
+    checkJupyterHttpForm((...args) => call('cmux', 'browser', page.surface, ...args));
     assert.ok(JSON.parse(call('cmux', 'browser', 'close', '--surface', page.surface)).closed);
     const index = await fetch(endpoint + '/', {signal: AbortSignal.timeout(10_000)});
     assert.ok(index.ok && (await index.text()).includes('/static/app.js?v=' + version));
