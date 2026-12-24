@@ -128,6 +128,7 @@ export interface Profile {
   name: string;
   ssh_target?: string;
   jupyter_url?: string;
+  jupyter_allow_http?: boolean;
   jupyter_authenticated?: boolean;
 }
 interface Doctor {

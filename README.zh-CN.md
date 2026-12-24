@@ -121,7 +121,7 @@ npm start
 
 在侧栏依次选择「管理服务器 → 添加服务器 → 连接类型 → Jupyter Server」。连接直接使用 Jupyter 服务，无需 kubeconfig、SSH 或本机 Python。
 
-1. 填写服务器名称和根地址。例如 JupyterLab 地址为 `https://example.org/user/demo/lab/tree/demo.ipynb` 时，填写 `https://example.org/user/demo/`。远程地址使用 HTTPS，本机回环地址可使用 HTTP。
+1. 填写服务器名称和根地址。例如 JupyterLab 地址为 `https://example.org/user/demo/lab/tree/demo.ipynb` 时，填写 `https://example.org/user/demo/`。远程连接建议使用 HTTPS。若可信网络中的服务器只提供 HTTP，请在测试或保存前勾选「允许不安全的 HTTP 连接」。Token、命令和终端输出会以明文传输。选项默认关闭，只对当前服务器生效，修改地址后需重新勾选。本机回环地址可直接使用 HTTP。
 2. 在 Token 一栏填写该用户服务接受的令牌，免认证时留空。不要把令牌放进 URL。「测试连接」只读取终端列表。「保存并选用」后可新建终端，也可以「接入已有终端」并选择终端编号。
 3. 关闭标签只断开连接。在 Shell 中执行 `exit` 可结束它。网络中断后，工作台会间隔 1、2、4、8、16 秒尝试接回原终端，断线期间的按键不会补发。Jupyter 的空闲清理策略和服务重启均可能结束终端。
 4. Token 只保存在本次 cmux-win 服务的内存中。服务重启后标签暂停，请先在「管理服务器」编辑该连接，补填 Token，再确认远端终端仍对应原会话并重新连接。

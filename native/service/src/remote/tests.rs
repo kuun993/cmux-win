@@ -594,3 +594,50 @@ fn jupyter_profile_accepts_server_roots_but_never_embedded_secrets_or_ssh_target
         assert!(remote.save(&cfg, false).is_err(), "{url}");
     }
 }
+
+#[test]
+fn jupyter_http_is_opt_in_per_server_and_survives_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), 8123);
+    let mut cfg = json!({"profiles":[{"id":"j","name":"Notebook","jupyter_url":"http://10.0.0.8:8888/user/demo"}],"active_profile":"j"});
+    for flag in [json!(false), json!("true"), json!(1)] {
+        cfg["profiles"][0]["jupyter_allow_http"] = flag;
+        assert!(remote.save(&cfg, false).is_err());
+    }
+    cfg["profiles"][0]["jupyter_allow_http"] = json!(true);
+    let _ = remote.save(&cfg, false).unwrap();
+    let restored = Remote::load(root.path(), "test").unwrap();
+    assert_eq!(restored.config()["profiles"][0]["jupyter_allow_http"], true);
+    let spec = restored.spec(&json!({"kind":"jupyter"})).unwrap();
+    restored.jupyter_server(&spec).unwrap();
+
+    let mut second = cfg.clone();
+    second["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"other","name":"Other","jupyter_url":"http://other.example.org/"}));
+    assert!(restored.save(&second, false).is_err());
+    for url in [
+        "ftp://example.org",
+        "http://u:p@host",
+        "http://host/?token=no",
+        "http://host/lab",
+    ] {
+        cfg["profiles"][0]["jupyter_url"] = json!(url);
+        assert!(restored.save(&cfg, false).is_err(), "{url}");
+    }
+    for url in [
+        "https://example.org",
+        "http://localhost",
+        "http://[::1]",
+        "http://127.0.0.2",
+    ] {
+        cfg["profiles"][0]["jupyter_url"] = json!(url);
+        let _ = restored.save(&cfg, false).unwrap();
+        assert!(
+            restored.config()["profiles"][0]
+                .get("jupyter_allow_http")
+                .is_none()
+        );
+    }
+}

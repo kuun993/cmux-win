@@ -307,7 +307,11 @@
         </fieldset>
         <fieldset id="profile-jupyter" class="hidden" disabled>
           <label>Jupyter Server 根地址<input name="jupyter_url" class="config-input" placeholder="https://example.org/user/name/" required spellcheck="false" aria-describedby="jupyter-url-hint" /></label>
-          <div id="jupyter-url-hint" class="profile-hint">请用 HTTPS，只有回环地址可用 HTTP。保留 /user/name/ 等前缀，去掉 /lab、/tree 和查询参数。</div>
+          <div id="jupyter-url-hint" class="profile-hint">建议使用 HTTPS。保留 /user/name/ 等前缀，去掉 /lab、/tree 和查询参数。</div>
+          <div id="jupyter-http" class="hidden">
+            <label class="config-check"><input type="checkbox" id="jupyter-allow-http" name="jupyter_allow_http" aria-describedby="jupyter-http-warning" />允许不安全的 HTTP 连接</label>
+            <div id="jupyter-http-warning" class="profile-hint">Token、命令和终端输出将以明文传输。仅在可信网络中使用。</div>
+          </div>
           <label>Token<input id="jupyter-token" type="password" class="config-input" autocomplete="new-password" spellcheck="false" aria-describedby="jupyter-token-hint" /></label>
           <div id="jupyter-token-hint" class="profile-hint">Token 只保存在本机服务内存中，服务重启后需重新填写。</div>
           <label class="config-check hidden"><input type="checkbox" id="jupyter-clear" />清除已保存的会话 Token</label>

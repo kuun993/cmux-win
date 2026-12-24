@@ -9,6 +9,8 @@ pub(super) struct Profile {
     pub name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub jupyter_url: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub jupyter_allow_http: bool,
     pub ssh_target: String,
     pub ssh_port: u16,
     pub tmux: bool,
@@ -30,6 +32,7 @@ impl Default for Profile {
             id: String::new(),
             name: String::new(),
             jupyter_url: String::new(),
+            jupyter_allow_http: false,
             ssh_target: String::new(),
             ssh_port: 0,
             tmux: false,
@@ -102,7 +105,7 @@ impl Profile {
                     && !p.integration,
                 "Jupyter 服务器请单独配置"
             );
-            p.jupyter_url = jupyter::base_url(&p.jupyter_url)?.into();
+            p.jupyter_url = p.jupyter_base_url()?.into();
             return Ok(p);
         }
         ensure!(

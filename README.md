@@ -117,7 +117,7 @@ Scrollback and buffer limits take effect on save. Lowering either limit can perm
 
 Choose **Manage servers → Add server → Connection type → Jupyter Server**. This connects directly to the server without kubeconfig, SSH or a local Python installation.
 
-1. Enter a name and the server root. For a JupyterLab page at `https://example.org/user/demo/lab/tree/demo.ipynb`, use `https://example.org/user/demo/`. Remote connections require HTTPS. Loopback addresses also accept HTTP.
+1. Enter a name and the server root. For a JupyterLab page at `https://example.org/user/demo/lab/tree/demo.ipynb`, use `https://example.org/user/demo/`. Use HTTPS for remote servers. For a trusted network that only offers HTTP, select **Allow insecure HTTP connections** before testing or saving. This sends the token, commands and output in plain text. The setting is off by default, applies to this server only and resets when you edit the address. Loopback HTTP needs no opt-in.
 2. Enter a token for the user server in the Token field. Leave it blank for servers without authentication. Keep credentials out of the URL. **Test connection** only lists terminals. After **Save and select**, choose **New Jupyter terminal** or **Attach to existing terminal** and pick a terminal by name.
 3. Closing a tab disconnects it. Run `exit` in the shell to end it. After a network interruption, cmux-win retries the same terminal after 1, 2, 4, 8 and 16 seconds. It does not resend keystrokes typed while disconnected. Server restarts and idle culling can end remote sessions.
 4. The cmux-win service only keeps the token in memory. After a service restart, restored tabs are paused. Edit the connection to re-enter the token, verify the terminal name still identifies your session and reconnect.

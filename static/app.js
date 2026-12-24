@@ -131,6 +131,7 @@ const els = {
   profileError: document.getElementById('profile-error'),
   profileDelete: document.getElementById('profile-delete'),
   profileKind: document.getElementById('profile-kind'),
+  jupyterAllowHttp: document.getElementById('jupyter-allow-http'),
   jupyterToken: document.getElementById('jupyter-token'),
   jupyterClear: document.getElementById('jupyter-clear'),
   jupyterTest: document.getElementById('jupyter-test'),
@@ -1888,6 +1889,10 @@ function renderProfileFields() {
     fields.disabled = disabled;
     fields.classList.toggle('hidden', disabled);
   }
+  const raw = els.profileForm.elements.jupyter_url.value.trim();
+  const remoteHttp = jupyter && URL.canParse(raw) && needsJupyterHttpConsent(new URL(raw));
+  document.getElementById('jupyter-http').classList.toggle('hidden', !remoteHttp);
+  if (!remoteHttp) els.jupyterAllowHttp.checked = false;
   const existing = jupyter && editingProfile?.jupyter_authenticated && sameJupyterServer();
   els.jupyterClear.parentElement.classList.toggle('hidden', !existing);
   if (!existing) els.jupyterClear.checked = false;
@@ -1898,6 +1903,10 @@ function renderProfileFields() {
     : tr('无需认证时留空', 'Leave blank for servers without authentication');
 }
 
+function needsJupyterHttpConsent(url) {
+  return url.protocol === 'http:' && !jupyterLoopback(url);
+}
+
 function jupyterUrl(raw = els.profileForm.elements.jupyter_url.value.trim()) {
   if (!/^https?:\/\//i.test(raw) || !URL.canParse(raw) || /[\\?#\x00-\x1f]/.test(raw)) {
     throw new Error(tr('请输入完整的 Jupyter 根地址，去掉查询参数和片段，Token 请单独填写。', 'Enter the full Jupyter base URL without a query or fragment. Enter the token separately.'));
@@ -1906,8 +1915,8 @@ function jupyterUrl(raw = els.profileForm.elements.jupyter_url.value.trim()) {
   if (url.username || url.password || url.pathname.split('/').some(segment => ['lab', 'tree', 'notebooks'].includes(segment))) {
     throw new Error(tr('根地址不能包含账号密码或 /lab、/tree、/notebooks 页面路径。', 'Remove credentials and /lab, /tree or /notebooks page paths from the base URL.'));
   }
-  if (url.protocol !== 'https:' && !jupyterLoopback(url)) {
-    throw new Error(tr('远程 Jupyter 需要 HTTPS，只有回环地址可用 HTTP。', 'Use HTTPS for remote Jupyter servers. HTTP is allowed only on loopback addresses.'));
+  if (needsJupyterHttpConsent(url) && !els.jupyterAllowHttp.checked) {
+    throw new Error(tr('请使用 HTTPS，或为此服务器勾选「允许不安全的 HTTP 连接」。', 'Use HTTPS or select “Allow insecure HTTP connections” for this server.'));
   }
   return url.href.endsWith('/') ? url.href : url.href + '/';
 }
@@ -1925,6 +1934,7 @@ function jupyterSettings() {
   const token = els.jupyterToken.value.trim();
   return {
     jupyter_url,
+    jupyter_allow_http: els.jupyterAllowHttp.checked || undefined,
     profile_id: sameJupyterServer() ? editingProfile.id : undefined,
     token: els.jupyterClear.checked ? '' : token || undefined,
   };
@@ -1977,8 +1987,8 @@ async function saveProfile(remove = false) {
       if (!p.name) throw new Error(tr('请输入服务器名称', 'Enter a server name'));
       p.id = id || 'srv-' + crypto.getRandomValues(new Uint32Array(2)).join('-');
       if (els.profileKind.value === 'jupyter') {
-        const {jupyter_url, token} = jupyterSettings();
-        replacement = {id: p.id, name: p.name, jupyter_url};
+        const {jupyter_url, jupyter_allow_http, token} = jupyterSettings();
+        replacement = {id: p.id, name: p.name, jupyter_url, jupyter_allow_http};
         if (token !== undefined) jupyter_auth = {profile_id: p.id, token};
       } else {
         if (!p.ssh_target && !p.remote_host) throw new Error(tr('请输入 SSH 目标或 Codex 主机', 'Enter an SSH target or a Codex host'));
@@ -2012,7 +2022,7 @@ async function saveProfile(remove = false) {
       else profiles[index] = replacement;
     } else profiles.push(replacement);
     const active_profile = remove ? (config.active_profile === id ? 'default' : config.active_profile) : replacement.id;
-    const saved = profiles.map(p => p.jupyter_url ? {id: p.id, name: p.name, jupyter_url: p.jupyter_url} : p);
+    const saved = profiles.map(({jupyter_authenticated, ...profile}) => profile);
     await api('/api/config', { method: 'POST', body: { profiles: saved, active_profile, jupyter_auth } });
     els.jupyterToken.value = '';
     if (remove || (old && old.default_remote_cwd !== form.elements.default_remote_cwd.value.trim())) {
@@ -2036,10 +2046,12 @@ function initProfiles() {
   els.profileNew.addEventListener('click', () => fillProfile(null));
   els.profileKind.addEventListener('change', renderProfileFields);
   els.profileForm.elements.jupyter_url.addEventListener('input', () => {
-    // A pasted token must not follow a later edit of the destination.
+    // Neither a pasted token nor HTTP consent follows a destination edit.
+    els.jupyterAllowHttp.checked = false;
     els.jupyterToken.value = '';
     renderProfileFields();
   });
+  els.jupyterAllowHttp.addEventListener('change', renderProfileFields);
   els.jupyterClear.addEventListener('change', renderProfileFields);
   els.jupyterToken.addEventListener('input', resetJupyterTest);
   els.jupyterTest.addEventListener('click', testJupyter);

@@ -75,8 +75,14 @@ fn update(cfg: &mut Value, delta: &Value) -> Result<()> {
     if let Some(items) = cfg["profiles"].as_array_mut() {
         for item in items.iter_mut().filter_map(Value::as_object_mut) {
             item.remove("jupyter_authenticated");
-            if let Some(Value::String(url)) = item.get_mut("jupyter_url") {
-                *url = jupyter::base_url(url)?.into();
+            let allow_http = item.remove("jupyter_allow_http") == Some(Value::Bool(true));
+            if let Some(Value::String(raw)) = item.get_mut("jupyter_url") {
+                let url = jupyter::base_url(raw, allow_http)?;
+                let remember = jupyter::needs_http_consent(&url);
+                *raw = url.into();
+                if remember {
+                    item.insert("jupyter_allow_http".into(), Value::Bool(true));
+                }
             }
         }
     }

@@ -2221,7 +2221,11 @@ test('Jupyter creates new terminals by default and attaches only the chosen remo
   await page.route('**/api/state', route => route.fulfill({json:snap}));
   let update: (change:object) => void;
   await page.routeWebSocket('**/ws/state', ws => {
-    update = change => ws.send(JSON.stringify({type:'terminal', terminal:{...term,...change}}));
+    update = change => {
+      // Concurrent launch responses also refresh /api/state.
+      snap.terminals.j = {...term,...change};
+      ws.send(JSON.stringify({type:'terminal', terminal:snap.terminals.j}));
+    };
     ws.send(JSON.stringify({type:'state',state:snap}));
   });
   await page.routeWebSocket('**/ws/terminal/j', ws => ws.send(JSON.stringify({type:'init', terminal:term})));
@@ -2269,10 +2273,73 @@ test('Jupyter creates new terminals by default and attaches only the chosen remo
   assert.equal(await page.locator('.connection-status button').count(), 0);
   state('failed','Server unavailable');
   await page.locator('.connection-status').filter({hasText:'Server unavailable'}).waitFor();
-  await page.route('**/api/terminals/j/start', route => route.fulfill({json:{ok:true}}));
+  await page.route('**/api/terminals/j/start', route => {
+    snap.terminals.j = term;
+    return route.fulfill({json:{ok:true}});
+  });
   await Promise.all([page.waitForRequest('**/api/terminals/j/start'), page.getByRole('button',{name:'Reconnect'}).click()]);
   await page.locator('.connection-status').waitFor({state:'hidden'});
   state('exited','');
   assert.match(await page.innerText('.connection-status button'), /new terminal/i);
+  assert.deepEqual(errors, []);
+});
+
+test('Jupyter remote HTTP requires consent for the current destination only', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const probes: unknown[] = [];
+  await page.route('**/api/jupyter/terminals', route => {
+    probes.push(route.request().postDataJSON());
+    return route.fulfill({json:{terminals:[]}});
+  });
+  await page.click('#btn-profiles');
+  await page.click('#profile-new');
+  await page.fill('#profile-form [name=name]', 'Lab');
+  await page.selectOption('#profile-kind', 'jupyter');
+  const address = page.locator('[name=jupyter_url]');
+  const allow = page.locator('#jupyter-allow-http');
+  const test = page.locator('#jupyter-test');
+  const url = 'http://10.0.0.8:8888/user/demo/';
+  for (const safe of ['https://lab.example.org/', 'http://localhost:8888/', 'http://[::1]:8888/']) {
+    await address.fill(safe);
+    assert.ok(await allow.isHidden());
+  }
+  await address.fill(url);
+  assert.ok(await allow.isVisible());
+  assert.ok(!await allow.isChecked());
+  assert.match(await page.innerText('#jupyter-http-warning'), /Token.*明文/);
+  await test.click();
+  await page.locator('#profile-error').filter({hasText:'HTTP'}).waitFor();
+  await page.click('#profile-save');
+  await page.locator('#profile-error').filter({hasText:'HTTP'}).waitFor();
+  assert.deepEqual(probes, []);
+  assert.deepEqual((await api('config')).config.profiles, []);
+  await allow.check();
+  await test.click();
+  await page.locator('#jupyter-result').filter({hasText:'0'}).waitFor();
+  assert.deepEqual(probes, [{jupyter_url:url, jupyter_allow_http:true}]);
+  await page.click('#profile-save');
+  const edit = page.getByRole('button', {name:'编辑 Lab'});
+  await edit.waitFor();
+  const profile = (await api('config')).config.profiles[0];
+  assert.equal(profile.jupyter_allow_http, true);
+  await page.click('#profile-new');
+  await page.fill('#profile-form [name=name]', 'Other');
+  await page.selectOption('#profile-kind', 'jupyter');
+  await address.fill('https://other.example.org/');
+  await page.click('#profile-save');
+  await edit.click();
+  await allow.waitFor();
+  assert.ok(await allow.isChecked());
+  await allow.uncheck();
+  await test.click();
+  await page.locator('#profile-error').filter({hasText:'HTTP'}).waitFor();
+  await allow.check();
+  await page.fill('#jupyter-token', 'test-only');
+  await address.fill('http://other.example.org/');
+  assert.ok(!await allow.isChecked());
+  assert.equal(await page.inputValue('#jupyter-token'), '');
+  await test.click();
+  await page.locator('#profile-error').filter({hasText:'HTTP'}).waitFor();
+  assert.equal(probes.length, 1);
   assert.deepEqual(errors, []);
 });

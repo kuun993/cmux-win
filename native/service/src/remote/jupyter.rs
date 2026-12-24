@@ -1,5 +1,5 @@
-//! Jupyter Server REST and terminal socket transport. Only profile IDs and
-//! server roots live in config. Session credentials never enter a terminal spec.
+//! Jupyter Server REST and terminal socket transport. Only profile settings
+//! live in config. Session credentials never enter a terminal spec.
 use super::*;
 use axum::http::{HeaderValue, header};
 use reqwest::{Client, Method, redirect::Policy};
@@ -12,7 +12,17 @@ pub(crate) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 pub(super) type Tokens = HashMap<String, HeaderValue>;
 const TIMEOUT: Duration = Duration::from_secs(12);
 
-pub(super) fn base_url(raw: &str) -> Result<Url> {
+pub(super) fn needs_http_consent(url: &Url) -> bool {
+    url.scheme() == "http"
+        && !match url.host() {
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(Host::Domain("localhost")) => true,
+            _ => false,
+        }
+}
+
+pub(super) fn base_url(raw: &str, allow_http: bool) -> Result<Url> {
     ensure!(
         raw.len() <= 2048 && !raw.contains(['\\', '?', '#']) && !raw.chars().any(char::is_control),
         "请填写 Jupyter 服务根地址，令牌请单独填写"
@@ -22,15 +32,13 @@ pub(super) fn base_url(raw: &str) -> Result<Url> {
         url.username().is_empty() && url.password().is_none() && url.host().is_some(),
         "请输入不含账号密码的 Jupyter 地址"
     );
-    let local = match url.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(Host::Domain("localhost")) => true,
-        _ => false,
-    };
     ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && local),
-        "远程 Jupyter 需要 HTTPS，只有本机回环地址可用 HTTP"
+        matches!(url.scheme(), "http" | "https"),
+        "Jupyter 仅支持 HTTP 或 HTTPS"
+    );
+    ensure!(
+        allow_http || !needs_http_consent(&url),
+        "请使用 HTTPS，或为该 Jupyter 服务器勾选「允许不安全的 HTTP 连接」"
     );
     ensure!(
         !url.path()
@@ -122,12 +130,18 @@ pub(crate) struct Server {
     auth: Option<HeaderValue>,
 }
 
+impl Profile {
+    pub(super) fn jupyter_base_url(&self) -> Result<Url> {
+        base_url(&self.jupyter_url, self.jupyter_allow_http)
+    }
+}
+
 impl Remote {
     pub(crate) fn jupyter_server(&self, spec: &Value) -> Result<Server> {
         let state = self.state.lock().unwrap();
         let profile = state.bound(spec)?;
         Ok(Server {
-            base: base_url(&profile.jupyter_url)?,
+            base: profile.jupyter_base_url()?,
             auth: state.jupyter_tokens.get(&profile.id).cloned(),
         })
     }
@@ -141,8 +155,11 @@ pub(super) async fn list(State(remote): State<Remote>, Json(data): Json<Value>) 
             .map(|v| state.profile(v))
             .transpose()?;
         let base = match data.get("jupyter_url") {
-            Some(v) => base_url(v.as_str().unwrap_or_default())?,
-            None => base_url(&saved.context("请选择 Jupyter 服务器")?.jupyter_url)?,
+            Some(v) => base_url(
+                v.as_str().unwrap_or_default(),
+                data["jupyter_allow_http"] == true,
+            )?,
+            None => saved.context("请选择 Jupyter 服务器")?.jupyter_base_url()?,
         };
         let auth = match data.get("token") {
             Some(token) => authorization(token)?,

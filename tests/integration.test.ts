@@ -309,6 +309,9 @@ test('Jupyter profiles scope temporary authentication to one server and never pe
   await assert.rejects(list({jupyter_url:new URL('/redirect/', jupyter_url).href, token}), /重定向/);
   assert.deepEqual(await list({jupyter_url, token}), expected);
   assert.equal((await api('config')).config.profiles.length, 0);
+  for (const flag of [undefined, false, 1, 'true']) {
+    await assert.rejects(list({jupyter_url:'http://remote.invalid/', jupyter_allow_http:flag}), /400.*HTTPS/);
+  }
   const selected = {profile_id: 'jp'};
   const saved = await api('config', {profiles: [profile], active_profile:'jp', jupyter_auth:{...selected, token}});
   assert.equal(saved.config.profiles[0].jupyter_authenticated, true);
