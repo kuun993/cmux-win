@@ -448,7 +448,8 @@ async fn reconnect(app: App, tid: String, generation: u64, delay: u64) {
         app.emit(json!({"type":"terminal","terminal":term.meta()}));
         return;
     }
-    // A resumed Codex thread has its own acknowledgement and timeout.
+    // Asynchronous Jupyter connections and resumed Codex threads have
+    // their own acknowledgement and timeout.
     if term.state == "restoring" {
         app.emit(json!({"type":"terminal","terminal":term.meta()}));
         return;
@@ -619,3 +620,6 @@ pub async fn serve(paths: Paths) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod jupyter_tests;

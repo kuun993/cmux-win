@@ -1,27 +1,27 @@
 # cmux-win
 
-English | [简体中文](README.zh-CN.md)
+English | [Simplified Chinese](README.zh-CN.md)
 
-A Windows workspace for local, WSL and SSH terminals, Git worktrees and coding agents. The installer pairs Tauri 2 and WebView2 with a Rust ConPTY helper. Closing the window leaves the Rust workspace service and its terminals running.
+A Windows workspace for local, WSL, SSH and Jupyter terminals, Git worktrees and coding agents. The installer pairs Tauri 2 and WebView2 with a Rust ConPTY helper. Closing the window leaves the Rust workspace service and its terminals running.
 
 ## Work on Windows
 
-Open a folder from Explorer, choose a WSL distribution, connect to an SSH host or start a task from the home screen. Use `Ctrl+K` for commands and `cmux doctor` or **诊断** for environment checks. The WebView2 desktop window can minimize to the tray and register `Ctrl+Alt+M` for the current session. Use `cmux resources` to inspect the server and terminal counts.
+Open a folder from Explorer, choose a WSL distribution, connect to an SSH host or start a task from the home screen. Use `Ctrl+K` for commands and `cmux doctor` or **Diagnostics** for environment checks. The WebView2 desktop window can minimize to the tray and register `Ctrl+Alt+M` for the current session. Use `cmux resources` to inspect the server and terminal counts.
 
 - The [file panel](docs/workspace-files.md) transfers individual files up to 32 MiB across local, WSL and SSH roots. Drop files, paste screenshots, or view and edit text.
 - [Parallel tasks](docs/workspace-tasks.md) use separate local Git worktrees, branches, terminals and ports, up to eight per batch. Inspect diffs, query PRs with gh, return review notes to the selected agent, or opt into starting a trusted service and verifying its page.
-- Explicit loopback addresses in terminal output become preview buttons. The [browser panel](docs/browser.md) shows the same page as the agent, with manual takeover and resume. Verify actual behavior after the page loads.
+- Local, SSH and remote Codex tabs show preview buttons for loopback addresses in terminal output. The [browser panel](docs/browser.md) shows the same page as the agent, with manual takeover and resume. Verify actual behavior after the page loads.
 
-To switch from the default Simplified Chinese interface, open **配置 → 界面语言 / Language**, choose **English** and click **保存配置**. Use **Settings → Language → Save settings** to change it again. The preference is local to this client. Switching languages keeps terminals running and preserves commands, names and user content. Terminal output and some system or service messages remain in their original language.
+To switch to English, click the gear icon in the lower-left corner, find **Language**, select **English** and click **Save settings**. The language setting applies only to this client. Switching languages keeps terminals running and preserves commands, names and user content. Terminal output and some service messages stay in their original language.
 
 ## Runtime
 
 | Component | Implementation | Compatibility |
 |---|---|---|
 | Desktop | Tauri 2 with native frame, notifications, tray and global shortcut | Edge opens the workspace if the desktop host is unavailable. Set `CMUX_WIN_WINDOW=edge` to select Edge directly |
-| Terminal | Rust ConPTY helper per terminal with TypeScript and xterm.js | Build `native/pty` with the service when running from source |
+| Terminal | Rust ConPTY helper for local processes, WebSockets for Jupyter and xterm.js for rendering | Build `native/pty` with the service when running from source |
 | UI | TypeScript workspace layout, transport, onboarding and diagnostics. React task panel | File, browser and some workspace controls still use JavaScript |
-| Service | Rust CLI, HTTP and WebSocket APIs, SSH forwarding and Codex proxy | Existing profiles, layouts and CLI entry points remain available |
+| Service | Rust CLI, HTTP and WebSocket APIs, SSH forwarding, Jupyter connections and Codex proxy | Existing profiles, layouts and CLI entry points remain available |
 | Worker | TypeScript handles tasks, file operations and browser automation on demand | The Windows package bundles Node.js 24 and `playwright-core` |
 | Storage | JSON workspaces and tasks, optional encrypted scrollback in SQLite | Reads legacy inline history. Back up the data directory before downgrading |
 
@@ -31,6 +31,7 @@ See the [runtime guide](docs/runtime.md) for build, testing and rollback instruc
 
 - **Workspace tree**: workspaces → split panes → tabs, with draggable split ratios
 - **SSH workspaces** use OpenSSH, per-tab server profiles and optional tmux sessions that survive a disconnect.
+- **[Jupyter terminals](#jupyter-terminals)** let you start a shell or attach to a running one by name. Closing the tab leaves the remote shell running.
 - **Remote Codex**: launches `codex --remote ws://127.0.0.1:<proxy_port>` through a local loopback proxy to a remote `codex app-server` WebSocket endpoint; supports your existing remote auth, skills and environment
 - **Codex message colors** follow the light or dark theme for recognized user turns and image labels, including scrollback. Manual launches in PowerShell or SSH keep the shell's own palette.
 - **Local terminals**: PowerShell, CMD, Git Bash, WSL (auto-detected; selectable in Settings)
@@ -48,7 +49,7 @@ See the [runtime guide](docs/runtime.md) for build, testing and rollback instruc
 
 Programs using [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) can report ready, working, waiting for input, done or failed. The sidebar follows the root turn. A child agent completing its work does not finish the parent turn. A completed turn can leave the CLI open for another prompt. Remote Codex also uses live thread and turn events from its proxy.
 
-When only a long-lived child process is detected, PowerShell, CMD and Git Bash show **程序运行中**. Silence or words in the terminal output never count as completion. This process check excludes shell built-ins, WSL and remote processes.
+PowerShell, CMD and Git Bash show **Program running** when the only activity signal is a long-lived child process. Silence or words in the terminal output never count as completion. This process check excludes shell built-ins, WSL and remote processes.
 
 For local CLIs without working status reporting, use the optional commands below. Each prints a snippet to merge into the existing user configuration. Preserve other hooks and restart the CLI. In a local cmux-win PowerShell without `cmux` on PATH, use `& $env:CMUX_WIN_EXE cli agent-hook-config claude` or substitute the appropriate provider.
 
@@ -63,7 +64,7 @@ Review and trust Codex hooks in `/hooks`. The Windows Codex and Gemini snippets 
 
 ## Windows installer
 
-Choose the install folder and an optional desktop shortcut on first install. Rerun setup to update, repair or uninstall. Use **配置 → 版本与更新** to check for updates and select stable or preview builds. Automatic installation is opt-in for signed releases. Test builds require a manual download. See the [Windows x64 guide](docs/delivery.md) and [Releases](https://github.com/kuun993/cmux-win/releases).
+Choose the install folder and an optional desktop shortcut on first install. Rerun setup to update, repair or uninstall. Use **Settings → Version and updates** to check for updates and select stable or preview builds. Automatic installation is opt-in for signed releases. Test builds require a manual download. See the [Windows x64 guide](docs/delivery.md) and [Releases](https://github.com/kuun993/cmux-win/releases).
 
 ## Run from source
 
@@ -108,13 +109,24 @@ Copy `config.example.json` to `config.json` (ignored by git) and edit:
 | `restore_sessions` | Restore workspaces/terminals on server restart |
 | `restore_history` | Opt into user-bound Windows DPAPI encryption of up to 32,768 characters of passive scrollback per tab |
 
-In **Settings**, expand **其他配置** for session recovery and uploads, or **高级配置** for history, caching and network settings. For local port changes, choose **Save and restart**. The workbench waits for the new service to respond before reloading. If you change the workbench HTTP port, reopen cmux-win.
+In **Settings**, expand **Other settings** for session recovery and uploads, or **Advanced settings** for history, caching and network settings. For local port changes, choose **Save and restart**. The workbench waits for the new service to respond before reloading. If you change the workbench HTTP port, reopen cmux-win.
 
 Scrollback and buffer limits take effect on save. Lowering either limit can permanently discard older output. By default the client keeps two recent background views with their scroll positions and selections. This local preference allows 0, 1, 2 or 4 views. Other tabs rebuild off screen and appear once their buffered output is ready. You can still scroll up through retained history. Long lines and control sequences can reduce the number of lines available. When scrolling beyond Windows Terminal's native history, xterm.js displays older lines until you scroll back into range. The separate `restore_history` option controls recovery after a service restart.
 
+## Jupyter terminals
+
+Choose **Manage servers → Add server → Connection type → Jupyter Server**. This connects directly to the server without kubeconfig, SSH or a local Python installation.
+
+1. Enter a name and the server root. For a JupyterLab page at `https://example.org/user/demo/lab/tree/demo.ipynb`, use `https://example.org/user/demo/`. Use HTTPS for remote servers. For a trusted network that only offers HTTP, select **Allow insecure HTTP connections** before testing or saving. This sends the token, commands and output in plain text. The setting is off by default, applies to this server only and resets when you edit the address. Loopback HTTP needs no opt-in.
+2. Enter a token for the user server in the Token field. Leave it blank for servers without authentication. Keep credentials out of the URL. **Test connection** only lists terminals. After **Save and select**, choose **New Jupyter terminal** or **Attach to existing terminal** and pick a terminal by name.
+3. Closing a tab disconnects it. Run `exit` in the shell to end it. After a network interruption, cmux-win retries the same terminal after 1, 2, 4, 8 and 16 seconds. It does not resend keystrokes typed while disconnected. Server restarts and idle culling can end remote sessions.
+4. The cmux-win service only keeps the token in memory. After a service restart, restored tabs are paused. Edit the connection to re-enter the token, verify the terminal name still identifies your session and reconnect.
+
+Enable terminals and WebSocket access on the server. For JupyterHub, start your user server first and use its base URL. Browser sign-in, remote file browsing and port forwarding are unavailable for Jupyter connections. If the connection test succeeds but the shell fails to open, check terminal permissions and WebSocket forwarding on the reverse proxy.
+
 ## SSH and server profiles
 
-Open **管理服务器** in the sidebar to see the default connection and all saved servers. **当前选用** marks the selection for new terminals. Choose **选用** to switch, **配置** to change the default connection, **编辑** to edit or delete a saved server, or **添加服务器** to add one.
+Open **Manage servers** in the sidebar to see all saved connections. **Active** marks the server used for new terminals. Choose **Use** to switch servers, **Settings** to configure the default connection, **Edit** to change or remove a saved server, or **Add server** to create a connection.
 
 Existing tabs, uploads, previews and saved layouts stay bound to their original server. Close its tabs before changing a connection target. The top-level configuration remains the `default` profile for existing installations.
 
@@ -226,7 +238,7 @@ cmux-win cli close <workspace_id>
 |---|---|
 | `Ctrl+K` | Command palette |
 | `Ctrl+C` | Copy selected terminal text to the local clipboard. With no selection, send the interrupt key. |
-| `Ctrl+V` | Paste text in local shells, custom commands and local tasks. SSH and remote Codex tabs forward the key to the program. |
+| `Ctrl+V` | Paste text in local shells, custom commands and local tasks. SSH, Jupyter and remote Codex tabs forward the key to the program. |
 | `Ctrl+Shift+V` | Paste clipboard text in local and remote terminals. |
 | `Shift` + drag | Select text when a terminal application handles the mouse. |
 | `Shift+Enter` | Send Alt+Enter (ESC followed by CR) to insert a newline in programs that support it. Choose Ctrl+Enter or Alt+Enter in Settings, or let the terminal program handle the key. |
@@ -252,13 +264,14 @@ Standalone commands can be remembered per workspace and per shell. In an older e
 
 ## Session restore
 
-A resumed Codex tab shows **恢复中** while waiting for its thread status. When **诊断 → 恢复终端输出** was enabled before restart, **上次输出** displays up to 32,768 saved characters even if a full-screen program clears the terminal.
+A resumed Codex tab shows **Restoring** while it waits for the thread status. If you enabled **Diagnostics → Restore terminal output** before restarting, **Previous output** shows up to 32,768 saved characters, even after a full-screen program clears the terminal.
 
 If a snapshot is unreadable, the service tries the previous valid `state.backup` and reports recovery in Diagnostics. Optional scrollback also uses DPAPI. Task prompts, open tab commands, notifications, paths and layouts remain local metadata. Keep credentials out of those fields. Restored task and service terminals require manual confirmation.
 
 When `restore_sessions` is enabled, the local proxy correlates successful Codex requests with their originating tab. The CLI sends a temporary per-process identifier to the proxy. Only the configured server token goes upstream. Neither value is saved in workspace state.
 
 - Codex tabs resume their saved thread IDs, even in the same directory. A new tab with no turns reopens empty. Older state files without an ID open the session picker. An ID must still exist on the configured remote.
+- [Jupyter tabs](#jupyter-terminals) stay paused after a service restart. Re-enter the token in **Manage servers** if required, then select **Reconnect** on the tab.
 - Restored custom commands stay paused. Select **Review and run** to inspect the command, then **Run command** to run it once. Explicitly creating a workspace from a template still runs its commands.
 - If a terminal fails to launch during restore, the tab stays available for retry. The API accepts `POST /api/terminals/{tid}/start` for a paused or failed tab. Starting it twice returns HTTP 409. Use POST for restart as well.
 - If a template fails to launch, cmux-win closes the terminals it started for that template. This cannot undo side effects of commands that already ran.

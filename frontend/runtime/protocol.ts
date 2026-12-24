@@ -17,7 +17,7 @@ export type Layout =
 export interface TerminalInfo {
   id: string;
   workspace_id: string;
-  kind: 'shell' | 'custom' | 'ssh' | 'codex' | 'task';
+  kind: 'shell' | 'custom' | 'ssh' | 'codex' | 'jupyter' | 'task';
   state: string;
   alive: boolean;
   activity_source?: 'terminal' | 'process' | 'program' | 'proxy';
@@ -30,7 +30,7 @@ export interface TerminalInfo {
   terminal_scrollback?: number;
   has_restored_output?: boolean;
   preview_urls?: string[];
-  spec: {profile_id?: string; task_id?: string; local_cwd?: string; shell_profile?: string};
+  spec: {profile_id?: string; jupyter_terminal?: string; task_id?: string; local_cwd?: string; shell_profile?: string};
 }
 interface Notice {
   id: string;
@@ -123,7 +123,14 @@ export function parseStateEvent(text: string): StateEvent | undefined {
 }
 
 export interface Shell {id: string; label: string; available: boolean}
-export interface Profile {id: string; name: string; ssh_target?: string}
+export interface Profile {
+  id: string;
+  name: string;
+  ssh_target?: string;
+  jupyter_url?: string;
+  jupyter_allow_http?: boolean;
+  jupyter_authenticated?: boolean;
+}
 interface Doctor {
   shell_profiles: Shell[];
   wsl_distros: string[];
@@ -149,6 +156,7 @@ export interface UpdateStatus {
 }
 type Responses = {
   '/api/state': Snapshot;
+  '/api/jupyter/terminals': {terminals: {name: string}[]};
   '/api/workspaces': {workspace: Workspace; terminal: TerminalInfo};
   '/api/doctor': Doctor;
   '/api/doctor/ssh': Record<string, boolean>;

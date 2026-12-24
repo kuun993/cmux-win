@@ -79,7 +79,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
     <h1>${label('从哪里开始？', 'Where would you like to start?')}</h1>
     <div class="studio-choices">
       ${tool('project', label('打开本机项目', 'Open a local project'), 'folder', label('选择目录和终端', 'Choose a folder and terminal'))}
-      ${tool('ssh', label('连接开发机', 'Connect to a server'), 'server', label('复用 SSH 配置', 'Use your SSH settings'))}
+      ${tool('ssh', label('连接开发机', 'Connect to a server'), 'server', 'SSH / Codex / Jupyter')}
       ${tool('wsl', label('进入 WSL', 'Open WSL'), 'terminal', label('选择 Linux 发行版', 'Choose a Linux distribution'))}
       ${tool('create', label('新建并行任务', 'New parallel tasks'), 'code', label('独立分支和工作目录', 'Separate branches and folders'))}
     </div>
@@ -370,7 +370,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
   get('studio-recheck').onclick = () => diagnostics().catch(report);
   function update(ws: Workspace | null, term?: TerminalInfo) {
     home.hidden = !!ws;
-    const urls = term?.alive ? term.preview_urls || [] : [];
+    const urls = term?.alive && term.kind !== 'jupyter' ? term.preview_urls || [] : [];
     const profile_id = terminalBrowserProfile(term);
     const task_id = ws?.task_id;
     const key = JSON.stringify([ws?.id, term?.id, profile_id, urls, task_id, document.documentElement.lang]);

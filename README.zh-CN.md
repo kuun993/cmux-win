@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进同一个工作台。桌面宿主使用 Tauri 2 和 WebView2。Rust 服务管理工作区和 ConPTY 终端，关闭窗口后终端继续运行。
+cmux-win 把 Windows、WSL、SSH 和 Jupyter 终端、Git 工作树及 Agent 页面放进同一个工作台。桌面宿主使用 Tauri 2 和 WebView2。Rust 服务管理工作区和 ConPTY 终端，关闭窗口后终端继续运行。
 
 ### Windows 工作台
 
@@ -14,7 +14,7 @@ cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进�
 
 在本地或远程终端中，拖动选中文字后按 `Ctrl+C` 可复制到本机剪贴板。没有选区时，`Ctrl+C` 会向终端发送中断信号。如果程序接管了鼠标，请按住 `Shift` 拖动选取。
 
-本机终端、自定义命令和本机任务可用 `Ctrl+V` 或 `Ctrl+Shift+V` 粘贴文字。SSH 和远端 Codex 标签用 `Ctrl+Shift+V` 粘贴文字，`Ctrl+V` 留给远端程序处理。
+本机终端、自定义命令和本机任务可用 `Ctrl+V` 或 `Ctrl+Shift+V` 粘贴文字。SSH、Jupyter 和远端 Codex 标签用 `Ctrl+Shift+V` 粘贴文字，`Ctrl+V` 留给远端程序处理。
 
 通过「远程 Codex」打开的标签会让可识别的用户消息和图片标签跟随深浅主题，切换主题时历史消息也会一起换色。在 PowerShell 或 SSH 中手动运行 Codex 时保留原有终端配色。
 
@@ -31,9 +31,9 @@ cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进�
 | 部分 | 当前实现 | 兼容方式 |
 |---|---|---|
 | 桌面 | [Tauri 2 原生窗口](native/desktop/README.md)、托盘、通知、快捷键 | 宿主不可用时尝试 Edge，可用 `CMUX_WIN_WINDOW=edge` 指定 Edge |
-| 终端 | Rust 子进程持有 ConPTY，TypeScript 和 xterm.js 渲染 | 源码版需同时构建 `native/pty` 和服务 |
+| 终端 | 本机进程使用 ConPTY，Jupyter 使用 WebSocket，xterm.js 负责渲染 | 源码版需同时构建 `native/pty` 和服务 |
 | 工作台 | TypeScript 处理工作区树、连接、启动与诊断，React 负责任务面板 | 文件面板、浏览器面板和部分工作区控件保留 JavaScript |
-| 服务 | Rust 提供 CLI、HTTP、WebSocket、SSH 转发和 Codex 代理 | 沿用现有服务器配置、工作区布局及命令入口 |
+| 服务 | Rust 提供 CLI、HTTP、WebSocket、SSH 转发、Jupyter 连接和 Codex 代理 | 沿用现有服务器配置、工作区布局及命令入口 |
 | 后台任务 | TypeScript 按需处理任务、文件操作和浏览器自动化 | Windows 安装包随附 Node.js 24 和 `playwright-core` |
 | 数据 | 工作区和任务保留 JSON，启用的加密输出单独写入 SQLite | 可读取旧版内嵌历史。回退旧版前请备份整个数据目录 |
 
@@ -43,6 +43,7 @@ cmux-win 把 Windows、WSL 和 SSH 终端、Git 工作树及 Agent 页面放进�
 
 - **工作区树**：工作区 → 分屏面板 → 标签页，支持拖动调整分屏比例
 - **SSH 工作区**支持多服务器、按标签绑定连接和断线重连，可用远端 tmux 保留进程。
+- **[Jupyter 终端](#jupyter-终端)** 支持新建 Shell 或按编号接入已有终端。关闭标签只断开连接，远端 Shell 继续运行。
 - **远程 Codex**：通过本机回环代理连接远端 `codex app-server` WebSocket，沿用远端登录、模型、Skills 和文件环境
 - **本地终端**：PowerShell、CMD、Git Bash、WSL（自动检测，可在配置里选择默认终端）
 - **运行命令**支持多行。用 `Enter` 换行，按 `Ctrl+Enter` 或点「创建并运行」在所选本地终端执行。
@@ -116,6 +117,17 @@ npm start
 
 历史和缓存设置保存后立即生效。默认在本机保留最近 2 个后台终端视图，可选 0、1、2 或 4 个。「后台保留视图」让最近使用的终端保留画面、滚动位置和选区，切回更快。其他标签会在后台从输出缓存重建画面，完成后再显示。你仍可向上滚动查看保留的历史，实际可回看的行数取决于缓存大小、每行长度和控制序列。调小上限可能丢弃早期记录，调大后无法找回。重启服务后能恢复的输出由 `restore_history` 单独控制。
 
+### Jupyter 终端
+
+在侧栏依次选择「管理服务器 → 添加服务器 → 连接类型 → Jupyter Server」。连接直接使用 Jupyter 服务，无需 kubeconfig、SSH 或本机 Python。
+
+1. 填写服务器名称和根地址。例如 JupyterLab 地址为 `https://example.org/user/demo/lab/tree/demo.ipynb` 时，填写 `https://example.org/user/demo/`。远程连接建议使用 HTTPS。若可信网络中的服务器只提供 HTTP，请在测试或保存前勾选「允许不安全的 HTTP 连接」。Token、命令和终端输出会以明文传输。选项默认关闭，只对当前服务器生效，修改地址后需重新勾选。本机回环地址可直接使用 HTTP。
+2. 在 Token 一栏填写该用户服务接受的令牌，免认证时留空。不要把令牌放进 URL。「测试连接」只读取终端列表。「保存并选用」后可新建终端，也可以「接入已有终端」并选择终端编号。
+3. 关闭标签只断开连接。在 Shell 中执行 `exit` 可结束它。网络中断后，工作台会间隔 1、2、4、8、16 秒尝试接回原终端，断线期间的按键不会补发。Jupyter 的空闲清理策略和服务重启均可能结束终端。
+4. Token 只保存在本次 cmux-win 服务的内存中。服务重启后标签暂停，请先在「管理服务器」编辑该连接，补填 Token，再确认远端终端仍对应原会话并重新连接。
+
+服务器需要启用终端并允许 WebSocket。使用 JupyterHub 时，请先启动个人服务，使用其实际根地址。仅支持终端连接，暂不支持网页登录、远端文件面板或端口转发。如果测试连接成功却打不开终端，请检查终端执行权限和反向代理的 WebSocket 转发设置。
+
 ### SSH 和多服务器
 
 打开侧栏「管理服务器」即可看到默认连接和所有已添加的服务器。列表会标出「当前选用」，点「选用」可直接切换。默认连接点「配置」修改，其他连接点「编辑」修改或删除。点「添加服务器」才会打开新建表单。
@@ -176,6 +188,7 @@ npm start -- cli new codex /work --profile default
 开启 `restore_sessions` 后，重启服务时按以下方式恢复：
 
 - 同目录的 Codex 标签各自恢复原会话。没有发起过对话的新标签重新打开为空白会话，缺少 ID 的旧记录打开会话选择器。已保存的会话需要在当前远端仍然存在。
+- [Jupyter 标签](#jupyter-终端)保持暂停。需要认证时先在「管理服务器」补填 Token，再点标签里的「重新连接」。
 - 自定义命令暂停执行。点「查看并运行」核对命令，确认后执行一次。主动从模板新建工作区时仍会执行模板命令。
 - 终端启动失败时保留标签和错误提示，修复环境后可重试。暂停或启动失败的标签也可以通过 `POST /api/terminals/{tid}/start` 启动，重复启动返回 HTTP 409。重启终端同样需要使用 POST。
 - 模板启动失败会关闭本次创建的终端。已经执行的命令产生的文件等变更无法自动撤销。

@@ -1,4 +1,5 @@
 //! Remote configuration, launch bindings and loopback-only transport endpoints.
+pub(crate) mod jupyter;
 mod profile;
 mod proxy;
 mod shell;
@@ -69,6 +70,20 @@ fn update(cfg: &mut Value, delta: &Value) -> Result<()> {
     for (key, old) in cfg.as_object_mut().unwrap() {
         if let Some(v) = values.get(key) {
             *old = v.clone();
+        }
+    }
+    if let Some(items) = cfg["profiles"].as_array_mut() {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            item.remove("jupyter_authenticated");
+            let allow_http = item.remove("jupyter_allow_http") == Some(Value::Bool(true));
+            if let Some(Value::String(raw)) = item.get_mut("jupyter_url") {
+                let url = jupyter::base_url(raw, allow_http)?;
+                let remember = jupyter::needs_http_consent(&url);
+                *raw = url.into();
+                if remember {
+                    item.insert("jupyter_allow_http".into(), Value::Bool(true));
+                }
+            }
         }
     }
     for k in ["port", "proxy_port", "remote_port"] {
@@ -157,6 +172,7 @@ pub enum CodexActivity {
 struct StateData {
     cfg: Value,
     profiles: Vec<Profile>,
+    jupyter_tokens: jupyter::Tokens,
     sessions: HashMap<String, Session>,
     forwards: HashMap<(String, u16), Forward>,
     proxy_error: Option<String>,
@@ -235,6 +251,7 @@ impl Remote {
             state: Arc::new(Mutex::new(StateData {
                 cfg,
                 profiles,
+                jupyter_tokens: HashMap::new(),
                 sessions: HashMap::new(),
                 forwards: HashMap::new(),
                 proxy_error: None,
@@ -334,7 +351,12 @@ impl Remote {
             .into_iter()
             .filter_map(|(k, p)| (cfg[k] != p).then_some(k))
             .collect();
-        json!({"config":cfg,"config_file":self.file,"running_port":self.port,"running_proxy_port":self.proxy_port,
+        let mut public = cfg.clone();
+        self.state
+            .lock()
+            .unwrap()
+            .mark_jupyter_auth(&mut public["profiles"]);
+        json!({"config":public,"config_file":self.file,"running_port":self.port,"running_proxy_port":self.proxy_port,
             "restart_required":!restart_fields.is_empty(),"restart_fields":restart_fields,
             "token_exists":expand(field(cfg,"token_file")).is_file(),"shell_profiles":shell::shells()})
     }
@@ -347,6 +369,9 @@ impl Remote {
             return Err(bad("加密历史仅在 Windows 可用"));
         }
         let list = profile::profiles(&cfg).map_err(bad)?;
+        let tokens = state
+            .updated_tokens(&list, delta.get("jupyter_auth"))
+            .map_err(bad)?;
         for s in state.sessions.values() {
             let old = state
                 .profiles
@@ -383,6 +408,7 @@ impl Remote {
                 .is_some_and(|p| list.contains(p))
         });
         state.profiles = list;
+        state.jupyter_tokens = tokens;
         state.cfg = cfg.clone();
         drop(state);
         let mut result = self.payload(&cfg);
@@ -397,8 +423,10 @@ impl Remote {
     pub async fn status(&self) -> Value {
         let (mut list, cfg, active) = {
             let state = self.state.lock().unwrap();
+            let mut profiles = json!(state.profiles);
+            state.mark_jupyter_auth(&mut profiles);
             (
-                json!(state.profiles),
+                profiles,
                 state.cfg.clone(),
                 state.profile(&Value::Null).unwrap().clone(),
             )
@@ -441,6 +469,10 @@ impl Remote {
                 get(config_get).post(config_post).layer(Extension(book)),
             )
             .route("/api/profiles/select", post(select_profile))
+            .route(
+                "/api/jupyter/terminals",
+                post(jupyter::list).layer(DefaultBodyLimit::max(32 * 1024)),
+            )
             .route("/api/doctor", get(shell::doctor))
             .route("/api/doctor/ssh", post(shell::ssh_check))
             .route("/api/port-forward", post(transport::port_forward))

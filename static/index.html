@@ -71,9 +71,12 @@
           <button class="btn primary span2 hidden" id="btn-project" data-tool="project"><svg class="icon"><use href="#i-folder"/></svg>打开项目目录</button>
           <button id="btn-codex" class="btn primary span2" title="新建独立工作区：远程 Codex" disabled><svg class="icon"><use href="#i-sparkles"/></svg><span>远程 Codex</span></button>
           <button id="btn-ssh" class="btn pair hidden" title="新建独立工作区：SSH"><svg class="icon"><use href="#i-server"/></svg><span>SSH</span></button>
+          <button id="btn-jupyter" class="btn primary span2 hidden"><svg class="icon"><use href="#i-terminal"/></svg><span>新建 Jupyter 终端</span></button>
+          <button id="btn-jupyter-attach" class="btn span2 hidden"><svg class="icon"><use href="#i-server"/></svg><span>接入已有终端</span></button>
           <button id="btn-shell" class="btn" title="新建独立工作区：本地终端"><svg class="icon"><use href="#i-terminal"/></svg><span id="shell-btn-label">PowerShell</span></button>
           <button id="btn-custom" class="btn subtle" title="在新工作区运行单行或多行命令"><svg class="icon"><use href="#i-code"/></svg><span>运行命令</span></button>
         </div>
+        <div id="jupyter-note" class="profile-hint hidden">关闭标签只会断开连接，远端终端继续运行。</div>
       </section>
 
       <nav id="studio-tools" aria-label="开发工具">
@@ -123,12 +126,13 @@
           <div class="action-group">
             <button id="btn-add-codex" class="btn small icon-label" title="在当前面板新建远程 Codex 标签"><svg class="icon"><use href="#i-plus"/></svg><span>Codex</span></button>
             <button id="btn-add-ssh" class="btn small icon-label hidden" title="在当前面板新建 SSH 标签"><svg class="icon"><use href="#i-server"/></svg><span>SSH</span></button>
+            <button id="btn-add-jupyter" class="btn small icon-label hidden"><svg class="icon"><use href="#i-plus"/></svg><span>Jupyter</span></button>
             <button id="btn-add-shell" class="btn small icon-label" title="在当前面板新建 PowerShell 标签"><svg class="icon"><use href="#i-terminal"/></svg><span>终端</span></button>
             <button id="btn-upload" class="btn small icon-only" title="上传本地文件到远端"><svg class="icon"><use href="#i-upload"/></svg></button>
             <button id="btn-browser" class="btn small icon-only" title="内置浏览器 / 远端端口预览"><svg class="icon"><use href="#i-globe"/></svg></button>
           </div>
           <div class="action-group">
-            <select id="split-kind" class="hidden" aria-label="分屏终端类型" title="分屏终端类型"><option value="codex">Codex</option><option value="ssh">SSH</option><option value="shell">本机</option></select>
+            <select id="split-kind" class="hidden" aria-label="分屏终端类型" title="分屏终端类型"><option value="codex">Codex</option><option value="ssh">SSH</option><option value="jupyter" hidden>Jupyter</option><option value="shell">本机</option></select>
             <button id="btn-split-row" class="btn small icon-label" title="向右分屏"><svg class="icon"><use href="#i-split-row"/></svg><span>右分屏</span></button>
             <button id="btn-split-col" class="btn small icon-label" title="向下分屏"><svg class="icon"><use href="#i-split-col"/></svg><span>下分屏</span></button>
           </div>
@@ -167,12 +171,13 @@
           <section id="first-run" hidden></section>
           <div class="empty-logo"><svg class="icon"><use href="#i-logo"/></svg></div>
           <div class="empty-title" id="empty-title">cmux<span>win</span></div>
-          <div class="empty-text" id="empty-sub">Windows 本地终端、SSH 和远程 Codex</div>
+          <div class="empty-text" id="empty-sub">Windows 本地终端、SSH、Jupyter 和远程 Codex</div>
           <div class="empty-actions hidden" id="empty-actions">
             <button id="empty-restore-template" class="btn primary hidden"><svg class="icon"><use href="#i-zap"/></svg>重新打开布局</button>
             <button id="empty-add-custom" class="btn"><svg class="icon"><use href="#i-code"/></svg><span>运行命令</span></button>
             <button id="empty-add-codex" class="btn primary"><svg class="icon"><use href="#i-sparkles"/></svg><span>添加远程 Codex</span></button>
             <button id="empty-add-ssh" class="btn pair hidden"><svg class="icon"><use href="#i-server"/></svg><span>添加 SSH</span></button>
+            <button id="empty-add-jupyter" class="btn primary hidden"><svg class="icon"><use href="#i-terminal"/></svg><span>添加 Jupyter 终端</span></button>
             <button id="empty-add-shell" class="btn"><svg class="icon"><use href="#i-terminal"/></svg><span>打开本地终端</span></button>
           </div>
           <div class="empty-tip" id="empty-tip">从左侧「新建独立工作区」开始 · Ctrl+K 打开命令面板</div>
@@ -275,25 +280,46 @@
       <div class="modal-title" id="profile-editor-title"></div>
       <div class="profile-fields">
         <label>服务器名称<input name="name" class="config-input" required placeholder="例如 开发机" /></label>
-        <div class="profile-host">
-          <label>SSH 目标<input name="ssh_target" class="config-input" placeholder="user@host 或 SSH 配置别名" spellcheck="false" /></label>
-          <label>SSH 端口<input name="ssh_port" class="config-input" type="number" min="0" max="65535" placeholder="使用 SSH 配置" /></label>
-        </div>
-        <label>默认远端目录<input name="default_remote_cwd" class="config-input" placeholder="留空使用 SSH 主目录" spellcheck="false" /></label>
-        <label class="config-check"><input type="checkbox" name="tmux" />使用 tmux 保留 SSH 会话（需远端已安装）</label>
-        <label class="config-check"><input type="checkbox" name="integration" />连接时在我的远端用户目录安装 cmux 预览和通知助手</label>
-        <details id="profile-advanced">
-          <summary>远程 Codex 和文件服务（可选）</summary>
+        <label>连接类型<select id="profile-kind" class="config-input">
+          <option value="ssh">SSH / Codex</option>
+          <option value="jupyter">Jupyter Server</option>
+        </select></label>
+        <fieldset id="profile-remote">
           <div class="profile-host">
-            <label>Codex 主机<input name="remote_host" class="config-input" spellcheck="false" /></label>
-            <label>服务端口<input name="remote_port" class="config-input" type="number" min="1" max="65535" placeholder="443" /></label>
+            <label>SSH 目标<input name="ssh_target" class="config-input" placeholder="user@host 或 SSH 配置别名" spellcheck="false" /></label>
+            <label>SSH 端口<input name="ssh_port" class="config-input" type="number" min="0" max="65535" placeholder="使用 SSH 配置" /></label>
           </div>
-          <label class="config-check"><input name="tls" type="checkbox" checked />使用 TLS 连接远程服务</label>
-          <label>Codex Ingress Host<input name="remote_ingress_host" class="config-input" placeholder="默认使用 Codex 主机" spellcheck="false" /></label>
-          <label>本机令牌文件路径<input name="token_file" class="config-input" placeholder="仅填写路径，请勿粘贴令牌" spellcheck="false" /></label>
-          <label>文件服务 Host<input name="files_host" class="config-input" placeholder="上传文件时需要" spellcheck="false" /></label>
-          <label>远端上传目录<input name="upload_dir" class="config-input" placeholder="/tmp/cmux-uploads" spellcheck="false" /></label>
-        </details>
+          <label>默认远端目录<input name="default_remote_cwd" class="config-input" placeholder="留空使用 SSH 主目录" spellcheck="false" /></label>
+          <label class="config-check"><input type="checkbox" name="tmux" />使用 tmux 保留 SSH 会话（需远端已安装）</label>
+          <label class="config-check"><input type="checkbox" name="integration" />连接时在我的远端用户目录安装 cmux 预览和通知助手</label>
+          <details id="profile-advanced">
+            <summary>远程 Codex 和文件服务（可选）</summary>
+            <div class="profile-host">
+              <label>Codex 主机<input name="remote_host" class="config-input" spellcheck="false" /></label>
+              <label>服务端口<input name="remote_port" class="config-input" type="number" min="1" max="65535" placeholder="443" /></label>
+            </div>
+            <label class="config-check"><input name="tls" type="checkbox" checked />使用 TLS 连接远程服务</label>
+            <label>Codex Ingress Host<input name="remote_ingress_host" class="config-input" placeholder="默认使用 Codex 主机" spellcheck="false" /></label>
+            <label>本机令牌文件路径<input name="token_file" class="config-input" placeholder="仅填写路径，请勿粘贴令牌" spellcheck="false" /></label>
+            <label>文件服务 Host<input name="files_host" class="config-input" placeholder="上传文件时需要" spellcheck="false" /></label>
+            <label>远端上传目录<input name="upload_dir" class="config-input" placeholder="/tmp/cmux-uploads" spellcheck="false" /></label>
+          </details>
+        </fieldset>
+        <fieldset id="profile-jupyter" class="hidden" disabled>
+          <label>Jupyter Server 根地址<input name="jupyter_url" class="config-input" placeholder="https://example.org/user/name/" required spellcheck="false" aria-describedby="jupyter-url-hint" /></label>
+          <div id="jupyter-url-hint" class="profile-hint">建议使用 HTTPS。保留 /user/name/ 等前缀，去掉 /lab、/tree 和查询参数。</div>
+          <div id="jupyter-http" class="hidden">
+            <label class="config-check"><input type="checkbox" id="jupyter-allow-http" name="jupyter_allow_http" aria-describedby="jupyter-http-warning" />允许不安全的 HTTP 连接</label>
+            <div id="jupyter-http-warning" class="profile-hint">Token、命令和终端输出将以明文传输。仅在可信网络中使用。</div>
+          </div>
+          <label>Token<input id="jupyter-token" type="password" class="config-input" autocomplete="new-password" spellcheck="false" aria-describedby="jupyter-token-hint" /></label>
+          <div id="jupyter-token-hint" class="profile-hint">Token 只保存在本机服务内存中，服务重启后需重新填写。</div>
+          <label class="config-check hidden"><input type="checkbox" id="jupyter-clear" />清除已保存的会话 Token</label>
+          <div class="jupyter-test-row">
+            <button type="button" class="btn small" id="jupyter-test">测试连接</button>
+            <span id="jupyter-result" class="profile-hint" role="status"></span>
+          </div>
+        </fieldset>
       </div>
       <div id="profile-error" class="config-msg error hidden" role="alert"></div>
       <div class="modal-actions">

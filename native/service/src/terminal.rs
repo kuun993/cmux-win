@@ -1,5 +1,6 @@
 mod activity;
 mod buffer;
+mod jupyter;
 
 use activity::{Report, Source};
 
@@ -176,6 +177,9 @@ impl Term {
         let mut spec = self.spec.clone();
         spec["_resume"] = json!(resume);
         spec["_retry"] = json!(self.retries > 0);
+        if spec["kind"] == "jupyter" {
+            return self.start_jupyter(app);
+        }
         let argv = match task {
             Some(args) => args,
             None => app.remote.argv(&spec)?,
@@ -361,7 +365,7 @@ impl Term {
         let suffix = &self.tail[self
             .tail
             .ceil_char_boundary(self.tail.len().saturating_sub(chunk.len() + 384))..];
-        if suffix.contains(':') {
+        if self.spec["kind"] != "jupyter" && suffix.contains(':') {
             let text = ANSI.replace_all(suffix, "");
             for m in URL.captures_iter(&text) {
                 let Ok(port) = m[2].parse::<u16>() else {
@@ -422,25 +426,9 @@ async fn pump(app: App, tid: String, generation: u64, mut stream: ChildStdout, c
         if n == 0 {
             break;
         }
-        let mut book = app.book.lock().await;
-        let Some(term) = book
-            .terms
-            .get_mut(&tid)
-            .filter(|v| v.generation == generation)
-        else {
+        if !publish(&app, &tid, generation, &buf[..n]).await {
             return;
-        };
-        let (changed, notes, agent_status) = term.observe(&buf[..n]);
-        if agent_status && term.spec["kind"] == "codex" {
-            // The proxy sees the frame before the CLI renders it. Its event
-            // may still be queued while this newer OSC report holds the book.
-            app.remote.take_activity(&tid);
         }
-        let _ = term.output.send(Bytes::copy_from_slice(&buf[..n]));
-        if changed {
-            app.emit(json!({"type":"terminal","terminal":term.meta()}));
-        }
-        book.notify_all(&app, notes);
     }
     let status = child.wait().await.ok().and_then(|v| v.code());
     let mut book = app.book.lock().await;
@@ -467,6 +455,28 @@ async fn pump(app: App, tid: String, generation: u64, mut stream: ChildStdout, c
     }
     app.emit(json!({"type":"terminal","terminal":t.meta()}));
     book.save(&app);
+}
+async fn publish(app: &App, tid: &str, generation: u64, data: &[u8]) -> bool {
+    let mut book = app.book.lock().await;
+    let Some(term) = book
+        .terms
+        .get_mut(tid)
+        .filter(|v| v.generation == generation)
+    else {
+        return false;
+    };
+    let (changed, notes, agent_status) = term.observe(data);
+    if agent_status && term.spec["kind"] == "codex" {
+        // The proxy sees the frame before the CLI renders it. Its event
+        // may still be queued while this newer OSC report holds the book.
+        app.remote.take_activity(tid);
+    }
+    let _ = term.output.send(Bytes::copy_from_slice(data));
+    if changed {
+        app.emit(json!({"type":"terminal","terminal":term.meta()}));
+    }
+    book.notify_all(app, notes);
+    true
 }
 fn disconnected(spec: &Value, status: Option<i32>, upstream_lost: bool) -> bool {
     (spec["kind"] == "ssh" && status == Some(255))

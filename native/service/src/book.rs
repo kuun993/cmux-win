@@ -209,7 +209,9 @@ impl Book {
                         note.push_str("部分历史不可用。")
                     }
                 }
-                if !matches!(kind.as_str(), "custom" | "task")
+                // Jupyter credentials are session-only and a restarted server
+                // may have assigned this terminal name to another shell.
+                if !matches!(kind.as_str(), "custom" | "task" | "jupyter")
                     && let Err(e) = t.start(app, None, true).await
                 {
                     t.state = "failed".into();
@@ -459,6 +461,10 @@ impl Book {
             ("POST", ["terminals", tid, op @ ("start" | "restart")]) => {
                 let t = self.terms.get_mut(*tid).context("终端不存在")?;
                 ensure!(t.spec["kind"] != "task", "请从任务面板确认启动");
+                ensure!(
+                    t.spec["kind"] != "jupyter" || t.state != "restoring",
+                    "Jupyter 正在连接"
+                );
                 ensure!(
                     t.spec["kind"] != "custom" || !t.alive(),
                     "终端状态已改变，请刷新后重试"

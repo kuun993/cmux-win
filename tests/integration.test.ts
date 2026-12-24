@@ -8,6 +8,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { start, waitFor } from './harness.ts';
 import { exercise } from '../windows/soak.ts';
+import { checkJupyterHttpForm } from '../windows/smoke.ts';
 
 test('an upgrade cannot reuse a cached workbench from an earlier service', async t => {
   const { url } = await start(t);
@@ -260,6 +261,7 @@ test(
     const file = join(data, '界面.png');
     assert.equal(run('screenshot', '--surface', surface, '-o', file).path, file);
     assert.equal(readFileSync(file).subarray(1, 4).toString(), 'PNG');
+    checkJupyterHttpForm((...args) => run(surface, ...args));
     assert.equal(run('close', '--surface', surface).closed, true);
   }
 );
@@ -278,4 +280,91 @@ test('source builds expose update status but cannot change installed update sett
   });
   assert.equal(foreign.status, 403);
   assert.equal(existsSync(join(data, 'auto-update.enabled')), false);
+});
+
+test('Jupyter profiles scope temporary authentication to one server and never persist it', async t => {
+  const { api, data, stop, launch } = await start(t);
+  const token = 'ephemeral-fixture-value';
+  const server = createServer((req, res) => {
+    if (req.url === '/redirect/api/terminals') {
+      res.writeHead(302, {Location:'/user/guest/api/terminals'}).end();
+      return;
+    }
+    if (!['/user/guest/api/terminals','/user/other/api/terminals'].includes(req.url || '') || req.method !== 'GET') {
+      res.writeHead(404).end();
+    } else if (req.headers.authorization !== 'token ' + token) {
+      res.writeHead(403).end('private server errors must not be forwarded');
+    } else {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify([{name: '12', last_activity: 'ignored'}]));
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const jupyter_url = 'http://127.0.0.1:' + address.port + '/user/guest';
+  const profile = { id: 'jp', name: 'Notebook', jupyter_url };
+  const list = (payload: object) => api('jupyter/terminals', payload);
+  const expected = {terminals: [{name:'12'}]};
+  await assert.rejects(list({jupyter_url:new URL('/redirect/', jupyter_url).href, token}), /重定向/);
+  assert.deepEqual(await list({jupyter_url, token}), expected);
+  assert.equal((await api('config')).config.profiles.length, 0);
+  for (const flag of [undefined, false, 1, 'true']) {
+    await assert.rejects(list({jupyter_url:'http://remote.invalid/', jupyter_allow_http:flag}), /400.*HTTPS/);
+  }
+  const selected = {profile_id: 'jp'};
+  const saved = await api('config', {profiles: [profile], active_profile:'jp', jupyter_auth:{...selected, token}});
+  assert.equal(saved.config.profiles[0].jupyter_authenticated, true);
+  assert.equal(saved.config.profiles[0].jupyter_url, jupyter_url + '/');
+  await assert.rejects(list({...selected, jupyter_url:jupyter_url.replace('/guest','/other')}), /403/);
+  assert.deepEqual(await list(selected), expected);
+  const other = {...profile, id:'other'};
+  await api('config', {profiles:[...saved.config.profiles, other]});
+  await assert.rejects(list({profile_id:'other'}), /403/);
+  await assert.rejects(list({...selected, token:''}), e => /403/.test(String(e)) && !String(e).includes('private server'));
+  const status = await api('status');
+  assert.equal(status.profiles.find((p:any) => p.id === 'jp').jupyter_authenticated, true);
+  await assert.rejects(api('workspaces', {kind:'ssh', ...selected}), /ssh/);
+  await assert.rejects(api('workspaces', {kind:'jupyter', ...selected, jupyter_terminal:'../other'}), /400/);
+  for (const value of [saved, status, await api('config'), await api('state'), readFileSync(join(data,'config.json'),'utf8')]) {
+    assert.ok(!JSON.stringify(value).includes(token));
+  }
+  await api('config', {profiles:[{...profile, jupyter_url:jupyter_url + '/other'}]});
+  await api('config', {profiles:[profile]});
+  await assert.rejects(list(selected), /403/);
+  await api('config', {jupyter_auth:{...selected, token}});
+  assert.deepEqual(await list(selected), expected);
+  await stop();
+  await launch();
+  assert.equal((await api('config')).config.profiles[0].jupyter_authenticated, false);
+  await assert.rejects(list(selected), /403/);
+});
+
+test('a slow Jupyter connection leaves other workspaces usable and closing it cancels the pending tab', {timeout: 10000}, async t => {
+  const server = createServer((req,res) => {
+    if (req.method !== 'POST' || req.url !== '/api/terminals') return res.writeHead(404).end();
+    // Hold the create response until the client cancels it.
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const profile = {id:'notebook', name:'Notebook', jupyter_url:'http://127.0.0.1:' + addr.port};
+  const {api} = await start(t, {profiles:[profile]});
+  const requested = once(server, 'request');
+  const {workspace,terminal} = await api('workspaces', {kind:'jupyter', profile_id:profile.id});
+  const [, response] = await requested;
+  const closed = once(response, 'close');
+  assert.equal(terminal.state, 'restoring');
+  const sibling = await api('workspaces', {kind:'shell'});
+  assert.equal(sibling.terminal.alive, true);
+  await assert.rejects(api('config', {profiles:[]}), /409/);
+  await api('workspaces/' + workspace.id, undefined, 'DELETE');
+  await closed;
+  const state = await api('state');
+  assert.deepEqual(Object.keys(state.terminals), [sibling.terminal.id]);
+  await api('config', {profiles:[]});
 });

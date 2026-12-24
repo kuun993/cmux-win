@@ -7,6 +7,10 @@ use std::net::Ipv6Addr;
 pub(super) struct Profile {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub jupyter_url: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub jupyter_allow_http: bool,
     pub ssh_target: String,
     pub ssh_port: u16,
     pub tmux: bool,
@@ -27,6 +31,8 @@ impl Default for Profile {
         Self {
             id: String::new(),
             name: String::new(),
+            jupyter_url: String::new(),
+            jupyter_allow_http: false,
             ssh_target: String::new(),
             ssh_port: 0,
             tmux: false,
@@ -89,6 +95,19 @@ impl Profile {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
             "请填写服务器名称和有效的 ID"
         );
+        if !p.jupyter_url.is_empty() {
+            ensure!(
+                p.ssh_target.is_empty()
+                    && p.remote_host.is_empty()
+                    && p.token_file.is_empty()
+                    && p.files_host.is_empty()
+                    && !p.tmux
+                    && !p.integration,
+                "Jupyter 服务器请单独配置"
+            );
+            p.jupyter_url = p.jupyter_base_url()?.into();
+            return Ok(p);
+        }
         ensure!(
             !p.remote_host.is_empty() || !p.ssh_target.is_empty(),
             "请设置 SSH 目标或 Codex 主机"
@@ -149,6 +168,7 @@ impl Profile {
 
     pub fn binding(&self, kind: &str) -> Result<Value> {
         match kind {
+            "jupyter" if !self.jupyter_url.is_empty() => Ok(json!([self.jupyter_url])),
             "ssh" if !self.ssh_target.is_empty() => {
                 let mut binding = json!([self.ssh_target, self.ssh_port, self.tmux]);
                 if self.integration {
@@ -168,6 +188,7 @@ impl Profile {
 
     pub fn same_connection(&self, other: &Self) -> bool {
         self.files_host == other.files_host
+            && self.jupyter_url == other.jupyter_url
             && self.ssh_target == other.ssh_target
             && self.ssh_port == other.ssh_port
             && self.tmux == other.tmux
