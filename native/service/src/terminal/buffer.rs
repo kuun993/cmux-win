@@ -44,6 +44,14 @@ impl OutputBuffer {
         self.modes.active.into_iter().filter(|&m| m != 0).collect()
     }
 
+    pub fn replay_modes_off(&self) -> Vec<u16> {
+        self.modes
+            .inactive
+            .into_iter()
+            .filter(|&m| m != 0)
+            .collect()
+    }
+
     pub fn set_limit(&mut self, limit: usize) {
         self.limit = limit;
         self.trim();
@@ -118,7 +126,9 @@ impl OutputBuffer {
 // the live end instead would misinterpret earlier screen changes in a replay.
 #[derive(Default)]
 struct ReplayModes {
-    active: [u16; 4],
+    active: [u16; 5],
+    // Auto-wrap and cursor visibility default to on, unlike the modes above.
+    inactive: [u16; 2],
     params: Vec<u8>,
 }
 
@@ -139,6 +149,11 @@ impl ReplayModes {
                 9 | 1000 | 1002 | 1003 => 1, // mouse tracking
                 1006 | 1016 => 2,            // SGR mouse encoding
                 2004 => 3,                   // bracketed paste
+                1 => 4,                      // application cursor keys
+                7 | 25 => {
+                    self.inactive[usize::from(mode == 25)] = if enabled { 0 } else { mode };
+                    continue;
+                }
                 _ => continue,
             };
             self.active[slot] = if enabled { mode } else { 0 };
@@ -181,6 +196,7 @@ impl Boundary {
                 (_, 0x1b) => Escape,
                 (Escape, b'c') => {
                     modes.active.fill(0);
+                    modes.inactive.fill(0);
                     Text
                 }
                 (Escape, b'[') => {

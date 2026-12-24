@@ -248,7 +248,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_string(&session.nonce)?,
         session.options.smoke,
     );
-    WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::External(page.clone()))
+    let window = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::External(page.clone()))
         .title("cmux-win")
         .inner_size(1280., 800.)
         .min_inner_size(820., 540.)
@@ -269,6 +269,20 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .on_navigation(move |url| *url == page)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build()?;
+    // The workbench's DOM listener cannot reach cross-origin preview frames.
+    window.with_webview(|webview| {
+        // SAFETY: Tauri calls this closure on the owning WebView2 UI thread.
+        let result = unsafe {
+            webview
+                .controller()
+                .CoreWebView2()
+                .and_then(|view| view.Settings())
+                .and_then(|settings| settings.SetAreDefaultContextMenusEnabled(false))
+        };
+        if let Err(error) = result {
+            eprintln!("Could not disable WebView2 context menus: {error}");
+        }
+    })?;
     Ok(())
 }
 

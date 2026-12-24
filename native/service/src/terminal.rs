@@ -9,6 +9,7 @@ use crate::{api::App, history::ANSI, remote::CodexActivity};
 use buffer::OutputBuffer;
 use bytes::Bytes;
 use regex::Regex;
+use std::collections::VecDeque;
 use std::sync::LazyLock;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -23,6 +24,9 @@ static OSC: LazyLock<Regex> = LazyLock::new(|| {
 static URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^\w./@-])(?:(https?)://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):([0-9]{1,5})(/[A-Za-z0-9_./%+~-]{1,256})?").unwrap()
 });
+// Bound the number of full buffer reflows during a cold attachment.
+const MAX_REPLAY_SIZES: usize = 32;
+
 pub struct Term {
     pub tid: String,
     pub wid: String,
@@ -47,6 +51,8 @@ pub struct Term {
     pub dirty: bool,
     cancel: Option<oneshot::Sender<()>>,
     dimensions: (u16, u16),
+    // Absolute stream byte offset, columns, rows. No output is duplicated.
+    replay_sizes: VecDeque<(u64, u16, u16)>,
     exit: Option<i32>,
     urls: Vec<String>,
     tail: String,
@@ -73,6 +79,7 @@ impl Term {
             dirty: false,
             cancel: None,
             dimensions: (35, 130),
+            replay_sizes: VecDeque::new(),
             exit: None,
             urls: vec![],
             tail: String::new(),
@@ -90,12 +97,35 @@ impl Term {
     }
     pub fn attach_meta(&self, scrollback: u64) -> Value {
         let mut info = self.meta();
+        // The local PTY also hosts ssh.exe. The browser and the remote shell
+        // may both run on a different OS, so neither identifies the backend.
+        if cfg!(windows) && self.spec["kind"] != "jupyter" {
+            info["pty_backend"] = json!("conpty");
+        }
         info["output_stream"] = json!(self.output_stream);
         info["terminal_scrollback"] = json!(scrollback);
         info["buffer_start"] = json!(self.buffer.start());
         info["buffer_length"] = json!(self.buffer.len());
+        if !self.replay_sizes.is_empty() && self.buffer.len() > 0 {
+            // Keep the size in effect at the retained boundary, even if a
+            // settings change trimmed the buffer without any new output.
+            let start = self.buffer.start();
+            let first = self
+                .replay_sizes
+                .iter()
+                .rposition(|s| s.0 <= start)
+                .unwrap_or(0);
+            let sizes: Vec<_> = self
+                .replay_sizes
+                .iter()
+                .skip(first)
+                .map(|&(offset, cols, rows)| (offset.max(start), cols, rows))
+                .collect();
+            info["replay_sizes"] = json!(sizes);
+        }
         if self.buffer.start() > 0 {
             info["replay_modes"] = json!(self.buffer.replay_modes());
+            info["replay_modes_off"] = json!(self.buffer.replay_modes_off());
         }
         info
     }
@@ -321,6 +351,20 @@ impl Term {
         Ok(())
     }
     fn observe(&mut self, chunk: &[u8]) -> (bool, Vec<Value>, bool) {
+        // Record only dimensions that actually receive output. A window drag
+        // can issue many resizes between two writes.
+        let (rows, cols) = self.dimensions;
+        if !chunk.is_empty()
+            && self
+                .replay_sizes
+                .back()
+                .is_none_or(|&(_, c, r)| (c, r) != (cols, rows))
+        {
+            if self.replay_sizes.len() == MAX_REPLAY_SIZES {
+                self.replay_sizes.pop_front();
+            }
+            self.replay_sizes.push_back((self.buffer.end(), cols, rows));
+        }
         self.buffer.push(chunk);
         self.dirty = true;
         let mut changed = false;
@@ -501,6 +545,51 @@ pub fn schedule(app: &App, t: &mut Term) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trimmed_snapshot_retains_terminal_modes_at_the_boundary() {
+        let mut term = Term::new("w", json!({"kind":"shell"}), 4);
+        for byte in b"\x1b[?1h\x1b[?7;25ltest" {
+            term.observe(&[*byte]);
+        }
+        let init = term.attach_meta(50000);
+        assert_eq!(init["replay_modes"], json!([1]));
+        assert_eq!(init["replay_modes_off"], json!([7, 25]));
+        term.observe(b"\x1b[?1l\x1b[?7;25hdone");
+        let init = term.attach_meta(50000);
+        assert_eq!(init["replay_modes"], json!([]));
+        assert_eq!(init["replay_modes_off"], json!([]));
+        term.observe(b"\x1b[?7;25l\x1bcnext");
+        assert_eq!(term.attach_meta(50000)["replay_modes_off"], json!([]));
+    }
+
+    #[test]
+    fn replay_sizes_use_raw_offsets_and_survive_history_trimming() {
+        let mut term = Term::new("w", json!({"kind":"codex"}), 1024);
+        term.observe("中文".as_bytes());
+        term.resize(36, 140).unwrap();
+        term.resize(37, 150).unwrap();
+        term.observe(b"abcd");
+        term.observe(b"efgh");
+        term.resize(24, 80).unwrap();
+        term.observe(b"more");
+        assert_eq!(
+            term.attach_meta(50000)["replay_sizes"],
+            json!([[0, 130, 35], [6, 150, 37], [14, 80, 24]])
+        );
+        term.buffer.set_limit(7);
+        assert_eq!(
+            term.attach_meta(50000)["replay_sizes"],
+            json!([[11, 150, 37], [14, 80, 24]])
+        );
+        term.buffer.set_limit(1024);
+        for i in 0..60 {
+            term.resize(24, 100 + i).unwrap();
+            term.observe(b"x");
+        }
+        assert_eq!(term.replay_sizes.len(), MAX_REPLAY_SIZES);
+        assert_eq!(term.replay_sizes.back(), Some(&(77, 159, 24)));
+    }
+
     #[test]
     fn only_a_saved_nonempty_codex_thread_starts_restoring() {
         let id = uuid::Uuid::new_v4().to_string();

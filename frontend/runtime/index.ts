@@ -3,6 +3,9 @@ import {bindMarkup} from './markup.ts';
 
 initLanguage();
 bindMarkup();
+// Also cover the Edge app window. Leave right-click events available to the
+// terminal and to any in-app menus.
+document.addEventListener('contextmenu', event => event.preventDefault(), true);
 
 export {language, saveLanguage, t} from './i18n.ts';
 export {trapTab} from './focus.ts';
