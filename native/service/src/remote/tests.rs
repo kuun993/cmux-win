@@ -557,3 +557,40 @@ async fn port_forward_reuse_and_tunnel_handshake() {
         .unwrap();
     assert_eq!(remote.forward_count(), 0);
 }
+
+#[test]
+fn jupyter_profile_accepts_server_roots_but_never_embedded_secrets_or_ssh_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), 8123);
+    let mut cfg = json!({"profiles":[{"id":"j","name":"Notebook","jupyter_url":"https://example.test/user/team"}],"active_profile":"j"});
+    let _ = remote.save(&cfg, false).unwrap();
+    let spec = remote
+        .spec(&json!({"kind":"jupyter","jupyter_terminal":"abc-1"}))
+        .unwrap();
+    assert_eq!(spec["binding"], json!(["https://example.test/user/team/"]));
+    assert_eq!(spec["jupyter_terminal"], "abc-1");
+    assert!(remote.spec(&json!({"kind":"codex"})).is_err());
+    assert!(
+        remote
+            .spec(&json!({"kind":"jupyter","jupyter_terminal":"a/b"}))
+            .is_err()
+    );
+    cfg["profiles"][0]["ssh_target"] = json!("alias");
+    assert!(remote.save(&cfg, false).is_err());
+    cfg["profiles"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("ssh_target");
+    for url in [
+        "file:///etc",
+        "https://me:pass@host",
+        "http://remote.example.org",
+        "https://host/?token=xyz",
+        "https://host/#secret",
+        "https://host/lab",
+        "https://host/user/name/tree/",
+    ] {
+        cfg["profiles"][0]["jupyter_url"] = json!(url);
+        assert!(remote.save(&cfg, false).is_err(), "{url}");
+    }
+}

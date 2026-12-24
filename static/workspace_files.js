@@ -646,9 +646,12 @@
   window.workspaceFiles = {
     open(options = {}) {
       if (dialog.open) return;
+      if (!Object.keys(options).length && focusedTerminalId) options = {terminal_id: focusedTerminalId};
+      if (state.terminals[options.terminal_id]?.kind === 'jupyter' || profileById(options.profile_id)?.jupyter_url) {
+        return showToast(tr('Jupyter 终端不支持文件管理，请切换到本机或 SSH 终端', 'File management requires a local or SSH terminal. Switch away from Jupyter first.'), 'info');
+      }
       renderLanguage();
       dialog.showModal();
-      if (!Object.keys(options).length && focusedTerminalId) options = {terminal_id: focusedTerminalId};
       const spec = state.terminals[options.terminal_id]?.spec;
       const remote = options.profile_id || options.distro || spec?.profile_id || spec?.shell_profile === 'wsl';
       panes = [makePane(remote ? {} : options, 0), makePane(remote ? options : {}, 1)];

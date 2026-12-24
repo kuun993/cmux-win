@@ -14,7 +14,7 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
 
-fn tls_config() -> &'static ClientConfig {
+pub(super) fn tls_config() -> &'static ClientConfig {
     static TLS: OnceLock<ClientConfig> = OnceLock::new();
     TLS.get_or_init(|| {
         let mut roots = RootCertStore::empty();

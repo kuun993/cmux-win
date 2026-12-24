@@ -370,6 +370,7 @@ html:lang(en) #sidebar .sidebar-foot .link-btn { padding-inline: 2px; gap: 3px; 
 .kind-icon .icon { width: 14px; height: 14px; }
 .kind-icon.codex { background: linear-gradient(135deg, rgba(109,140,255,0.22), rgba(157,123,255,0.16)); color: var(--accent); border-color: rgba(109,140,255,0.35); }
 .kind-icon.ssh { color: var(--accent-3); background: rgba(83,211,255,0.10); border-color: rgba(83,211,255,0.24); }
+.kind-icon.jupyter { color: #ed8a39; background: rgba(237, 138, 57, 0.12); border-color: rgba(237, 138, 57, 0.3); }
 .kind-icon.shell { background: rgba(61, 220, 151, 0.12); color: var(--ok); border-color: rgba(61, 220, 151, 0.28); }
 .kind-icon.custom { background: rgba(247, 194, 107, 0.11); color: var(--warn); border-color: rgba(247, 194, 107, 0.28); }
 
@@ -1002,7 +1003,12 @@ html:lang(en) .pane:has(.term-view[data-renderer="fallback"]) .tabbar::after { c
 .profile-fields { min-height: 0; overflow-y: auto; padding: 0 5px 3px; margin: 0 -5px; }
 .profile-fields label { display: block; color: var(--text-2); font-size: 12px; margin-top: 10px; }
 .profile-fields label.config-check { display: flex; }
-.profile-fields input.config-input { display: block; margin-top: 5px; min-width: 0; }
+.profile-fields fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.profile-fields #profile-kind { font-family: inherit; }
+.profile-hint { color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.profile-fields .profile-hint { margin-top: 5px; }
+.jupyter-test-row { display: flex; align-items: baseline; gap: 10px; margin-top: 12px; }
+.profile-fields .config-input { display: block; margin-top: 5px; min-width: 0; }
 .profile-fields input[name="name"] { font-family: inherit; }
 .profile-fields details { border-top: 1px solid var(--border-2); margin-top: 12px; }
 .profile-fields summary { padding: 10px 0 2px; color: var(--text-2); font-size: 12px; cursor: pointer; }

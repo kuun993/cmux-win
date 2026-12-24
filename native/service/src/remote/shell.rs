@@ -299,6 +299,15 @@ impl Remote {
         let title = field(body, "title");
         let mut spec = json!({"kind":kind});
         match kind {
+            "jupyter" => {
+                let state = self.state.lock().unwrap();
+                let p = state.profile(&body["profile_id"])?;
+                spec = json!({"kind":kind,"profile_id":p.id,"binding":p.binding(kind)?,
+                    "title":format!("Jupyter · {}",p.name),"subtitle":p.name});
+                if let Some(name) = body.get("jupyter_terminal") {
+                    spec["jupyter_terminal"] = json!(jupyter::terminal_name(name)?);
+                }
+            }
             "ssh" | "codex" => {
                 let state = self.state.lock().unwrap();
                 let p = state.profile(&body["profile_id"])?;

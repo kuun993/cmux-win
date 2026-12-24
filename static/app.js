@@ -26,6 +26,7 @@ const activePanes = new Map();
 const KIND_META = {
   workspace: { icon: 'folder', cls: 'workspace', get label() { return tr('工作区', 'Workspace'); } },
   task: { icon: 'code', cls: 'codex', get label() { return tr('开发任务', 'Development task'); } },
+  jupyter: { icon: 'terminal', cls: 'jupyter', label: 'Jupyter' },
   ssh: { icon: 'server', cls: 'ssh', label: 'SSH' },
   codex: { icon: 'sparkles', cls: 'codex', label: 'Codex' },
   shell: { icon: 'terminal', cls: 'shell', label: 'PowerShell' },
@@ -129,6 +130,12 @@ const els = {
   profileNew: document.getElementById('profile-new'),
   profileError: document.getElementById('profile-error'),
   profileDelete: document.getElementById('profile-delete'),
+  profileKind: document.getElementById('profile-kind'),
+  jupyterToken: document.getElementById('jupyter-token'),
+  jupyterClear: document.getElementById('jupyter-clear'),
+  jupyterTest: document.getElementById('jupyter-test'),
+  jupyterResult: document.getElementById('jupyter-result'),
+  jupyterAttach: document.getElementById('btn-jupyter-attach'),
   version: document.getElementById('app-version'),
   notifyBtn: document.getElementById('btn-notify'),
   notifyBadge: document.getElementById('notify-badge'),
@@ -312,6 +319,13 @@ function activeWorkspace() {
   return state.workspaces.find((w) => w.id === activeWorkspaceId) || null;
 }
 
+const remoteKinds = ['codex', 'ssh', 'jupyter'];
+
+function availableRemoteKinds(profile) {
+  if (profile?.jupyter_url) return ['jupyter'];
+  return [profile?.remote_host && 'codex', profile?.ssh_target && 'ssh'].filter(Boolean);
+}
+
 function summaryOfWorkspace(ws) {
   const result = summarize(ws, state.terminals);
   if (!result.count) {
@@ -319,7 +333,7 @@ function summaryOfWorkspace(ws) {
   }
   const remoteFailure = result.state === 'failed' && allWorkspaceTerminals(ws).some(id => {
     const t = state.terminals[id];
-    return t?.state === 'failed' && !t.alive && ['ssh', 'codex'].includes(t.kind);
+    return t?.state === 'failed' && !t.alive && remoteKinds.includes(t.kind);
   });
   return { ...result, label: remoteFailure ? tr('连接失败', 'Connection failed') : stateLabel(result.state) };
 }
@@ -381,6 +395,7 @@ function remoteOptions() {
     showToast(tr('请等待服务器配置加载完成', 'Please wait for server settings to load'), 'info');
     return null;
   }
+  if (profile.jupyter_url) return { profile_id: profile.id };
   return { profile_id: profile.id, remote_cwd: currentRemoteCwd() };
 }
 
@@ -391,24 +406,34 @@ function terminalPayload(kind) {
 }
 
 function preferredKind(term) {
-  if (term && ['shell', 'task'].includes(term.kind)) return 'shell';
   const profile = selectedProfile();
+  if (profile?.jupyter_url) return 'jupyter';
+  if (term && ['shell', 'task'].includes(term.kind)) return 'shell';
   if (!profile?.ssh_target && !profile?.remote_host) return 'shell';
   return profile?.ssh_target && (!profile.remote_host || term?.kind === 'ssh') ? 'ssh' : 'codex';
 }
 
 function renderRemoteActions() {
   const profile = selectedProfile();
-  const codex = !!profile?.remote_host;
-  const ssh = !!profile?.ssh_target;
-  const local = !!profile && !ssh && !codex;
-  els.remoteCwd.parentElement.classList.toggle('hidden', local);
+  const kinds = availableRemoteKinds(profile);
+  const jupyter = kinds.includes('jupyter');
+  const local = !!profile && !kinds.length;
+  const ws = activeWorkspace();
+  els.remoteCwd.parentElement.classList.toggle('hidden', local || jupyter);
   document.getElementById('btn-project').classList.toggle('hidden', !local);
-  els.profileSelect.disabled = els.remoteCwd.disabled = !profile || switchingProfile;
-  for (const kind of ['codex', 'ssh']) {
-    const enabled = kind === 'ssh' ? ssh : codex;
+  for (const id of ['btn-shell', 'btn-custom', 'btn-add-shell', 'empty-add-shell']) {
+    document.getElementById(id).classList.toggle('hidden', jupyter);
+  }
+  document.getElementById('empty-add-custom').classList.toggle('hidden', jupyter && !(ws && hasCommand(ws)));
+  document.getElementById('jupyter-note').classList.toggle('hidden', !jupyter);
+  els.jupyterAttach.classList.toggle('hidden', !jupyter);
+  els.jupyterAttach.disabled = switchingProfile || els.jupyterAttach.ariaBusy === 'true';
+  els.profileSelect.disabled = !profile || switchingProfile;
+  els.remoteCwd.disabled = els.profileSelect.disabled || jupyter;
+  for (const kind of remoteKinds) {
+    const enabled = kinds.includes(kind);
     const launch = document.getElementById('btn-' + kind);
-    launch.classList.toggle('span2', !(ssh && codex));
+    launch.classList.toggle('span2', kinds.length === 1);
     for (const id of ['btn-', 'btn-add-', 'empty-add-']) {
       const button = document.getElementById(id + kind);
       button.classList.toggle('hidden', !enabled);
@@ -416,9 +441,9 @@ function renderRemoteActions() {
       button.title = (id === 'btn-' ? tr('新建工作区', 'New workspace') : tr('新建标签', 'New tab')) + ' · ' + kindOf(kind).label + ' · ' + (profile?.name || '');
     }
   }
-  els.splitKind.classList.toggle('hidden', !(ssh && codex));
+  els.splitKind.classList.toggle('hidden', kinds.length < 2);
   const key = profile?.id + '/' + focusedTerminalId;
-  if (els.splitKind.dataset.focus !== key || !ssh || !codex) {
+  if (els.splitKind.dataset.focus !== key || kinds.length < 2) {
     els.splitKind.dataset.focus = key;
     els.splitKind.value = preferredKind(state.terminals[focusedTerminalId]);
   }
@@ -433,7 +458,10 @@ function renderRemoteActions() {
   upload.title = target?.files_host ? tr('上传文件到 ', 'Upload to ') + target.name : tr('请为当前服务器配置文件服务 Host', 'Set a file service host for this server');
   upload.disabled = !target?.files_host;
   const source = terminalBrowserProfile(focus);
-  document.getElementById('btn-browser').title = tr('预览端口 · ', 'Preview port · ') + (profileById(source)?.name || source || tr('本机', 'Local'));
+  const browser = document.getElementById('btn-browser');
+  browser.disabled = focus?.kind === 'jupyter';
+  browser.title = browser.disabled ? jupyterPreviewMessage()
+    : tr('预览端口 · ', 'Preview port · ') + (profileById(source)?.name || source || tr('本机', 'Local'));
   document.querySelectorAll('.tab-add').forEach((btn) => {
     const kind = preferredKind(state.terminals[btn.dataset.tid]);
     btn.title = tr('新建 ', 'New ') + kindOf(kind).label + tr(' 标签 · ', ' tab · ') + (profile?.name || '');
@@ -470,7 +498,7 @@ function setProfiles(data) {
     });
     els.profileSelect.replaceChildren();
     for (const p of profiles) {
-      const kinds = [p.ssh_target && 'SSH', p.remote_host && 'Codex'].filter(Boolean);
+      const kinds = availableRemoteKinds(p).reverse().map(kind => kindOf(kind).label);
       const name = p.id === 'default' && kinds.length > 1 && p.name === 'Default server' ? 'Default' : p.name;
       els.profileSelect.add(new Option(kinds.length ? name + ' · ' + kinds.join(' / ') : name, p.id));
     }
@@ -482,7 +510,9 @@ function setProfiles(data) {
   if (profile) {
     els.remoteCwd.placeholder = profile.default_remote_cwd || (profile.ssh_target ? tr('SSH 主目录', 'SSH home folder') : tr('远端目录', 'Remote folder'));
   }
-  if (!profile?.remote_host) {
+  if (profile?.jupyter_url) {
+    setRemoteStatus(profile.jupyter_authenticated ? tr('Jupyter · 已设置 Token', 'Jupyter · Token set') : tr('Jupyter · 未设置 Token', 'Jupyter · No token'));
+  } else if (!profile?.remote_host) {
     setRemoteStatus(profile?.ssh_target ? tr('远程 SSH', 'Remote SSH') : tr('本机已就绪', 'Local ready'));
   } else if (data.remote_ok == null) {
     setRemoteStatus(tr('远程 Codex 检测中…', 'Checking remote Codex…'));
@@ -552,9 +582,36 @@ async function launchWorkspace(payload, wid) {
   return data;
 }
 
-async function createWorkspace(kind) {
+async function attachJupyterTerminal() {
+  const profile = selectedProfile();
+  if (!profile?.jupyter_url || switchingProfile) return;
+  const button = els.jupyterAttach;
+  button.disabled = true;
+  button.ariaBusy = 'true';
+  const current = () => !switchingProfile && profile.id === selectedProfile()?.id && profile.jupyter_url === selectedProfile()?.jupyter_url;
+  try {
+    const {terminals} = await api('/api/jupyter/terminals', {method: 'POST', body: {profile_id: profile.id}});
+    if (!current() || document.querySelector('dialog[open], .modal-backdrop:not(.hidden)')) return;
+    if (!terminals.length) return showToast(tr('没有运行中的终端，可新建 Jupyter 终端', 'No running terminals. Create a new Jupyter terminal.'), 'info');
+    const selection = await showDialog({
+      title: tr('接入已有终端', 'Attach to existing terminal'),
+      description: profile.name + ' · ' + document.getElementById('jupyter-note').textContent,
+      fields: [{name: 'jupyter_terminal', label: tr('远端终端', 'Remote terminal'), choices: terminals.map(t => t.name)}],
+      confirmText: tr('接入', 'Attach'),
+    });
+    if (selection && current()) await createWorkspace('jupyter', selection.jupyter_terminal);
+  } catch (e) {
+    if (current()) showToast(tr('读取终端失败：', 'Could not list terminals. ') + e.message, 'error', 5000);
+  } finally {
+    button.ariaBusy = null;
+    button.disabled = switchingProfile;
+  }
+}
+
+async function createWorkspace(kind, jupyterTerminal) {
   const payload = terminalPayload(kind);
   if (!payload) return;
+  if (kind === 'jupyter' && jupyterTerminal) payload.jupyter_terminal = jupyterTerminal;
   try {
     await launchWorkspace(payload);
   } catch (e) {
@@ -966,7 +1023,7 @@ function renderTopbar() {
 function pendingTerminal(term) {
   // A disconnected remote still has scrollback and can be copied or retried.
   return term && !term.alive && (term.state === 'paused' ||
-    (term.state === 'failed' && !['ssh', 'codex'].includes(term.kind)));
+    (term.state === 'failed' && !remoteKinds.includes(term.kind)));
 }
 
 function applyTerminalUpdate(term) {
@@ -977,6 +1034,7 @@ function applyTerminalUpdate(term) {
   renderTopbar();
   const tab = document.querySelector(`.tab[data-tid="${CSS.escape(term.id)}"]`);
   if (!tab) return;
+  if (term.kind === 'jupyter') setTabTitle(tab.querySelector('.tab-title'), term);
   setTabStatus(tab.querySelector('.state-dot'), term);
   if (!tab.classList.contains('active')) return;
   if (pendingTerminal(term) || pendingTerminal(before) || before?.has_restored_output !== term.has_restored_output) {
@@ -988,10 +1046,11 @@ function applyTerminalUpdate(term) {
 
 function renderConnectionStatus(pane, term) {
   let bar = pane.querySelector('.connection-status');
-  const retrying = term?.state === 'reconnecting';
+  const connecting = term?.kind === 'jupyter' && term.state === 'restoring';
+  const retrying = connecting || term?.state === 'reconnecting';
   const stopped = !term?.alive && ['exited', 'failed'].includes(term?.state);
   const custom = term?.kind === 'custom' && term.state === 'exited';
-  if ((!custom && !['ssh', 'codex'].includes(term?.kind)) || !(retrying || stopped)) {
+  if ((!custom && !remoteKinds.includes(term?.kind)) || !(retrying || stopped)) {
     bar?.remove();
     return;
   }
@@ -1003,13 +1062,14 @@ function renderConnectionStatus(pane, term) {
     pane.querySelector('.pane-header').appendChild(bar);
   }
   const text = bar.querySelector('span');
-  const label = retrying ? tr('正在重连…', 'Reconnecting…') : (term.state === 'failed' ? tr('连接失败', 'Connection failed') : tr('连接已退出', 'Disconnected'));
+  const label = connecting ? tr('正在连接 Jupyter…', 'Connecting to Jupyter…')
+    : retrying ? tr('正在重连…', 'Reconnecting…') : (term.state === 'failed' ? tr('连接失败', 'Connection failed') : tr('连接已退出', 'Disconnected'));
   // Old services can leave the last agent status on an exited process.
   const exitCode = Number.isInteger(term.exitstatus) && term.exitstatus !== 0
     ? tr(`（退出码 ${term.exitstatus}）`, ` (exit code ${term.exitstatus})`) : '';
   const reason = typeof term.state_detail === 'string' ? term.state_detail.trim() : '';
   const detail = term.state === 'exited'
-    ? (custom ? tr('命令', 'Command') : term.kind === 'codex' ? 'Codex' : 'SSH') + tr(' 已退出', ' exited') + exitCode
+    ? (custom ? tr('命令', 'Command') : kindOf(term.kind).label) + tr(' 已退出', ' exited') + exitCode
     : (reason && !reason.startsWith(':app=') ? reason : label);
   if (text.textContent !== detail) text.textContent = detail;
   text.title = detail;
@@ -1018,7 +1078,9 @@ function renderConnectionStatus(pane, term) {
   } else if (!bar.querySelector('button')) {
     const restart = document.createElement('button');
     restart.className = 'btn small';
-    restart.innerHTML = iconSvg('refresh') + (custom ? tr('重新运行', 'Run again') : tr('重新连接', 'Reconnect'));
+    const newTerminal = term.kind === 'jupyter' && term.state === 'exited';
+    const action = newTerminal ? tr('新建终端', 'New terminal') : custom ? tr('重新运行', 'Run again') : tr('重新连接', 'Reconnect');
+    restart.innerHTML = iconSvg('refresh') + action;
     restart.addEventListener('click', async () => {
       if (custom && !await confirmDialog(tr('重新运行命令？', 'Run this command again?'), term.spec.command, tr('运行命令', 'Run command'), false)) return;
       if (custom && state.terminals[term.id]?.state !== 'exited') return;
@@ -1075,7 +1137,7 @@ function ensureView(tid, host) {
     v = new TerminalView(tid, host, themeFor(tid), term => {
       const previous = state.terminals[tid];
       if (previous?.state !== term.state || previous?.activity_source !== term.activity_source ||
-          previous?.program !== term.program) applyTerminalUpdate(term);
+          previous?.program !== term.program || previous?.spec?.jupyter_terminal !== term.spec?.jupyter_terminal) applyTerminalUpdate(term);
     }, (uri, labeled) => openTerminalLink(tid, uri, labeled), readingPositions.get(tid));
     readingPositions.delete(tid);
   } else {
@@ -1106,7 +1168,7 @@ function setEmptyState(mode) {
     els.emptyTip.textContent = tr('左侧「新建独立工作区」会创建新的工作区', 'Use New workspace on the left for a separate workspace');
   } else {
     els.emptyTitle.innerHTML = 'cmux<span>win</span>';
-    els.emptySub.textContent = tr('Windows 本地终端、SSH 和远程 Codex', 'Local Windows terminals, SSH and remote Codex');
+    els.emptySub.textContent = tr('Windows 本地终端、SSH、Jupyter 和远程 Codex', 'Local Windows terminals, SSH, Jupyter and remote Codex');
     els.emptyActions.classList.add('hidden');
     els.emptyTip.textContent = tr('从左侧「新建独立工作区」开始 · Ctrl+K 打开命令面板', 'Start a workspace on the left · Ctrl+K opens the command palette');
   }
@@ -1195,7 +1257,9 @@ function renderPendingTerminal(host, term) {
   const panel = document.createElement('div');
   panel.className = 'pane-empty pending-terminal';
   const message = document.createElement('span');
-  message.textContent = term.state === 'paused' ? tr('已恢复标签，尚未执行命令', 'Tab restored. The command has not run yet.') : tr('终端启动失败', 'Terminal failed to start');
+  message.textContent = term.kind === 'jupyter'
+    ? tr('如需 Token，请先在「管理服务器」中重新填写，再接入原终端。', 'If a token is required, enter it in Manage servers before reconnecting.')
+    : term.state === 'paused' ? tr('已恢复标签，尚未执行命令', 'Tab restored. The command has not run yet.') : tr('终端启动失败', 'Terminal failed to start');
   panel.appendChild(message);
   if (term.state_detail) {
     const detail = document.createElement('span');
@@ -1204,7 +1268,8 @@ function renderPendingTerminal(host, term) {
   }
   const button = document.createElement('button');
   button.className = 'btn primary';
-  button.textContent = term.kind === 'task' ? tr('在任务中查看', 'View in Tasks') : custom ? tr('查看并运行', 'Review and run') : tr('重试启动', 'Retry');
+  button.textContent = term.kind === 'jupyter' ? tr('重新连接', 'Reconnect')
+    : term.kind === 'task' ? tr('在任务中查看', 'View in Tasks') : custom ? tr('查看并运行', 'Review and run') : tr('重试启动', 'Retry');
   button.addEventListener('click', async () => {
     if (term.kind === 'task') return window.workspaceTasks.open({id: term.spec.task_id});
     if (custom && !await confirmDialog(tr('运行保存的命令？', 'Run the saved command?'), term.spec.command, tr('运行命令', 'Run command'))) return;
@@ -1224,6 +1289,15 @@ function renderPendingTerminal(host, term) {
 function setTabTitle(title, term) {
   const id = term.spec?.profile_id;
   const server = profileById(id)?.name;
+  if (term.kind === 'jupyter') {
+    const name = term.spec?.jupyter_terminal;
+    const host = server || term.subtitle;
+    const custom = term.title === 'Jupyter · ' + (term.subtitle || server) ? '' : term.title;
+    const number = name && '#' + name;
+    title.textContent = [number, custom || host || 'Jupyter'].filter(Boolean).join(' · ');
+    title.title = ['Jupyter', host, number, custom].filter(Boolean).join(' · ');
+    return;
+  }
   title.textContent = server && id !== 'default' ? server + ' · ' + term.title : term.title;
   const subtitle = ['shell', 'custom'].includes(term.kind) && language() === 'en'
     ? term.subtitle?.replace(/^本机 · /, 'Local · ').replace(/ · 自定义$/, ' · Custom')
@@ -1255,7 +1329,7 @@ function renderLeaf(ws, leaf) {
     const closeBtn = document.createElement('button');
     closeBtn.className = 'tab-close';
     closeBtn.textContent = '×';
-    closeBtn.title = tr('关闭标签', 'Close tab');
+    closeBtn.title = t.kind === 'jupyter' ? tr('断开连接，保留远端终端', 'Disconnect and keep the remote terminal running') : tr('关闭标签', 'Close tab');
     closeBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       closeTab(ws, leaf, tid);
@@ -1430,10 +1504,14 @@ async function focusTerminal(tid, wid) {
 }
 
 
+function jupyterPreviewMessage() {
+  return tr('Jupyter 终端不支持端口预览', 'Port previews are unavailable for Jupyter terminals');
+}
+
 // Local tasks and shells may run an agent too. Its name and the server
 // selected for *new* sessions do not determine where this port is listening.
 function terminalBrowserProfile(term) {
-  return term?.kind === 'ssh' || term?.kind === 'codex'
+  return remoteKinds.includes(term?.kind)
     ? term.spec?.profile_id || 'default' : undefined;
 }
 
@@ -1470,6 +1548,10 @@ function browserAddress(raw) {
   return url;
 }
 
+function jupyterLoopback(url) {
+  return url.hostname === 'localhost' || url.hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
+}
+
 function loopbackPort(url) {
   return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
     ? Number(url.port || (url.protocol === 'https:' ? 443 : 80)) : null;
@@ -1477,6 +1559,7 @@ function loopbackPort(url) {
 
 async function resolveBrowserUrl(url, profile_id) {
   if (profile_id) {
+    if (profileById(profile_id)?.jupyter_url) throw new Error(jupyterPreviewMessage());
     const port = loopbackPort(url);
     if (!port) throw new Error(tr('远端预览仅支持 localhost 或端口号，访问其他网址请选「本机」', 'Remote previews require localhost or a port. Choose Local for other URLs.'));
     const result = await api('/api/port-forward', { method: 'POST', body: { profile_id, port } });
@@ -1504,6 +1587,7 @@ async function openTerminalLink(tid, uri, labeled) {
     const url = browserAddress(uri);
     const profile_id = terminalBrowserProfile(term);
     const preview = loopbackPort(url);
+    if (term.kind === 'jupyter' && jupyterLoopback(url)) throw new Error(jupyterPreviewMessage());
     const title = preview ? (profile_id ? tr('在内置浏览器预览远端网页？', 'Preview the remote page here?') : tr('在内置浏览器预览本机网页？', 'Preview the local page here?'))
       : tr('在系统浏览器打开链接？', 'Open this link in your default browser?');
     if (labeled && !await confirmDialog(title, url.href, tr('打开', 'Open'), false)) return;
@@ -1592,12 +1676,16 @@ function showDialog(opts) {
       wrap.className = 'dialog-field';
       const lab = document.createElement('span');
       lab.textContent = f.label || '';
-      const input = document.createElement('input');
+      const input = document.createElement(f.choices ? 'select' : 'input');
       input.className = 'modal-input';
       input.dataset.field = f.name || 'value';
       if (f.optional) input.dataset.optional = '1';
-      input.value = f.value || '';
-      input.placeholder = f.placeholder || '';
+      if (f.choices) {
+        for (const choice of f.choices) input.add(new Option(choice, choice));
+      } else {
+        input.value = f.value || '';
+        input.placeholder = f.placeholder || '';
+      }
       input.addEventListener('input', () => input.classList.remove('invalid'));
       input.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter') {
@@ -1614,7 +1702,7 @@ function showDialog(opts) {
     els.dialogConfirm.className = 'btn ' + (o.danger ? 'danger' : 'primary');
     els.dialogCancel.textContent = o.cancelText === undefined ? tr('取消', 'Cancel') : o.cancelText;
     els.dialogCancel.classList.toggle('hidden', o.cancelText === null);
-    openModal(els.modalDialog);
+    openModal(els.modalDialog, els.dialogFields.querySelector('select'));
     els.dialogDesc.scrollTop = o.transcript ? els.dialogDesc.scrollHeight : 0;
   });
 }
@@ -1654,6 +1742,10 @@ function openModal(el, initialFocus) {
 
 function closeModal(el) {
   if (el === els.modalConfig && configBusy) return;
+  if (el === els.modalProfiles) {
+    resetJupyterTest();
+    els.jupyterToken.value = '';
+  }
   if (el === els.modalCustom) {
     customEditor = null;
     customName.value = customCwd.value = customDistro.value = '';
@@ -1711,7 +1803,8 @@ function renderProfileList(focusId = document.activeElement?.closest('#profile-l
       const host = p.remote_host.includes(':') ? '[' + p.remote_host + ']' : p.remote_host;
       line('Codex ' + host + (p.remote_port ? ':' + p.remote_port : ''));
     }
-    if (!p.ssh_target && !p.remote_host) line(tr('本地终端，尚未配置远端连接', 'Local terminal. No remote connection configured.'));
+    if (p.jupyter_url) line('Jupyter · ' + p.jupyter_url);
+    if (!p.jupyter_url && !p.ssh_target && !p.remote_host) line(tr('本地终端，尚未配置远端连接', 'Local terminal. No remote connection configured.'));
     row.append(info);
     const action = (label, run) => {
       const button = document.createElement('button');
@@ -1742,6 +1835,7 @@ function renderProfileList(focusId = document.activeElement?.closest('#profile-l
 }
 
 function showProfileList(focusId) {
+  resetJupyterTest();
   editingProfile = null;
   els.profileForm.reset();
   els.profileForm.classList.add('hidden');
@@ -1761,16 +1855,100 @@ function fillProfile(p) {
   els.profileError.classList.add('hidden');
   els.profileForm.reset();
   if (p) {
-    for (const input of els.profileForm.querySelectorAll('input')) {
+    for (const input of els.profileForm.querySelectorAll('input[name]')) {
       const value = p[input.name];
       if (value == null || (input.name === 'ssh_port' && !value)) continue;
       if (input.type === 'checkbox') input.checked = value;
       else input.value = value;
     }
   }
+  els.profileKind.value = p?.jupyter_url ? 'jupyter' : 'ssh';
+  els.profileKind.disabled = !!p;
+  renderProfileFields();
   document.getElementById('profile-advanced').open = !!(p?.remote_host || p?.files_host);
   els.profileForm.querySelector('.profile-fields').scrollTop = 0;
   els.profileForm.elements.name.focus();
+}
+
+let jupyterTestRequest;
+
+function resetJupyterTest() {
+  jupyterTestRequest?.abort();
+  jupyterTestRequest = null;
+  els.jupyterResult.textContent = '';
+  els.jupyterTest.disabled = false;
+  els.profileError.classList.add('hidden');
+}
+
+function renderProfileFields() {
+  resetJupyterTest();
+  const jupyter = els.profileKind.value === 'jupyter';
+  for (const [id, disabled] of [['profile-remote', jupyter], ['profile-jupyter', !jupyter]]) {
+    const fields = document.getElementById(id);
+    fields.disabled = disabled;
+    fields.classList.toggle('hidden', disabled);
+  }
+  const existing = jupyter && editingProfile?.jupyter_authenticated && sameJupyterServer();
+  els.jupyterClear.parentElement.classList.toggle('hidden', !existing);
+  if (!existing) els.jupyterClear.checked = false;
+  els.jupyterToken.disabled = els.jupyterClear.checked;
+  if (!jupyter || els.jupyterClear.checked) els.jupyterToken.value = '';
+  els.jupyterToken.placeholder = existing && !els.jupyterClear.checked
+    ? tr('留空保留本次会话的 Token', 'Leave blank to keep the current token')
+    : tr('无需认证时留空', 'Leave blank for servers without authentication');
+}
+
+function jupyterUrl(raw = els.profileForm.elements.jupyter_url.value.trim()) {
+  if (!/^https?:\/\//i.test(raw) || !URL.canParse(raw) || /[\\?#\x00-\x1f]/.test(raw)) {
+    throw new Error(tr('请输入完整的 Jupyter 根地址，去掉查询参数和片段，Token 请单独填写。', 'Enter the full Jupyter base URL without a query or fragment. Enter the token separately.'));
+  }
+  const url = new URL(raw);
+  if (url.username || url.password || url.pathname.split('/').some(segment => ['lab', 'tree', 'notebooks'].includes(segment))) {
+    throw new Error(tr('根地址不能包含账号密码或 /lab、/tree、/notebooks 页面路径。', 'Remove credentials and /lab, /tree or /notebooks page paths from the base URL.'));
+  }
+  if (url.protocol !== 'https:' && !jupyterLoopback(url)) {
+    throw new Error(tr('远程 Jupyter 需要 HTTPS，只有回环地址可用 HTTP。', 'Use HTTPS for remote Jupyter servers. HTTP is allowed only on loopback addresses.'));
+  }
+  return url.href.endsWith('/') ? url.href : url.href + '/';
+}
+
+function sameJupyterServer() {
+  try {
+    return !!editingProfile?.jupyter_url && jupyterUrl(editingProfile.jupyter_url) === jupyterUrl();
+  } catch {
+    return false;
+  }
+}
+
+function jupyterSettings() {
+  const jupyter_url = jupyterUrl();
+  const token = els.jupyterToken.value.trim();
+  return {
+    jupyter_url,
+    profile_id: sameJupyterServer() ? editingProfile.id : undefined,
+    token: els.jupyterClear.checked ? '' : token || undefined,
+  };
+}
+
+async function testJupyter() {
+  resetJupyterTest();
+  const request = jupyterTestRequest = new AbortController();
+  els.jupyterTest.disabled = true;
+  els.jupyterResult.textContent = tr('正在连接…', 'Connecting…');
+  try {
+    const {terminals} = await api('/api/jupyter/terminals', {
+      method: 'POST', body: jupyterSettings(), signal: request.signal,
+    });
+    if (request.signal.aborted) return;
+    els.jupyterResult.textContent = tr(`连接成功，已有 ${terminals.length} 个终端`, `Connected · ${terminals.length} running`);
+  } catch (e) {
+    if (request.signal.aborted) return;
+    els.jupyterResult.textContent = '';
+    els.profileError.textContent = e.message;
+    els.profileError.classList.remove('hidden');
+  } finally {
+    if (!request.signal.aborted) els.jupyterTest.disabled = false;
+  }
 }
 
 async function openProfiles() {
@@ -1786,8 +1964,8 @@ async function saveProfile(remove = false) {
   const form = els.profileForm;
   const old = editingProfile;
   const id = old?.id;
-  let replacement;
-  els.profileError.classList.add('hidden');
+  let replacement, jupyter_auth;
+  resetJupyterTest();
   try {
     if (remove) {
       if (!old || !await confirmDialog(tr('删除服务器', 'Delete server'), tr(`确定要删除「${old.name}」的连接设置？`, `Delete the connection settings for “${old.name}”?`), tr('删除服务器', 'Delete server'))) return;
@@ -1797,21 +1975,27 @@ async function saveProfile(remove = false) {
       if (!form.reportValidity()) return;
       const p = Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, v.trim()]));
       if (!p.name) throw new Error(tr('请输入服务器名称', 'Enter a server name'));
-      if (!p.ssh_target && !p.remote_host) throw new Error(tr('请输入 SSH 目标或 Codex 主机', 'Enter an SSH target or a Codex host'));
-      if (p.remote_host && !p.token_file) {
-        advanced.open = true;
-        form.elements.token_file.focus();
-        throw new Error(tr('请填写本机令牌文件路径', 'Enter the local token file path'));
-      }
-      p.ssh_port = Number(p.ssh_port || 0);
-      p.tmux = form.elements.tmux.checked;
-      p.integration = form.elements.integration.checked;
-      p.remote_port = Number(p.remote_port || 443);
-      p.remote_ingress_host ||= p.remote_host;
-      p.upload_dir ||= '/tmp/cmux-uploads';
-      p.tls = form.elements.tls.checked;
       p.id = id || 'srv-' + crypto.getRandomValues(new Uint32Array(2)).join('-');
-      replacement = p;
+      if (els.profileKind.value === 'jupyter') {
+        const {jupyter_url, token} = jupyterSettings();
+        replacement = {id: p.id, name: p.name, jupyter_url};
+        if (token !== undefined) jupyter_auth = {profile_id: p.id, token};
+      } else {
+        if (!p.ssh_target && !p.remote_host) throw new Error(tr('请输入 SSH 目标或 Codex 主机', 'Enter an SSH target or a Codex host'));
+        if (p.remote_host && !p.token_file) {
+          advanced.open = true;
+          form.elements.token_file.focus();
+          throw new Error(tr('请填写本机令牌文件路径', 'Enter the local token file path'));
+        }
+        p.ssh_port = Number(p.ssh_port || 0);
+        p.tmux = form.elements.tmux.checked;
+        p.integration = form.elements.integration.checked;
+        p.remote_port = Number(p.remote_port || 443);
+        p.remote_ingress_host ||= p.remote_host;
+        p.upload_dir ||= '/tmp/cmux-uploads';
+        p.tls = form.elements.tls.checked;
+        replacement = p;
+      }
     }
     form.querySelectorAll('button').forEach((button) => { button.disabled = true; });
     // Only custom profiles belong in config.profiles. Keep the complete
@@ -1828,7 +2012,9 @@ async function saveProfile(remove = false) {
       else profiles[index] = replacement;
     } else profiles.push(replacement);
     const active_profile = remove ? (config.active_profile === id ? 'default' : config.active_profile) : replacement.id;
-    await api('/api/config', { method: 'POST', body: { profiles, active_profile } });
+    const saved = profiles.map(p => p.jupyter_url ? {id: p.id, name: p.name, jupyter_url: p.jupyter_url} : p);
+    await api('/api/config', { method: 'POST', body: { profiles: saved, active_profile, jupyter_auth } });
+    els.jupyterToken.value = '';
     if (remove || (old && old.default_remote_cwd !== form.elements.default_remote_cwd.value.trim())) {
       localStorage.removeItem(remoteCwdKey(id));
     }
@@ -1848,6 +2034,15 @@ function initProfiles() {
   els.splitKind.addEventListener('change', renderRemoteActions);
   document.getElementById('btn-profiles').addEventListener('click', openProfiles);
   els.profileNew.addEventListener('click', () => fillProfile(null));
+  els.profileKind.addEventListener('change', renderProfileFields);
+  els.profileForm.elements.jupyter_url.addEventListener('input', () => {
+    // A pasted token must not follow a later edit of the destination.
+    els.jupyterToken.value = '';
+    renderProfileFields();
+  });
+  els.jupyterClear.addEventListener('change', renderProfileFields);
+  els.jupyterToken.addEventListener('input', resetJupyterTest);
+  els.jupyterTest.addEventListener('click', testJupyter);
   document.getElementById('profile-cancel').addEventListener('click', () => showProfileList(editingProfile?.id));
   els.profileDelete.addEventListener('click', () => saveProfile(true));
   els.profileForm.addEventListener('submit', (event) => {
@@ -2166,9 +2361,8 @@ async function saveConfigForm(restart) {
 function buildPaletteActions() {
   const profile = selectedProfile();
   const actions = [];
-  for (const kind of ['codex', 'ssh']) {
-    if (kind === 'ssh' ? !profile?.ssh_target : !profile?.remote_host) continue;
-    const label = kind === 'ssh' ? 'SSH' : tr('远程 Codex', 'Remote Codex');
+  for (const kind of availableRemoteKinds(profile)) {
+    const label = kind === 'codex' ? tr('远程 Codex', 'Remote Codex') : kindOf(kind).label;
     const shortcut = (key) => els.splitKind.value === kind ? 'Ctrl+Shift+' + key : profile.name;
     actions.push(
       { label: tr(`新建${label} 工作区`, `New ${label} workspace`), hint: shortcut('T'), run: () => createWorkspace(kind) },
@@ -2178,7 +2372,7 @@ function buildPaletteActions() {
     );
   }
   actions.push(
-    { label: tr('管理服务器', 'Manage servers'), hint: 'SSH / Codex', run: openProfiles },
+    { label: tr('管理服务器', 'Manage servers'), hint: 'SSH / Codex / Jupyter', run: openProfiles },
     { label: tr('新建本地终端工作区', 'New local terminal workspace'), hint: shellLabel(currentShellProfile()), run: () => createWorkspace('shell') },
     { label: tr('在新工作区运行命令', 'Run command in a new workspace'), hint: shellLabel(currentShellProfile()), run: () => openCustom() },
     { label: tr('在当前面板新建本地终端标签', 'New local terminal tab in this pane'), hint: shellLabel(currentShellProfile()), run: () => addTerminalToWorkspace('shell') },
@@ -2785,7 +2979,8 @@ function boot() {
   refreshTemplates();
   setInterval(refreshStatus, 10000);
 
-  for (const kind of ['codex', 'ssh', 'shell']) {
+  els.jupyterAttach.addEventListener('click', attachJupyterTerminal);
+  for (const kind of [...remoteKinds, 'shell']) {
     document.getElementById('btn-' + kind).addEventListener('click', () => createWorkspace(kind));
     document.getElementById('empty-add-' + kind).addEventListener('click', () => addTerminalToWorkspace(kind));
     document.getElementById('btn-add-' + kind).addEventListener('click', () => addTerminalToWorkspace(kind));
@@ -2936,7 +3131,7 @@ function boot() {
     els.dialogConfirm.addEventListener('click', () => {
       const out = {};
       let ok = true;
-      const fields = [...els.dialogFields.querySelectorAll('input[data-field]')];
+      const fields = [...els.dialogFields.querySelectorAll('[data-field]')];
       for (const input of fields) {
         const v = input.value.trim();
         if (!v && !input.dataset.optional) {

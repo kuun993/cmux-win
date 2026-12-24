@@ -2135,3 +2135,144 @@ test('Chromium IME stays inside the terminal at the last column and commits once
   }
   assert.deepEqual(errors, []);
 });
+
+test('Jupyter configuration tests without creating a terminal and keeps tokens separate from saved profiles', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const writes: {active_profile:string}[] = [];
+  const probes: unknown[] = [];
+  const token = 'fixture-session-only';
+  const url = 'https://example.test/user/dev/';
+  await page.route('**/api/jupyter/terminals', route => {
+    probes.push(route.request().postDataJSON());
+    return route.fulfill({json:{terminals:[{name:'42'}]}});
+  });
+  page.on('request', req => {
+    if (req.method() === 'POST' && req.url().endsWith('/api/config')) writes.push(req.postDataJSON());
+  });
+  await page.click('#btn-profiles');
+  await page.click('#profile-new');
+  const form = page.locator('#profile-form');
+  await form.getByLabel('服务器名称').fill('实验室');
+  await form.getByLabel('连接类型').selectOption('jupyter');
+  assert.ok(await form.getByLabel('SSH 目标').isHidden());
+  const address = form.locator('[name=jupyter_url]');
+  const secret = form.locator('#jupyter-token');
+  assert.equal(await secret.getAttribute('type'), 'password');
+  for (const invalid of ['http://example.test/', 'http://127.example.test/', url+'lab', url+'?token=invalid']) {
+    await address.fill(invalid);
+    await page.click('#jupyter-test');
+    await page.locator('#profile-error').waitFor();
+  }
+  assert.deepEqual(probes, []);
+  await address.fill(url.slice(0,-1));
+  await secret.fill(token);
+  await page.click('#jupyter-test');
+  await page.locator('#jupyter-result').filter({hasText:/1/}).waitFor();
+  assert.deepEqual(probes, [{jupyter_url:url, token}]);
+  assert.deepEqual((await api('state')).workspaces, []);
+  await page.click('#profile-save');
+  const row = page.locator('#profile-list li[aria-current]').filter({hasText:'实验室'});
+  await row.waitFor();
+  const id = writes[0].active_profile;
+  const profile = {id, name:'实验室', jupyter_url:url};
+  assert.deepEqual(writes[0], {profiles:[profile], active_profile:id, jupyter_auth:{profile_id:id, token}});
+  assert.equal(await secret.inputValue(), '');
+  assert.ok(!await page.evaluate(s => JSON.stringify(localStorage).includes(s) || document.body.innerText.includes(s), token));
+  const edit = row.getByRole('button', {name:'编辑 实验室'});
+  await edit.click();
+  assert.equal(await secret.inputValue(), '');
+  await page.click('#jupyter-test');
+  await page.locator('#jupyter-result').filter({hasText:/1/}).waitFor();
+  assert.deepEqual(probes[1], {profile_id:id, jupyter_url:url});
+  await page.click('#profile-save');
+  await row.waitFor();
+  assert.deepEqual(writes[1], {profiles:[profile], active_profile:id});
+  await edit.click();
+  await secret.fill('edited-token');
+  await address.fill('https://other.test/');
+  assert.equal(await secret.inputValue(), '');
+  await page.click('#jupyter-test');
+  await page.locator('#jupyter-result').filter({hasText:/1/}).waitFor();
+  assert.deepEqual(probes[2], {jupyter_url:'https://other.test/'});
+  await page.click('#profile-cancel');
+  await edit.click();
+  await page.check('#jupyter-clear');
+  await page.click('#jupyter-test');
+  await page.locator('#jupyter-result').filter({hasText:/1/}).waitFor();
+  assert.deepEqual(probes[3], {profile_id:id, jupyter_url:url, token:''});
+  await page.click('#profile-save');
+  await row.waitFor();
+  assert.deepEqual(writes[2], {profiles:[profile], active_profile:id, jupyter_auth:{profile_id:id, token:''}});
+  assert.equal((await api('config')).config.profiles[0].jupyter_authenticated, false);
+  assert.deepEqual(errors, []);
+});
+
+test('Jupyter creates new terminals by default and attaches only the chosen remote session', options, async t => {
+  const {page, errors} = await desktop(t);
+  const profile = {id:'lab', name:'Research', jupyter_url:'https://example.test/', jupyter_authenticated:true};
+  const status = {active_profile:'lab', profiles:[{id:'default', name:'本机'}, profile]};
+  const term = {id:'j', kind:'jupyter', workspace_id:'w', title:'Jupyter · Research', subtitle:'Research', alive:true, state:'idle',
+    spec:{profile_id:'lab', jupyter_terminal:'42'}, preview_urls:['http://localhost:8080/']};
+  const layout = {type:'leaf', id:'pane', active:0, tabs:['j']};
+  const snap = {active_workspace:'w', terminals:{j:term}, notifications:[], workspaces:[{id:'w', name:'Jupyter', layout}]};
+  const launches: unknown[] = [];
+  const probes: unknown[] = [];
+  await page.route('**/api/status', route => route.fulfill({json:status}));
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  let update: (change:object) => void;
+  await page.routeWebSocket('**/ws/state', ws => {
+    update = change => ws.send(JSON.stringify({type:'terminal', terminal:{...term,...change}}));
+    ws.send(JSON.stringify({type:'state',state:snap}));
+  });
+  await page.routeWebSocket('**/ws/terminal/j', ws => ws.send(JSON.stringify({type:'init', terminal:term})));
+  await page.route('**/api/jupyter/terminals', route => {
+    probes.push(route.request().postDataJSON());
+    return route.fulfill({json:{terminals:[{name:'1'},{name:'42'}]}});
+  });
+  await page.route(/\/api\/workspaces(?:\/w\/(?:terminals|split))?$/, route => {
+    launches.push(route.request().postDataJSON());
+    return route.fulfill({json:{terminal:term}});
+  });
+  await page.evaluate("localStorage.setItem('cmux-win:language', 'en')");
+  await page.reload();
+  await page.waitForSelector('.tab[data-tid=j]');
+  await page.waitForSelector('#btn-jupyter');
+  for (const id of ['remote-cwd','btn-ssh','btn-codex','btn-shell','btn-add-shell','btn-project','btn-custom']) {
+    assert.ok(await page.locator('#'+id).isHidden(), id);
+  }
+  assert.equal(await page.inputValue('#split-kind'), 'jupyter');
+  assert.equal(await page.locator('#btn-upload').isDisabled(), true);
+  assert.equal(await page.locator('#btn-browser').isDisabled(), true);
+  assert.equal(await page.inputValue('#wb-host'), 'lab');
+  await page.click('#studio-tools [data-tool=files]');
+  assert.ok(await page.locator('#workspace-files').isHidden());
+  const title = page.locator('.tab[data-tid=j] .tab-title');
+  assert.equal(await title.innerText(), '#42 · Research');
+  update!({title:'Training', spec:{profile_id:'lab', jupyter_terminal:'43'}});
+  await title.filter({hasText:'#43 · Training'}).waitFor();
+  assert.match(await page.getAttribute('.tab-close','title') || '', /disconnect/i);
+  assert.equal(await page.locator('#studio-ports button').count(), 0);
+  await page.evaluate('window.previews = []; workspaceBrowser.open = args => previews.push(args); openTerminalLink("j", "http://localhost:8080", false)');
+  assert.deepEqual(await page.evaluate('previews'), []);
+  for (const id of ['btn-jupyter','btn-add-jupyter','btn-split-row']) await page.click('#'+id);
+  assert.deepEqual(probes, []);
+  await page.click('#btn-jupyter-attach');
+  await page.selectOption('#dialog-fields select', '42');
+  await page.click('#dialog-confirm');
+  await waitFor(() => launches.length === 4);
+  assert.deepEqual(probes, [{profile_id:'lab'}]);
+  const create = {kind:'jupyter', profile_id:'lab'};
+  assert.deepEqual(launches, [create, {...create,pane_id:'pane'}, {...create,pane_id:'pane',dir:'row'}, {...create,jupyter_terminal:'42'}]);
+  const state = (state:string, state_detail:string) => update({alive:false, state, state_detail});
+  state('restoring','Connecting…');
+  await page.locator('.connection-status').filter({hasText:'Connecting'}).waitFor();
+  assert.equal(await page.locator('.connection-status button').count(), 0);
+  state('failed','Server unavailable');
+  await page.locator('.connection-status').filter({hasText:'Server unavailable'}).waitFor();
+  await page.route('**/api/terminals/j/start', route => route.fulfill({json:{ok:true}}));
+  await Promise.all([page.waitForRequest('**/api/terminals/j/start'), page.getByRole('button',{name:'Reconnect'}).click()]);
+  await page.locator('.connection-status').waitFor({state:'hidden'});
+  state('exited','');
+  assert.match(await page.innerText('.connection-status button'), /new terminal/i);
+  assert.deepEqual(errors, []);
+});
