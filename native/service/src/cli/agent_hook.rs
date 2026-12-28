@@ -1,5 +1,5 @@
-//! Optional command hooks. Only a normalized state and its terminal generation
-//! leave this process. Never print hook output or participate in approvals.
+//! Optional command hooks. Only send status and bounded session metadata to
+//! the local service. Never print hook output or participate in approvals.
 use super::*;
 use serde::Deserialize;
 use std::io::{self, IsTerminal, Read};
@@ -74,6 +74,8 @@ fn agent(name: &str) -> Option<Agent> {
 #[derive(Deserialize)]
 struct Event {
     hook_event_name: String,
+    cwd: Option<String>,
+    session_id: Option<String>,
     agent_id: Option<String>,
     source: Option<String>,
     notification_type: Option<String>,
@@ -160,7 +162,14 @@ pub(super) async fn report(name: &str) -> Option<()> {
         &env::var("CMUX_WIN_GENERATION").ok()?,
         &env::var("CMUX_WIN_PORT").ok()?,
     )?;
-    let state = agent.state(&stdin_event()?)?;
+    let event = stdin_event()?;
+    let state = agent.state(&event)?;
+    let cwd = event
+        .cwd
+        .filter(|v| v.len() <= 4096 && !v.chars().any(char::is_control));
+    let session_id = event
+        .session_id
+        .filter(|v| crate::terminal::valid_session(agent.app, v));
     let _ = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -168,7 +177,8 @@ pub(super) async fn report(name: &str) -> Option<()> {
         .build()
         .ok()?
         .post(url)
-        .json(&json!({"generation":generation, "app":agent.app, "state":state}))
+        .json(&json!({"generation":generation, "app":agent.app, "state":state,
+                     "cwd":cwd,"session_id":session_id,"session_start":event.hook_event_name == "SessionStart"}))
         .send()
         .await;
     Some(())

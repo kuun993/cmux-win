@@ -545,6 +545,7 @@ async fn maintenance(
             _ = timer.tick() => {
                 ticks = (ticks + 1) % 5;
                 checkpoint(&app, previous.elapsed().as_secs() > 10, ticks == 0).await;
+                terminal::refresh_previews(&app).await;
                 previous = Instant::now();
             }
         }

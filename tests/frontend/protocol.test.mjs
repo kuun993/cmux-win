@@ -105,6 +105,9 @@ test('nested workspaces preserve visual order, active pane and state priority', 
   terms['c-t'].state = 'failed';
   assert.equal(summarize(ws, terms).state, 'failed');
   assert.equal(summarize(ws, {'a-t':{state:'restoring'}}).state, 'restoring');
+  const paused = {state:'paused', kind:'shell'};
+  assert.equal(summarize(ws, {'a-t':paused, 'b-t':paused, 'c-t':paused}).state, 'recoverable');
+  assert.equal(summarize(ws, {'a-t':paused, 'b-t':{state:'working'}}).state, 'working');
   const child = {state:'working', activity_source:'process'};
   const program = {state:'idle', activity_source:'program'};
   assert.equal(summarize(ws, {'a-t': child}).state, 'process');

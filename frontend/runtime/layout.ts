@@ -1,10 +1,11 @@
 import type {Layout, Workspace, Snapshot, TerminalInfo} from './protocol.ts';
 
 type Pane = Extract<Layout, {type: 'leaf'}>;
-const priority = ['failed', 'reconnecting', 'blocked', 'error', 'restoring', 'paused', 'working', 'done', 'process', 'ready', 'idle', 'exited'];
+const priority = ['failed', 'reconnecting', 'blocked', 'error', 'restoring', 'paused', 'working', 'done', 'process', 'ready', 'idle', 'recoverable', 'exited'];
 
 // A background dev server must not mask an agent's completed turn in a split.
 export function displayState(term?: TerminalInfo) {
+  if (term?.state === 'paused' && (term.kind === 'shell' || term.kind === 'custom')) return 'recoverable';
   if (term?.state === 'working' && term.activity_source === 'process') return 'process';
   if (term?.state === 'idle' && (term.activity_source === 'program' || term.activity_source === 'proxy')) return 'ready';
   return term?.state ?? 'idle';

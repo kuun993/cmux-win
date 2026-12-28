@@ -127,6 +127,9 @@ impl Term {
             self.reset_activity();
             return true;
         }
+        if let Some(program) = app {
+            self.remember_agent(program, None);
+        }
         let transition = self.source != Source::Program || self.state != state;
         if !transition && self.detail == detail && self.program.as_deref() == app {
             return false;
@@ -153,7 +156,17 @@ impl Term {
             "无效的程序"
         );
         let report = Report::new(s(body, "state"), Some(app), "").context("无效的程序状态")?;
-        Ok(self.apply_report(report, notices))
+        let before = self.recovery_meta();
+        if report.state != "clear" {
+            self.track_directory(s(body, "cwd"));
+            // A new session may lack an ID. Never inherit the last conversation
+            // just because it used the same program in the same directory.
+            let session = body["session_id"]
+                .as_str()
+                .or_else(|| (body["session_start"] == true).then_some(""));
+            self.remember_agent(app, session);
+        }
+        Ok(self.apply_report(report, notices) || before != self.recovery_meta())
     }
 
     pub(super) fn reset_activity(&mut self) {

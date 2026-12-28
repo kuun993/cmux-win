@@ -13,6 +13,7 @@ clap = { version = "4", features = ["derive"] }
 ed25519-dalek = "2"
 futures-util = "0.3"
 hex = "0.4"
+percent-encoding = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json","rustls-tls","multipart","stream"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
@@ -30,7 +31,7 @@ uuid = { version = "1", features = ["v4"] }
 which = "8"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = {version = "0.61",features=["Win32_Security_Cryptography","Win32_System_ProcessStatus","Win32_System_Threading","Win32_Security","Win32_System_JobObjects"]}
+windows-sys = {version = "0.61",features=["Win32_Security_Cryptography","Win32_System_ProcessStatus","Win32_System_Threading","Win32_Security","Win32_System_JobObjects","Win32_NetworkManagement_IpHelper","Win32_Networking_WinSock"]}
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
