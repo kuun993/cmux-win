@@ -4,7 +4,7 @@ import { start, waitFor } from './harness.ts';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, realpathSync } from 'node:fs';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import xterm from '@xterm/xterm';
@@ -12,7 +12,9 @@ import { UnicodeGraphemesAddon } from '@xterm/addon-unicode-graphemes';
 
 const win = process.platform === 'win32';
 test('three local tabs wait for manual recovery and only the chosen directory is reopened', async t => {
-  const {api, data, stop, launch} = await start(t);
+  const {api, data: temp, stop, launch} = await start(t);
+  // PowerShell expands the runner's 8.3 TEMP path when resolving $PWD.
+  const data = realpathSync.native(temp);
   const shell = {kind:'shell', shell_profile:'powershell', local_cwd:data};
   const {workspace, terminal:a} = await api('workspaces', shell);
   const path = 'workspaces/' + workspace.id + '/terminals';
@@ -24,7 +26,16 @@ test('three local tabs wait for manual recovery and only the chosen directory is
   const cd = win ? "Set-Location -LiteralPath '.\\项目 with spaces'"
     : "cd '项目 with spaces' && printf '\\033]9;9;%s\\007' \"$PWD\"";
   await send(a.id, cd);
-  await waitFor(async () => (await api('state')).terminals[a.id].recovery?.cwd === sub, 5);
+  const recovery = async () => (await api('state')).terminals[a.id].recovery;
+  try {
+    await waitFor(async () => (await recovery()).cwd === sub);
+  } catch (error) {
+    const {cwd, observed} = await recovery();
+    const {text} = await api('terminals/'+a.id+'/output');
+    t.diagnostic(JSON.stringify({cwd, observed, expected: sub,
+      promptReports: text.match(/\x1b\]9;9;[^\x07\x1b]*/g), cdFailed: text.includes('Set-Location :')}));
+    throw error;
+  }
   const session = 'session_26bbac3f-4e4a-4763-9585-decbd2b5c1ba';
   writeFileSync(join(data,'hook.cjs'), [
     "const input = JSON.stringify({hook_event_name:'SessionStart',cwd:process.cwd(),prompt:'private-message',session_id:'"+session+"'});",
@@ -66,7 +77,8 @@ test('each new PTY starts at its requested grid and only explicit tab names surv
     "require('node:fs').writeFileSync(process.argv[2], process.stdout.columns+'x'+process.stdout.rows);",
     "process.stdout.write('\\x1b]0;temporary-cli-caption\\x07');",
   ].join('\n'));
-  const custom = {kind:'custom', local_cwd:data, command:'node grid.cjs first', title:'Session'};
+  // CMD uses /K for custom commands. Use a shell that exits after the probe.
+  const custom = {kind:'custom', shell_profile:'powershell', local_cwd:data, command:'node grid.cjs first', title:'Session'};
   const {workspace,terminal} = await api('workspaces', {...custom, grid:{cols:163,rows:43}});
   const path = 'workspaces/'+workspace.id+'/terminals';
   const {terminal:b} = await api(path, {...custom, command:'node grid.cjs second', grid:{cols:97,rows:29}});
