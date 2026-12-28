@@ -270,6 +270,8 @@ fn shell_args(pid: &str, spec: &Value) -> Result<Vec<String>> {
         (_, true) if cfg!(windows) => &["-NoLogo", "-Command"],
         // Scope the wrapper to this PowerShell process. Preserve the user's
         // prompt and report only filesystem locations, including after cd.
+        // Host.UI writes Unicode directly. Console.Write loses characters
+        // outside Windows PowerShell's current console code page.
         (_, false) if cfg!(windows) => &[
             "-NoLogo",
             "-NoExit",
@@ -279,7 +281,7 @@ $global:__cmuxSavedPrompt = $function:prompt
 function global:prompt {
     $rendered = & $global:__cmuxSavedPrompt
     if ($PWD.Provider.Name -eq 'FileSystem') {
-        [Console]::Write(([string][char]27 + ']9;9;' + $PWD.ProviderPath + [char]7))
+        $Host.UI.Write(([string][char]27 + ']9;9;' + $PWD.ProviderPath + [char]7))
     }
     $rendered
 }"#,
