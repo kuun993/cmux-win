@@ -1173,17 +1173,20 @@ test('sidebar divider resizes the terminal, remembers the preferred width and re
   assert.equal(await width(), 245);
   await page.setViewportSize({width:1050, height:730});
   assert.equal(await width(), initial + 100);
-  // Simulate the narrow bounds still cached when CSS has already widened the
-  // sidebar. Updating the style alone does not dispatch a window resize.
-  await page.waitForFunction(() => document.querySelector('#sidebar-divider')?.getAttribute('aria-valuemax') === '500');
-  await page.locator('#sidebar').evaluate(sidebar => {
-    sidebar.style.maxWidth = '245px';
-    window.dispatchEvent(new Event('resize'));
-    sidebar.style.removeProperty('max-width');
-  });
-  assert.equal(await divider.getAttribute('aria-valuemax'), '245');
   await divider.press('ArrowRight');
   assert.equal(await width(), initial + 116);
+  // Set up the stale bounds and dispatch the key in one browser task so a
+  // pending native resize notification cannot run between those two actions.
+  const resize = await divider.evaluate(handle => {
+    const sidebar = document.getElementById('sidebar')!;
+    sidebar.style.maxWidth = '245px';
+    window.dispatchEvent(new Event('resize'));
+    const cachedMax = handle.getAttribute('aria-valuemax');
+    sidebar.style.removeProperty('max-width');
+    handle.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true, cancelable:true}));
+    return {cachedMax, width:sidebar.getBoundingClientRect().width};
+  });
+  assert.deepEqual(resize, {cachedMax:'245', width:initial + 132});
   await divider.press('End');
   assert.equal(await width(), Number(await divider.getAttribute('aria-valuemax')));
   assert.ok(await page.locator('#main').evaluate(el => el.clientWidth >= 550));
