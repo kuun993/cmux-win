@@ -51,7 +51,6 @@ test('mixed locations require both approvals, run in parallel and resume the sam
   assert.equal(run.phase,'dispatch');
   assert.deepEqual(calls,[remote.key]);
   assert.deepEqual(run.workers.map(w=>w.task),['inspect','verify']);
-  await assert.rejects(group.handle(start),{status:409});
   const approve = {op:'approve',id:run.id,phase:'dispatch',round:1,values:['edited','verify']};
   await group.handle(approve);
   await assert.rejects(group.handle(approve),{status:409});
@@ -390,4 +389,174 @@ test('the remote CLI resumes the selected thread and refuses a changed or busy t
   row.session='79712469-a6e7-4869-813c-f74d288228ef';
   await assert.rejects(turn(),/停止续接/);
   assert.equal(routes.length,2);
+});
+
+test('task list separates coordinators, approvals, cancellation and clearing by id',async ()=>{
+  let leads=0;
+  const group=team(async (target,_,signal,session)=>{
+    if (target.remote) {
+      if (session) return {...finish('summary '+session),session};
+      return {...assign('W1','check'),session:'lead-'+(++leads)};
+    }
+    return {text:'ok'};
+  });
+  const a=(await group.handle({...start,goal:'A'})).run!;
+  const b=(await group.handle({...start,goal:'B'})).run!;
+  await tick();
+  assert.deepEqual(group.entries().map(row=>row.title),['B','A']);
+  assert.deepEqual(group.entries().map(row=>row.kind),['team','team']);
+  assert.equal((await group.handle({op:'status',id:a.id})).run!.goal,'A');
+  assert.equal((await group.handle({op:'status',id:null})).targets!.length,3);
+  await group.handle({op:'cancel',id:a.id});
+  await group.handle({op:'clear',id:a.id});
+  await assert.rejects(group.handle({op:'status',id:a.id}),{status:404});
+  assert.equal(b.phase,'dispatch');
+  for (const text of ['verify','ok']) {
+    await group.handle({op:'approve',id:b.id,phase:b.phase,round:1,values:[text]});
+    await tick();
+  }
+  assert.equal(b.summary,'summary lead-2');
+  assert.equal(group.entries().length,1);
+  assert.equal(a.phase,'cancelled');
+});
+
+test('two tabs claiming one conversation race atomically, including while a cancelled process drains',async ()=>{
+  const existing = {id:'lead-1',workspace:'project',title:'A'};
+  const sessions = ['tab-a','tab-b'].map(key=>({...available[0],key,existing}));
+  let release!:()=>void;
+  const done = new Promise<void>(resolve=>{release=resolve;});
+  const group = new Team(service,async (_,__,___,session)=>{await done;return {text:'ok',session};},async()=>sessions);
+  const launch = (key:string)=>group.handle({op:'start',solo:true,goal:'go',lead:{...local,key},workers:[]});
+  const results=await Promise.allSettled(sessions.map(t=>launch(t.key)));
+  assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
+  const locked=async ()=>(await group.handle({op:'status',id:null})).targets!.map(t=>t.existing?.unavailable);
+  assert.deepEqual(await locked(),['busy','busy']);
+  const id=group.entries()[0].id;
+  await group.handle({op:'cancel',id});
+  await group.handle({op:'clear',id});
+  await assert.rejects(launch('tab-a'),{status:409});
+  release();
+  await tick();
+  assert.deepEqual(await locked(),[undefined,undefined]);
+  const run=(await launch('tab-b')).run!;
+  await tick();
+  assert.equal(run.summary,'ok');
+});
+
+test('follow-up resumes only the chosen coordinator and rejects duplicate sends', async ()=>{
+  const calls:string[]=[];
+  const group=team(async (target,prompt,_,session)=>{
+    calls.push(target.key);
+    if (target.remote) {
+      if (!session) return assign('W1','check');
+      if (prompt.startsWith('Evaluate')) return finish('approved');
+      assert.equal(session,'lead-1');
+      assert.match(prompt,/why/);
+      return {session,text:'because'};
+    }
+    return {text:'report'};
+  });
+  const run=(await group.handle({...start,allowCrossMachine:true})).run!;
+  await tick();
+  const question={op:'reply',id:run.id,turn:0,question:'why'};
+  await group.handle(question);
+  await tick();
+  await assert.rejects(group.handle(question),{status:409});
+  assert.deepEqual(calls,[remote.key,local.key,remote.key,remote.key]);
+  assert.deepEqual(run.turns,[{question:'why',answer:'because'}]);
+  assert.equal(run.summary,'approved');
+});
+
+test('a user can resume the same task after a question with a fresh bounded dispatch to one member', async ()=>{
+  const prompts:string[]=[];
+  const calls:string[]=[];
+  const group=team(async (target,prompt,_,session)=>{
+    calls.push(target.key+':'+(session??'new'));
+    if (!target.remote) return {session:target.key+'-id',text:'result '+target.key};
+    if (!session) return plan;
+    if (prompt.startsWith('Answer')) return {session,text:'previous answer'};
+    const payload=JSON.parse(prompt.split('\n').at(-1)!);
+    if (payload.goal===start.goal) return finish('initial report','partial');
+    prompts.push(prompt);
+    return payload.completedRounds===0 ? assign('W2','check D:/notes.md') : finish('new report');
+  });
+  const run=(await group.handle({...start,limit:1,allowCrossMachine:true})).run!;
+  await tick();
+  assert.equal(run.phase,'partial');
+  await group.handle({op:'reply',id:run.id,turn:0,question:'explain'});
+  await tick();
+  const more={op:'continue',id:run.id,turn:1,round:1,worker:'W2',question:'read D:/notes.md'};
+  await assert.rejects(group.handle({...more,worker:'W9'}),/成员/);
+  await assert.rejects(group.handle(more),{status:403});
+  await assert.rejects(group.handle({...more,allowKimiAuto:true}),{status:403});
+  assert.equal(run.turns.length,1);
+  const approved={...more,allowCrossMachine:true,allowKimiAuto:true};
+  await group.handle(approved);
+  await tick();
+  await assert.rejects(group.handle(approved),{status:409});
+  assert.equal(run.phase,'done');
+  assert.equal(run.round,2);
+  assert.equal(run.summary,'initial report');
+  assert.deepEqual(run.turns.map(turn=>turn.answer),['previous answer','new report']);
+  assert.equal(run.history[0].assignments.length,2);
+  assert.equal(run.workers[0].state,'idle');
+  assert.deepEqual(calls.slice(-3),['remote:api:lead-1','kimi:kimi-id','remote:api:lead-1']);
+  const decisions=prompts.map(p=>JSON.parse(p.split('\n').at(-1)!));
+  assert.deepEqual(decisions.map(d=>d.remainingRounds),[1,0]);
+  assert.deepEqual(decisions[0].reports,[]);
+  assert.equal(decisions[0].workers.length,1);
+  assert.equal(decisions[0].workers[0].worker,'W2');
+  assert.notEqual(decisions[0].workers[0].machine,decisions[0].coordinator.machine);
+  assert.equal(decisions[1].goal,more.question);
+  assert.equal(decisions[1].reports[0].result,'result kimi');
+});
+
+test('unselected workers stay excluded even if the coordinator returns an invalid assignment',async ()=>{
+  const calls:string[]=[];
+  const group=team(async (target,prompt,_,session)=>{
+    calls.push(target.key);
+    if (!target.remote) return {text:'ok',session:'local-id'};
+    if (!session) return assign('W1','initial');
+    if (prompt.startsWith('Evaluate')) return finish('finished');
+    return assign('W2','out of scope');
+  });
+  const run=(await group.handle({...start,allowCrossMachine:true})).run!;
+  await tick();
+  await group.handle({op:'continue',id:run.id,round:1,turn:0,question:'second',worker:'W1',allowCrossMachine:true});
+  await tick();
+  assert.equal(run.phase,'dispatch');
+  assert.equal(run.workers[0].state,'waiting');
+  assert.equal(run.workers[1].state,'idle');
+  const approve={op:'approve',id:run.id,phase:'dispatch',round:1,values:['second']};
+  await assert.rejects(group.handle(approve),{status:409});
+  await group.handle({...approve,round:2});
+  await tick();
+  assert.equal(run.phase,'done');
+  assert.ok(!calls.includes('kimi'));
+});
+
+test('continuation reserves the worker during planning; previous results cannot mask a failed continuation',async ()=>{
+  const existing:Target={...available[0],key:'tab',existing:{id:'worker-id',workspace:'test',title:'worker'}};
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const group=new Team(service,async(target,prompt,_,session)=>{
+    if (!target.remote) {
+      if (prompt.endsWith('second')) throw new Error('failed read');
+      return {session,text:'ok'};
+    }
+    if (!session) return assign('W1','first');
+    if (prompt.startsWith('Evaluate')) return finish('done');
+    await gate;
+    return assign('W1','second');
+  },async()=>[...available,existing]);
+  const run=(await group.handle({...start,workers:[{...local,key:'tab'}],allowCrossMachine:true})).run!;
+  await tick();
+  assert.equal(run.phase,'done');
+  await group.handle({op:'continue',id:run.id,round:1,turn:0,question:'second',allowCrossMachine:true});
+  assert.equal(run.phase,'planning');
+  await assert.rejects(group.handle({op:'start',solo:true,goal:'other',lead:{...local,key:'tab'},workers:[]}),{status:409});
+  release();
+  await tick();
+  assert.equal(run.phase,'failed');
+  assert.equal(run.workers[0].state,'failed');
 });

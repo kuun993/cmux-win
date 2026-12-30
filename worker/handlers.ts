@@ -52,6 +52,11 @@ export async function handle(input: RequestData, service: Service): Promise<Repl
         throw new HttpError(403, '仅允许本机工作台访问协作');
       }
       const current = session(service);
+      if (isObject(body) && body.op === 'list') {
+        current.tasks ??= new Tasks(service, current.browser);
+        const entries = [...current.tasks.entries(), ...(current.team?.entries() ?? [])];
+        return {headers:responseHeaders, body:{entries:entries.sort((a,b)=>b.created-a.created)}};
+      }
       current.team ??= new Team(service);
       return {headers: responseHeaders, body: await current.team.handle(body)};
     }

@@ -354,6 +354,14 @@ test('desktop task creation, live feedback, escaped diff and review cancellation
   assert.equal(await page.inputValue('#task-feedback'), 'review draft');
   await page.keyboard.press('Escape');
   await page.waitForSelector('#workspace-tasks', { state: 'hidden' });
+  const entry = page.locator('#task-sessions [data-kind=development]');
+  await entry.locator('.task-link').waitFor();
+  assert.equal(await entry.locator('strong').innerText(),task.title);
+  await page.click('#btn-shell');
+  await page.waitForFunction('!activeWorkspace()?.task_id');
+  await entry.locator('.task-link').click();
+  await page.waitForFunction('focusedTerminalId==='+JSON.stringify(task.terminal_id));
+  assert.equal(await page.evaluate('activeWorkspace().task_id'),task.id);
   await page.click('[data-tool=tasks]');
   assert.equal(await page.textContent('.task-prompt'), task.prompt);
   await page.click('[data-do=stop]');
@@ -362,6 +370,8 @@ test('desktop task creation, live feedback, escaped diff and review cancellation
   await page.keyboard.press('Escape');
   await page.waitForSelector('[data-tool=tasks]:focus');
   assert.equal((await api('tasks')).tasks[0].alive, false);
+  await entry.locator('.task-link').click();
+  await page.locator('#task-main .task-pill[data-status=paused]').waitFor();
   assert.deepEqual(reviews, []);
   assert.deepEqual(errors, []);
 });
@@ -806,7 +816,7 @@ test('Codex wheel reports use the visible cell of the scaled WT grid', options, 
   const term = {id:'codex', workspace_id:'w', title:'Codex', kind:'codex', alive:true,
     state:'idle', spec:{thread_id:'019c7714-3b77-74d1-9866-e1f484aae2ab'}};
   await page.route('**/api/terminals/codex/codex-history', route => route.fulfill({json:{
-    messages:[{role:'assistant',text:'older response'}],cursor:null,
+    messages:[{role:'assistant',text:'earlier\n'.repeat(50)+'\n**line0** at boundary\n\n'+'later\n'.repeat(110)}],cursor:null,
   }}));
   const snap = {active_workspace:'w', terminals:{codex:term}, notifications:[], workspaces:[{
     id:'w', name:'Codex', layout:{type:'leaf', id:'leaf', active:0, tabs:['codex']},
@@ -858,7 +868,7 @@ test('Codex wheel reports use the visible cell of the scaled WT grid', options, 
   await waitFor(() => wheels.length >= 4, 3);
   assert.deepEqual(wheels.slice(2), wheels.slice(0,2));
   // In regular scrollback the wheel should move the viewport, not reach the PTY.
-  socket.send(Buffer.from('\x1b[?1003;1006;1049l' + Array.from({length:110}, (_,i) => 'line'+i+'\r\n').join('')));
+  socket.send(Buffer.from('\x1b[?1003;1006;1049l' + Array.from({length:110}, (_,i) => (i ? 'line'+i : 'line0 at boundary')+'\r\n').join('')));
   await page.waitForFunction('views.get("codex").term.buffer.active.baseY === 83');
   await nativeWheel(120);
   await page.waitForFunction('window.offset > 0');
@@ -867,7 +877,12 @@ test('Codex wheel reports use the visible cell of the scaled WT grid', options, 
   assert.match(await page.innerText('.xterm-rows'), /^line0\b/);
   assert.equal(await page.locator('.codex-history').count(),0);
   await nativeWheel(120);
-  await page.locator('.codex-history-scroll').filter({hasText:'older response'}).waitFor();
+  const history = page.locator('.codex-history-scroll');
+  await history.filter({hasText:'at boundary'}).waitFor();
+  // This terminal line spans a bold fragment and a plain text node.
+  const anchor = await history.locator('p strong').boundingBox();
+  const gap = anchor!.y - (await history.boundingBox())!.y;
+  assert.ok(gap > 35 && gap < 145, 'history opens just above the matching rendered line');
   await page.locator('.term-view[data-renderer=windows]').waitFor({state:'hidden'});
   await page.keyboard.press('Escape');
   await page.locator('.term-view[data-renderer=windows]').waitFor();
@@ -2409,13 +2424,25 @@ test('remote Codex can scroll past a replaced screen without typing into the CLI
     ws.send(Buffer.from('first response\r\n'.repeat(80)+'\x1b[3J\x1b[2J\x1b[HLIVE'));
   });
   const pages: any[] = [];
+  const target = 'https://example.org/changes/42#note';
+  const reply = [
+    '**两处冲突已解决**，可以复审。', '',
+    '- [后端 MR !42](' + target + ')',
+    '- 最新提交 `b189d5f`', '',
+    '### 处理结果', '',
+    '1. 修复冲突', '2. 保留校验', '',
+    '| 检查项 | 结果 |', '| --- | --- |', '| 编译 | 通过 |', '',
+    '```ts', 'const msg = "<b>**测试**</b>";', '```', '',
+    '![图片](https://example.org/image.png) [无效](javascript:alert(1))', '',
+    '<img src=x onerror="alert(1)">', '', '测试清单\n'.repeat(80),
+  ].join('\n');
   await page.route('**/api/terminals/codex/codex-history', route => {
     const req = route.request().postDataJSON();
     pages.push(req);
     return route.fulfill({json: req.cursor ? {
       messages:[{role:'assistant',text:'早先回答 <img src=x>\n'.repeat(60)}],cursor:null,
     } : {
-      messages:[{role:'user',text:'让我验证什么？'}, {role:'assistant',text:'测试清单\n'.repeat(80)}],cursor:'older',
+      messages:[{role:'user',text:'保留 **原文**'}, {role:'assistant',text:reply}],cursor:'older',
     }});
   });
   await page.reload();
@@ -2427,6 +2454,20 @@ test('remote Codex can scroll past a replaced screen without typing into the CLI
   const history = page.locator('.codex-history-scroll');
   await history.filter({hasText:'测试清单'}).waitFor({timeout:3000});
   assert.ok(await history.evaluate(el => el.scrollTop > 0));
+  const answer = history.locator('article.assistant');
+  assert.equal(await answer.locator('p strong').first().textContent(), '两处冲突已解决');
+  assert.equal(await answer.locator('h3').textContent(), '处理结果');
+  assert.equal(await answer.locator('li code').textContent(), 'b189d5f');
+  assert.equal(await answer.locator('ol li').count(), 2);
+  assert.equal(await answer.locator('table tbody td').last().textContent(), '通过');
+  assert.equal(await answer.locator('pre code').textContent(), 'const msg = "<b>**测试**</b>";');
+  assert.match(await history.locator('article.user').innerText(), /保留 \*\*原文\*\*/);
+  assert.equal(await history.locator('img,script,iframe,[onerror]').count(), 0);
+  assert.equal(await history.getByRole('link').count(), 1);
+  await history.getByRole('link',{name:'后端 MR !42'}).click();
+  await page.waitForSelector('#dialog-confirm:visible');
+  assert.equal(await page.innerText('#dialog-desc'), target);
+  await page.click('#dialog-cancel');
   await history.hover();
   await history.evaluate(el => { el.scrollTop = 0; });
   await page.mouse.wheel(0,-180);
@@ -3741,4 +3782,116 @@ test('xterm keeps a split Kimi reply together when it only erases lines and scro
   await page.waitForFunction('document.querySelector(".xterm-rows").innerText.startsWith("history-'+top+'\\n")');
   assert.equal(await page.evaluate(term+'.buffer.active.viewportY'), top);
   assert.deepEqual(errors, []);
+});
+
+test('task sidebar switches two coordinators and a solo session independently', options, async t=>{
+  const folder=await mkdtemp(join(tmpdir(),'cmux-task-sidebar-'));
+  t.after(()=>rm(folder,{recursive:true,force:true}));
+  const agent=join(folder,'codex.cjs');
+  await writeFile(agent,`
+    const input=require('node:fs').readFileSync(0,'utf8');
+    const initial=input.startsWith('Coordinate this team');
+    const resume=process.argv.indexOf('resume');
+    const goal=initial ? JSON.parse(input.trim().split('\\n').at(-1)).goal : input;
+    const thread=resume<0 ? require('node:crypto').randomUUID() : process.argv[resume+1];
+    const text=initial ? JSON.stringify({objective:'Inspect '+goal,assignments:[{worker:'W1',task:'Check '+goal}]})
+      : input.startsWith('Evaluate') ? JSON.stringify({action:'finish',status:'done',
+          summary:input.includes('核对本机文档')?'**已核对文档**':'Verified'})
+      : 'Result '+goal;
+    console.log(JSON.stringify({type:'thread.started',thread_id:thread}));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+    console.log(JSON.stringify({type:'turn.completed'}));
+  `);
+  const {page,errors}=await desktop(t,agent);
+  const sidebar=page.locator('#task-sessions');
+  const row=(title:string)=>sidebar.locator('.task-link').filter({hasText:title});
+  const create=async (goal:string,solo=false)=>{
+    await page.click('#new-task');
+    await page.click('[data-do=team]');
+    if (solo) await page.getByRole('button',{name:'单 Agent',exact:true}).click();
+    await page.fill('#team-goal',goal);
+    if (!solo) await page.locator('.team-settings select').first().selectOption('review');
+    for (const name of solo?['Agent']:['协调者','W1']) {
+      await page.getByLabel(name,{exact:true}).selectOption('codex');
+      await page.getByLabel(name+' 目录',{exact:true}).fill(folder);
+    }
+    await page.click('[data-do=start-team]');
+    await row(goal).waitFor();
+    await page.locator('.task-session .task-question').filter({hasText:goal}).waitFor();
+  };
+  await page.click('#btn-shell');
+  await page.waitForSelector('.ws-item.active');
+  await create('审核订单');
+  const edit=page.locator('.team-panel textarea[aria-label=W1]');
+  await edit.fill('核对订单金额');
+  await create('核对库存');
+  await edit.waitFor();
+  assert.equal(await edit.inputValue(),'Check 核对库存');
+  await create('检查脚本',true);
+  await page.getByText('Result 检查脚本',{exact:true}).waitFor();
+  assert.equal(await sidebar.locator('.task-link').count(),3);
+  assert.doesNotMatch(await sidebar.innerText(),/W1|Check |Worker/);
+  const input=page.getByLabel('继续对话',{exact:true});
+  await input.fill('再看一次');
+  await row('审核订单').click();
+  await edit.waitFor();
+  assert.equal(await edit.inputValue(),'核对订单金额');
+  await page.click('[data-do=stop-team]');
+  await page.locator('.team-panel [role=status]').filter({hasText:'已停止'}).waitFor();
+  await row('核对库存').click();
+  await edit.waitFor();
+  assert.equal(await edit.inputValue(),'Check 核对库存');
+  await page.click('[data-do=approve-team]');
+  await page.locator('[data-do=approve-team]').filter({hasText:'回传给协调者'}).waitFor();
+  await page.click('[data-do=approve-team]');
+  await page.getByText('Verified',{exact:true}).waitFor();
+  assert.ok(await page.locator('.team-progress article').isHidden());
+  await page.getByRole('button',{name:'继续协作',exact:true}).click();
+  await page.selectOption('[aria-label=分派范围]','W1');
+  const extra=page.getByLabel('补充协作要求',{exact:true});
+  await extra.fill('核对本机文档');
+  await row('检查脚本').click();
+  await input.waitFor();
+  await row('核对库存').click();
+  await extra.waitFor();
+  assert.equal(await extra.inputValue(),'核对本机文档');
+  assert.equal(await page.inputValue('[aria-label=分派范围]'),'W1');
+  await page.getByRole('button',{name:'确认派工'}).click();
+  await edit.waitFor();
+  assert.equal(await edit.inputValue(),'Check 核对本机文档');
+  await page.click('[data-do=approve-team]');
+  await page.locator('[data-do=approve-team]').filter({hasText:'回传给协调者'}).click();
+  await page.locator('.task-response .markdown-body strong').filter({hasText:'已核对文档'}).waitFor();
+  assert.equal(await page.getByText('Verified',{exact:true}).count(),1);
+  assert.equal(await sidebar.locator('.task-link').count(),3);
+  assert.equal(await page.locator('.team-history').count(),1);
+  assert.equal(await page.locator('[aria-controls=task-progress]').getAttribute('aria-expanded'),'true');
+  await page.click('[aria-controls=task-progress]');
+  assert.ok(await page.locator('#task-progress').isHidden());
+  await row('检查脚本').click();
+  await input.waitFor();
+  assert.equal(await input.inputValue(),'再看一次');
+  await input.press('Control+Enter');
+  await page.getByText('Result 再看一次',{exact:true}).waitFor();
+  await page.click('.ws-item.active');
+  await page.waitForSelector('#workspace-tasks',{state:'hidden'});
+  assert.equal(await page.locator('#layout-root').getAttribute('inert'),null);
+  await page.click('[aria-controls=task-sessions]');
+  await page.reload();
+  await page.waitForSelector('button[aria-controls=task-sessions][aria-expanded=false]');
+  await page.click('[aria-controls=task-sessions]');
+  await row('核对库存').click();
+  await page.getByText('Verified',{exact:true}).waitFor();
+  assert.equal(await sidebar.locator('.task-link').count(),3);
+  await page.evaluate('CmuxRuntime.saveLanguage("en")');
+  await page.locator('.task-context small').filter({hasText:'Coordinator'}).waitFor();
+  await row('核对库存').filter({hasText:'Completed'}).waitFor();
+  await page.setViewportSize({width:980,height:700});
+  await page.evaluate(()=>{document.documentElement.dataset.theme='light';});
+  // The inline session covers the terminal, even when a recovery prompt is underneath.
+  assert.match(await page.locator('#workspace-tasks.task-session').evaluate(el=>getComputedStyle(el).backgroundColor), /^rgb\(/);
+  for (const name of ['#sidebar','.task-session','.task-transcript','#task-sessions']) {
+    assert.ok(await page.locator(name).evaluate(el=>el.scrollWidth<=el.clientWidth+1),name);
+  }
+  assert.deepEqual(errors,[]);
 });
