@@ -517,7 +517,7 @@
 .task-session-bar [aria-expanded=true] { color: var(--accent); background: var(--accent-soft); }
 .session-status { font-size: 12px; color: var(--muted); gap: 12px; }
 .session-status strong { color: var(--accent); font-weight: 600; gap: 6px; }
-.session-status strong::before, .task-activity strong::before {
+.session-status strong::before, .task-activity::before {
   content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor;
 }
 .session-status [data-phase=done] { color: var(--ok); }
@@ -526,7 +526,7 @@
 .session-status [data-phase=cancelled] { color: var(--muted); }
 .session-status span + span { padding-left: 12px; border-left: 1px solid var(--border-2); }
 .task-content {
-  --inset: max(clamp(16px, 4cqi, 56px), (100% - 960px) / 2);
+  --inset: max(clamp(16px, 4cqi, 56px), (100% - 1040px) / 2);
   flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column;
 }
 .task-transcript, .task-session-foot { padding-inline: var(--inset); }
@@ -542,13 +542,45 @@
   font-size: 14px; line-height: 1.7;
 }
 .task-question small { display: block; margin-bottom: 5px; color: var(--accent); }
-.task-response { margin-bottom: 22px; }
+.task-brief {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 0 16px 14px; margin-bottom: 28px;
+}
+.brief-toggle, .brief-tools {
+  display: flex; align-items: center; gap: 9px;
+}
+.brief-toggle {
+  width: 100%; color: var(--text); text-align: left; padding: 13px 0 9px;
+  background: none; border: 0; cursor: pointer; font-size: 13px;
+}
+.brief-toggle .icon { color: var(--accent); flex: none; }
+.brief-toggle small { color: var(--muted); white-space: nowrap; font-size: 12px; }
+.brief-toggle span {
+  margin-left: auto; font-size: 12px; color: var(--accent); white-space: nowrap;
+  display: flex; align-items: center; gap: 8px;
+}
+.brief-toggle span::after {
+  content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  margin: 0 2px 3px 0; transform: rotate(45deg);
+}
+.brief-toggle[aria-expanded=true] span::after { transform: rotate(225deg); margin-block: 3px 0; }
+.brief-toggle:hover strong, .brief-tools button:hover { color: var(--accent); }
+.brief-tools { border-block: 1px solid var(--border); padding: 4px 0; margin: 2px 0 12px; }
+.brief-tools button { cursor: pointer; border: none; font-size: 12px; color: var(--muted); background: none; }
+.brief-preview {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  line-height: 1.68; color: var(--text-2); font-size: 13px; user-select: text;
+}
+.task-brief .team-report { color: var(--text); font-size: 14px; }
+.task-response { margin-bottom: 24px; }
+.task-response:has(+ .round-focus) { margin-bottom: 10px; }
 .team-lead { margin-bottom: 12px; }
 .team-lead > span {
   display: grid; place-items: center; width: 28px; height: 28px; color: var(--accent);
   background: var(--accent-soft); border-radius: 8px;
 }
 .team-lead strong { font-size: 14px; font-weight: 600; }
+.team-lead .awaiting { margin-left: auto; color: var(--accent); text-align: right; }
 .copy-reply {
   margin-left: auto; padding: 5px 8px; border: 0; border-radius: 6px; font-size: 12px;
   background: none; color: var(--muted); cursor: pointer; gap: 5px;
@@ -563,10 +595,24 @@
 .task-response .markdown-body :is(ul,ol) { margin-block: .5em .95em; }
 .task-response .markdown-body li::marker { color: var(--accent); }
 .task-response .markdown-body li + li { margin-top: .34em; }
-.task-activity { flex-wrap: wrap; color: var(--muted); }
-.task-activity strong { color: var(--accent); font-weight: 550; }
-.task-activity strong::before { margin-right: 7px; }
-.task-activity p { flex: 0 0 100%; font-size: 13px; }
+.task-activity { color: var(--accent); font-size: 13px; }
+.round-focus { margin-bottom: 20px; }
+.round-focus h2 {
+  font-size: clamp(16px,1.35cqi,19px); line-height: 1.6; font-weight: 600;
+  margin: 10px 0 18px; color: var(--text); user-select: text;
+}
+.focus-assignment { padding: 0 0 0 17px; margin: 18px 0; border-left: 2px solid var(--border-2); }
+.focus-assignment:has([data-status=running]) { border-color: var(--accent); }
+.focus-assignment:has([data-status=done]) { border-color: var(--ok); }
+.focus-assignment:has([data-status=failed]) { border-color: var(--danger); }
+.focus-assignment .member-info { padding: 0; align-items: center; }
+.focus-assignment .member-info > div { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+.focus-assignment .member-info small { margin-top: 0; }
+.focus-assignment :is(.team-report,.brief-preview) { margin-top: 10px; font-size: 14px; line-height: 1.8; }
+.focus-assignment > button {
+  cursor: pointer; border: none; background: none; color: var(--accent); font-size: 12px; padding: 6px 0;
+}
+.focus-assignment > button:hover { text-decoration: underline; }
 .handoff article { padding: 12px 16px; }
 .handoff .member-info { padding: 0 0 10px; }
 .handoff .team-report { margin-bottom: 12px; }
@@ -611,12 +657,14 @@ details[open] > summary .round-heading::after { transform: rotate(225deg); margi
 .member-info { display: grid; grid-template-columns: 29px minmax(0,1fr) auto; gap: 8px; align-items: start; padding: 13px 0; }
 .member-info + .member-info { border-top: 1px solid var(--border); }
 .member-info b { color: var(--accent); background: var(--accent-soft); padding: 5px 0; font-size: 11px; text-align: center; border-radius: 7px; }
-.member-info strong { font-weight: 580; }
+.member-info strong { font-weight: 580; font-size: 13px; }
 .member-info small { margin-top: 4px; gap: 4px; }
 .member-info .icon { width: 13px; height: 13px; }
 .member-info code {
   color: var(--muted); display: block; font: 11.5px/1.6 "Cascadia Mono",Consolas,monospace; user-select: text;
 }
+.member-list .member-info:has([data-status=idle]) b { background: var(--panel-3); color: var(--muted); }
+.member-info .task-pill[data-status=idle] { color: var(--muted); background: none; }
 .task-pill[data-status=done] { background: var(--ok-soft); color: var(--ok); }
 .task-session-foot { padding-block: 8px 10px; max-height: 50%; overflow: auto; scrollbar-width: thin; }
 .task-session-foot .team-actions { margin-top: 0; }
@@ -640,7 +688,7 @@ details[open] > summary .round-heading::after { transform: rotate(225deg); margi
 .task-session p.task-retention { margin: 6px 0 0; font-size: 11px; text-align: center; }
 @container session (min-width: 1020px) {
   .task-content[data-progress=true] {
-    --rail: clamp(296px, 24cqi, 366px); padding-right: var(--rail);
+    --rail: clamp(300px, 24cqi, 360px); padding-right: var(--rail);
   }
   #task-progress:not([hidden]) {
     position: absolute; inset: 0 0 0 auto; width: var(--rail); margin: 0; overflow-y: auto;
@@ -660,6 +708,8 @@ details[open] > summary .round-heading::after { transform: rotate(225deg); margi
   .task-session-bar .btn { padding-inline: 5px; }
   .task-session-bar [data-do="new-team"] .icon { display: none; }
   .task-session .task-question { max-width: 96%; }
+  .task-brief { padding-inline: 12px; margin-bottom: 18px; }
+  .focus-assignment { padding-left: 12px; }
 }
 @media (max-height: 680px) {
   #sidebar { overflow-y: auto; }

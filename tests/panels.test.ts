@@ -3700,6 +3700,52 @@ test('session team edits both handoffs, survives closing the panel and resumes t
   assert.deepEqual(errors,[]);
 });
 
+test('long instructions leave the live assignment in view and preserve the full source across polls', options, async t=>{
+  const {page,errors}=await desktop(t);
+  const goal=['你是订单域核查的协调者，只负责分工和验收。','',
+    '## 任务范围','',...Array.from({length:48},(_,i)=>'- 核对记录 '+i),'','<img src=x onerror="alert(1)">'].join('\n');
+  const local={agent:'kimi',name:'Kimi Code',directory:'D:/project'};
+  const remote={agent:'codex',name:'Server',directory:'/project',remote:{profile_id:'demo'}};
+  const run={id:'demo',phase:'working',goal,lead:{target:remote},confirm:false,round:1,limit:3,roundBase:0,
+    history:[],turns:[],objective:'核实基线和本轮变化',summary:'',error:'',workers:[
+      {id:'W1',role:'收集',state:'running',target:local,task:'读取本机的**核查清单**',result:''},
+      {id:'W2',role:'复审',state:'idle',target:remote,task:'',result:''},
+    ]};
+  const entries=[{id:run.id,title:goal.split('\n')[0],kind:'team',state:run.phase,agent:'Server'}];
+  let reads=0;
+  await page.route('**/api/team',route=>{
+    const list=route.request().postDataJSON().op==='list';
+    if (!list) reads++;
+    return route.fulfill({json:list?{entries}:{run}});
+  });
+  await page.setViewportSize({width:1640,height:810});
+  await page.reload();
+  await page.locator('.task-link').filter({hasText:'订单域核查'}).click();
+  await page.locator('.focus-assignment strong').filter({hasText:'核查清单'}).waitFor();
+  assert.equal(await page.innerText('.task-context strong'),'订单域核查');
+  assert.equal(await page.innerText('.task-link .task-caption strong'),'订单域核查');
+  assert.equal(await page.locator('.focus-assignment').count(),1);
+  assert.equal(await page.locator('.member-list .member-info').count(),2);
+  assert.equal(await page.innerText('.awaiting'),'等待 W1 回报');
+  assert.doesNotMatch(await page.innerText('.brief-preview'),/##|核对记录/);
+  const toggle=page.locator('.brief-toggle');
+  assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+  await toggle.click();
+  await page.locator('.task-brief h2').filter({hasText:'任务范围'}).waitFor();
+  assert.equal(await page.locator('.task-brief img').count(),0);
+  await page.getByRole('button',{name:'查看原文'}).click();
+  const before=reads;
+  await waitFor(()=>reads>before);
+  assert.equal(await page.locator('.task-brief .team-report').textContent(),goal);
+  await toggle.click();
+  await page.setViewportSize({width:790,height:720});
+  await page.locator('#task-progress').waitFor({state:'hidden'});
+  assert.ok(await page.locator('.focus-assignment').evaluate(el=>el.getBoundingClientRect().bottom<innerHeight));
+  await page.click('[aria-controls=task-progress]');
+  await page.locator('.member-list').getByText('复审').waitFor();
+  assert.deepEqual(errors,[]);
+});
+
 test('autonomous team reviews a second round, resumes the worker and stops early', options, async t => {
   const folder = await mkdtemp(join(tmpdir(), 'cmux-rounds-'));
   t.after(() => rm(folder,{recursive:true,force:true}));
@@ -3742,6 +3788,7 @@ test('autonomous team reviews a second round, resumes the worker and stops early
   await page.click('[data-do="start-team"]');
   await page.getByText('verified in two rounds',{exact:true}).waitFor();
   await page.locator('.team-panel [role=status]').filter({hasText:'第 2 / 4 轮'}).waitFor();
+  await page.click('[aria-controls=task-progress]');
   await page.click('.team-history summary');
   await page.locator('.team-history').getByText('need details',{exact:true}).waitFor();
   assert.deepEqual(errors,[]);
@@ -3865,6 +3912,8 @@ test('task sidebar switches two coordinators and a solo session independently', 
   assert.equal(await page.getByText('Verified',{exact:true}).count(),1);
   assert.equal(await sidebar.locator('.task-link').count(),3);
   assert.equal(await page.locator('.team-history').count(),1);
+  await page.setViewportSize({width:1550,height:840});
+  await page.locator('#task-progress').waitFor();
   assert.equal(await page.locator('[aria-controls=task-progress]').getAttribute('aria-expanded'),'true');
   await page.click('[aria-controls=task-progress]');
   assert.ok(await page.locator('#task-progress').isHidden());

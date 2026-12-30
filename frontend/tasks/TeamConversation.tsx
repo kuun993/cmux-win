@@ -1,4 +1,4 @@
-import {useLayoutEffect, useRef} from 'react';
+import {useLayoutEffect, useRef, useState} from 'react';
 import {t} from '../runtime/i18n';
 import {confirmAction, Icon} from './controls';
 import {desktop} from './api';
@@ -7,12 +7,23 @@ import type {TeamRun, Target, Worker} from '../../worker/team-protocol.ts';
 export function label(state:string) {
   const labels:Record<string,string> = {
     replying:t('正在回复','Replying'),idle:t('待命','On standby'),planning:t('协调者正在分工','Planning'), dispatch:t('确认分工','Review assignments'),
-    working:t('并行执行','Working in parallel'), review:t('确认回传','Review reports'),
+    working:t('执行中','Running'), review:t('确认回传','Review reports'),
     deciding:t('协调者正在评估结果','Evaluating reports'),done:t('已完成','Completed'),
     failed:t('失败','Failed'), partial:t('部分完成','Partial'),cancelled:t('已停止','Stopped'),
     waiting:t('等待分派','Waiting'),running:t('执行中','Running'),
   };
   return labels[state] ?? state;
+}
+
+// Only shorten display labels. The original prompt also identifies the task in the transcript.
+export function sessionTitle(text:string) {
+  const first = text.split(/[\r\n]/,1)[0].trim().replace(/^#{1,6}\s+/, '');
+  const clause = first.split(/[。！？；，]|[;?!,]\s/,1)[0].trim();
+  const title = clause.match(/^你是(.+?)的协调者$/)?.[1]
+    ?? clause.match(/^you are the coordinator for (.+)$/i)?.[1]
+    ?? (first.length>36 && clause.length>=6 ? clause : first);
+  const chars = Array.from(title);
+  return chars.length > 36 ? chars.slice(0,36).join('').trimEnd()+'…' : title;
 }
 
 export function location(target:Target) {
@@ -56,41 +67,102 @@ function Report({text,target}:{text:string;target:Target}) {
   return <div className="team-report markdown-body" ref={body}/>;
 }
 
-async function copyReply(text:string) {
+async function copyText(text:string) {
   try {
     await navigator.clipboard.writeText(text);
-    showToast(t('已复制回复','Reply copied'),'ok',1500);
+    showToast(t('已复制','Copied'),'ok',1500);
   } catch {
     showToast(t('无法访问剪贴板，请选中文字后复制','Clipboard unavailable. Select the text to copy it.'),'error',3500);
   }
 }
 
+function CopyText({text}:{text:string}) {
+  return <button type="button" className="copy-reply" onClick={()=>void copyText(text)}>
+    <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/>
+    </svg>{t('复制','Copy')}
+  </button>;
+}
+
+function preview(text:string) {
+  const intro = text.trim().split(/\r?\n/,1)[0];
+  return intro.replace(/^#{1,6}\s+/, '') + (intro.length<text.trim().length?'…':'');
+}
+
+export function Question({text,target,tag}:{text:string;target:Target;tag?:string}) {
+  const [open,setOpen] = useState(false);
+  const [source,setSource] = useState(false);
+  const length = Array.from(text).length;
+  if (length<=160 && text.split('\n').length<=4) {
+    return <div className="task-question team-report">{tag && <small>{tag}</small>}{text}</div>;
+  }
+  return <section className="task-brief">
+    <button type="button" className="brief-toggle" aria-expanded={open} onClick={()=>setOpen(!open)}>
+      <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8L14 2ZM14 2v6h6M8 12h8M8 16h6"/>
+      </svg>
+      <strong>{tag || t('任务说明','Instructions')}</strong>
+      <small>{t(length+' 字', length+' characters')}</small>
+      <span>{open?t('收起','Collapse'):t('展开','Expand')}</span>
+    </button>
+    {open ? <>
+      <div className="brief-tools">
+        <button type="button" onClick={()=>setSource(!source)}>{source?t('查看排版','Preview'):t('查看原文','View source')}</button>
+        <CopyText text={text}/>
+      </div>
+      {source ? <div className="team-report">{text}</div> : <Report text={text} target={target}/>}
+    </> : <div className="brief-preview">{preview(text)}</div>}
+  </section>;
+}
+
 export function Reply({run,text}:{run:TeamRun;text:string}) {
   const team = run.workers.length>0;
   const target = run.lead.target;
+  const pending = run.workers.filter(w=>w.state==='running').map(w=>w.id).join(', ');
   return <div className="task-response">
     <div className="team-lead">
       <span><Icon name={team?'sparkles':'terminal'}/></span>
       <strong>{team?t('协调者','Coordinator'):target.name}</strong>
       <small>{team ? (target.remote?'Codex':target.name) : (target.remote?target.name:t('本机','Local'))}</small>
-      {text && <button type="button" className="copy-reply" onClick={()=>void copyReply(text)}>
-        <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/>
-        </svg>{t('复制','Copy')}
-      </button>}
+      {text && <CopyText text={text}/>}
+      {!text && run.phase==='working' && pending && <small className="awaiting">
+        {t('等待 '+pending+' 回报','Waiting for '+pending)}
+      </small>}
     </div>
     {text && <Report text={text} target={target}/>}
   </div>;
 }
 
-export function MemberInfo({worker}:{worker:Worker}) {
+function Assignment({worker}:{worker:Worker}) {
+  const {task,target}=worker;
+  const [expanded,setExpanded]=useState(false);
+  const long=task.length>300 || task.split('\n').length>10;
+  return <div className="focus-assignment">
+    <MemberInfo worker={worker} compact/>
+    {long && !expanded ? <div className="brief-preview">{preview(task)}</div> : <Report text={task} target={target}/>}
+    {long && <button type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
+      {expanded?t('收起分工','Collapse assignment'):t('查看完整分工','View assignment')}
+    </button>}
+  </div>;
+}
+
+export function Activity({run,current}:{run:TeamRun;current:Worker[]}) {
+  const assigned = run.phase==='working' || run.phase==='deciding';
+  if (!assigned || !current.length) return <div className="task-activity">{label(run.phase)}</div>;
+  return <section className="round-focus">
+    {run.objective && <h2>{run.objective}</h2>}
+    {current.map(w=><Assignment key={w.id} worker={w}/>)}
+  </section>;
+}
+
+export function MemberInfo({worker,compact=false}:{worker:Worker;compact?:boolean}) {
   const {target,state} = worker;
   return <div className="member-info">
     <b>{worker.id}</b>
     <div><strong>{worker.role}</strong>
       <small title={location(target)}><Icon name={target.remote?'server':'terminal'}/>
         {target.remote ? t('远程','Remote')+' · '+target.name+' · Codex' : location(target)}</small>
-      <code title={target.directory}>{target.directory}</code>
+      {!compact && <code title={target.directory}>{target.directory}</code>}
     </div>
     <span className="task-pill" data-status={state}>{label(state)}</span>
   </div>;

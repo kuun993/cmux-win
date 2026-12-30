@@ -1,4 +1,4 @@
-import {label, location, TeamProgress, Reply, MemberInfo} from './TeamConversation';
+import {label, location, sessionTitle, Question, Activity, TeamProgress, Reply, MemberInfo} from './TeamConversation';
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {t} from '../runtime/i18n';
 import {Button, Icon, SelectCaption} from './controls';
@@ -108,7 +108,8 @@ export function TeamPanel({id,navigate,close}:{id?:string|null;navigate:(id:stri
   const panel=useRef<HTMLElement>(null);
   useLayoutEffect(()=>{
     const el=panel.current!;
-    const measure=()=>setCompact(el.clientWidth<670);
+    // Keep the current assignment in view when there is no room for the progress column.
+    const measure=()=>setCompact(el.clientWidth<1020);
     measure();
     const observer=new ResizeObserver(measure);
     observer.observe(el);
@@ -422,7 +423,7 @@ export function TeamPanel({id,navigate,close}:{id?:string|null;navigate:(id:stri
     {run && <>
       {createPortal(<div className="task-context">
         <Icon name={collaboration?'sparkles':'terminal'}/>
-        <div><strong>{run.goal.split(/\r?\n/)[0]}</strong>
+        <div><strong title={run.goal.split(/\r?\n/)[0]}>{sessionTitle(run.goal)}</strong>
           <small>{collaboration && t('协调者 · ','Coordinator · ')}{location(run.lead.target)} · {run.lead.target.directory}</small>
         </div>
       </div>,document.querySelector('.topbar-left')!)}
@@ -430,20 +431,16 @@ export function TeamPanel({id,navigate,close}:{id?:string|null;navigate:(id:stri
       <div className="task-transcript" ref={transcript} onScroll={({currentTarget:el})=>{
         following.current=el.scrollHeight-el.clientHeight-el.scrollTop<24;
       }}>
-        <div className="task-question team-report">{run.goal}</div>
+        <Question key={run.id} text={run.goal} target={run.lead.target}/>
         {collaboration && <TeamProgress run={run} hidden={!showProgress}/>}
         {(run.summary || !run.turns.length) && <Reply run={run} text={run.summary}/>}
         {run.turns.map((turn,i)=><div key={i}>
-          <div className="task-question team-report">{turn.afterRound!==undefined &&
-            <small>{t('继续协作','Continue team')}{turn.worker && ' · '+turn.worker}</small>}{turn.question}</div>
+          <Question text={turn.question} target={run.lead.target} tag={turn.afterRound!==undefined
+            ? t('继续协作','Continue team')+(turn.worker?' · '+turn.worker:'') : undefined}/>
           <Reply run={run} text={turn.answer}/>
         </div>)}
         {run.error && <div className="team-error" role="alert">{run.error}</div>}
-        {active.includes(run.phase) && <div className="task-activity">
-          <strong>{label(run.phase)}</strong>
-          {run.phase==='working' && <span>{current.filter(w=>w.state==='done').length} / {current.length}</span>}
-          {run.round>run.roundBase && run.objective && run.phase!=='replying' && <p>{run.objective}</p>}
-        </div>}
+        {active.includes(run.phase) && <Activity key={run.round} run={run} current={current}/>}
         {(dispatch || review) && <section className="handoff">
           {run.objective && <strong>{run.objective}</strong>}
           <p>{dispatch ? t('核对每位成员将收到的任务，可直接修改。','Review or edit each assignment before dispatch.')

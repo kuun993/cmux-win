@@ -4,7 +4,7 @@ import type { TaskEntry } from '../../worker/team-protocol.ts';
 import { t } from '../runtime/i18n';
 import { desktop, labels, showTerminal, teamRequest, type TaskState } from './api';
 import { Icon, useLanguage } from './controls';
-import { label } from './TeamConversation';
+import { label, sessionTitle } from './TeamConversation';
 
 declare const state: import('../runtime/protocol.ts').Snapshot;
 declare function activeWorkspace(): { task_id?:string } | undefined;
@@ -82,7 +82,7 @@ export function TaskSessions() {
           title={row.title+' — '+agent+' · '+status(row)} onClick={()=>openTask(row)}>
           <span className={'kind-icon '+(row.kind==='team'?'codex':'shell')}><Icon name={row.kind==='team'?'sparkles':row.kind==='solo'?'terminal':'code'}/></span>
           <span className="task-caption">
-            <strong>{row.title}</strong>
+            <strong>{row.kind==='development' ? row.title : sessionTitle(row.title)}</strong>
             <small><i data-state={row.state}/>{status(row)}<span>· {row.kind==='development'?t('开发任务','Development'):agent}</span></small>
           </span>
         </button>
