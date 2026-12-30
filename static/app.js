@@ -631,6 +631,7 @@ async function launchWorkspace(payload, wid) {
   const url = wid ? '/api/workspaces/' + encodeURIComponent(wid) + '/terminals' : '/api/workspaces';
   payload.grid = launchGrid(payload.kind);
   const data = await api(url, { method: 'POST', body: payload });
+  leaveTaskSession();
   pendingFocusTerminalId = data.terminal?.id || null;
   await refreshState();
   return data;
@@ -878,7 +879,12 @@ async function deleteWorkspace(wid) {
   } catch (e) {}
 }
 
+function leaveTaskSession() {
+  if (document.querySelector('#workspace-tasks.task-session')) window.workspaceTasks.close();
+}
+
 async function activateWorkspace(wid) {
+  leaveTaskSession();
   if (!wid) return;
   activeWorkspaceId = wid;
   focusedPaneId = null;
@@ -1270,7 +1276,7 @@ function renderLayout() {
     fitAllViews();
     const target = focusedTerminalId && views.get(focusedTerminalId);
     if (target && !document.querySelector('dialog[open], #workspace-tasks:not(.hidden), .modal-backdrop:not(.hidden)') &&
-        !document.activeElement.closest('input, textarea, select, #sidebar-divider, #sidebar .list-toggle, [contenteditable=true]')) target.focus();
+        !document.activeElement.closest('input, textarea, select, #sidebar-divider, #sidebar .list-toggle, #task-section button, [contenteditable=true]')) target.focus();
   });
 }
 
@@ -1643,6 +1649,7 @@ async function focusTerminal(tid, wid) {
     }
   }
   if (!ws || !lf) return;
+  leaveTaskSession();
   focusedPaneId = lf.id;
   focusedTerminalId = tid;
   if (activeWorkspaceId !== ws.id) {
@@ -2914,6 +2921,7 @@ async function launchTemplate(id, reuse = true, wid) {
         grids: template?.layout && TerminalView.measureGrids(els.root, template.layout)},
     });
     // An empty linked workspace has no terminal to focus. Select it by ID.
+    leaveTaskSession();
     activeWorkspaceId = data.workspace.id;
     pendingFocusTerminalId = data.terminal_id || null;
     await refreshState();

@@ -1,5 +1,6 @@
 import {api} from './protocol.ts';
 import {t} from './i18n.ts';
+import {renderReply} from './codex-markdown.ts';
 import type {Terminal} from '@xterm/xterm';
 
 // ConPTY can replace the screen without emitting scrollable rows. Keep these
@@ -14,7 +15,7 @@ export class CodexHistory {
   private readonly earlier = t('更早的消息', 'Earlier messages');
 
   constructor(private tid: string, private thread: string, private term: Terminal,
-    host: HTMLElement, close: () => void, fromWheel: boolean) {
+    host: HTMLElement, close: () => void, fromWheel: boolean, private openLink: (uri: string) => void) {
     const bar = document.createElement('div');
     const back = document.createElement('button');
     this.root.className = 'codex-history';
@@ -65,17 +66,30 @@ export class CodexHistory {
     const lineHeight = term.element!.clientHeight / term.rows;
     const reveal = lineHeight * 4;
     if (buffer.baseY) {
-      const messages = Array.from(list.querySelectorAll('article'), row => row.lastChild as Text);
+      const messages = Array.from(list.querySelectorAll('.history-content'), body => ({
+        body, text:body.textContent ?? '',
+      }));
       for (let i = 0; i < Math.min(term.rows, 12); i++) {
         const sample = buffer.getLine(i)?.translateToString(true).trim().replace(/^[›•] +/, '');
         if (!sample || sample.length < 8 || !/[\p{L}\p{N}]/u.test(sample)) continue;
-        const matches = messages.filter(node => node.data.includes(sample));
+        const matches = messages.filter(message => message.text.includes(sample));
         if (matches.length !== 1) continue;
-        const range = document.createRange();
-        range.setStart(matches[0], matches[0].data.indexOf(sample));
-        range.collapse(true);
-        list.scrollTop = range.getBoundingClientRect().top - list.getBoundingClientRect().top - reveal;
-        return;
+        // A terminal row can span several inline elements in a formatted reply.
+        const {body, text} = matches[0];
+        let offset = text.indexOf(sample);
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const length = (node as Text).length;
+          if (offset >= length) {
+            offset -= length;
+            continue;
+          }
+          const range = document.createRange();
+          range.setStart(node, offset);
+          range.setEnd(node, offset + 1);
+          list.scrollTop = range.getBoundingClientRect().top - list.getBoundingClientRect().top - reveal;
+          return;
+        }
       }
     }
     list.scrollTop = list.scrollHeight - list.clientHeight - buffer.baseY * lineHeight - reveal;
@@ -96,7 +110,14 @@ export class CodexHistory {
         const label = document.createElement('strong');
         row.className = message.role;
         label.textContent = message.role === 'user' ? t('你', 'You') : 'Codex';
-        row.append(label, document.createTextNode(message.text));
+        const body = document.createElement('div');
+        body.className = 'history-content';
+        if (message.role === 'assistant') {
+          body.classList.add('markdown-body');
+          renderReply(body, message.text, this.openLink);
+        }
+        else body.textContent = message.text;
+        row.append(label, body);
         fragment.append(row);
       }
       const list = this.list;

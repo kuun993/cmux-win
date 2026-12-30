@@ -147,7 +147,7 @@ export class TerminalView {
   }
 
   constructor(private tid: string, host: HTMLElement, theme: ITheme, onInit: (terminal: TerminalInfo) => void,
-    onLink: (uri: string, labeled: boolean) => void, saved?: ReadingPosition) {
+    private readonly onLink: (uri: string, labeled: boolean) => void, saved?: ReadingPosition) {
     this.el.className = 'term-view';
     host.appendChild(this.el);
     this.term = new Terminal({
@@ -561,7 +561,7 @@ export class TerminalView {
     if (this.history) return this.history.focus();
     if (!this.thread) return;
     this.history = new CodexHistory(this.tid, this.thread, this.term, this.el,
-      () => this.closeHistory(true), fromWheel);
+      () => this.closeHistory(true), fromWheel, uri => this.onLink(uri, true));
   }
 
   private closeHistory(focus: boolean) {

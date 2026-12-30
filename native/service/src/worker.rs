@@ -261,13 +261,6 @@ impl Worker {
         headers: &HeaderMap,
         data: Bytes,
     ) -> Result<Response> {
-        let tx = {
-            let mut slot = self.0.lock().await;
-            if slot.as_ref().is_none_or(|v| v.is_closed()) {
-                *slot = Some(spawn(app)?);
-            }
-            slot.as_ref().unwrap().clone()
-        };
         let mut fields = serde_json::Map::new();
         for (k, v) in headers {
             let key = k.as_str();
@@ -287,6 +280,31 @@ impl Worker {
             json!({})
         } else {
             serde_json::from_slice(&data)?
+        };
+        let tx = {
+            let mut slot = self.0.lock().await;
+            if slot.as_ref().is_none_or(|v| v.is_closed()) {
+                // A fresh installation has neither in-memory sessions nor a task file.
+                // Do not start Node merely because the sidebar became visible.
+                if path == "/api/team"
+                    && method == "POST"
+                    && body["op"] == "list"
+                    && fields.contains_key("origin")
+                    && fields.get("x-cmux-team").is_some_and(|v| v == "1")
+                    && fields
+                        .get("sec-fetch-site")
+                        .is_none_or(|site| site == "same-origin")
+                    && fields
+                        .get("content-type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| v.split(';').next() == Some("application/json"))
+                    && !app.paths.data.join("tasks.json").try_exists()?
+                {
+                    return Ok(Json(json!({"entries":[]})).into_response());
+                }
+                *slot = Some(spawn(app)?);
+            }
+            slot.as_ref().unwrap().clone()
         };
         let line = json!({"input":{"method":method,"path":path,"headers":fields,"body":body},"binary":binary});
         let (reply, rx) = oneshot::channel();

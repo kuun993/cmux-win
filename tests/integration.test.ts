@@ -185,6 +185,14 @@ test('a malformed template or an incomplete tab does not leave a running sibling
 
 test('loopback and browser origin policy, worker file guard and binary transfers', async (t) => {
   const { url, data, api } = await start(t);
+  const list = (headers:Record<string,string>)=>fetch(url+'/api/team',{
+    method:'POST',headers:{origin:url,'content-type':'application/json','x-cmux-team':'1',...headers},
+    body:JSON.stringify({op:'list'}),
+  });
+  assert.deepEqual(await (await list({})).json(),{entries:[]});
+  assert.equal((await list({origin:'https://example.org'})).status,403);
+  assert.equal((await list({'x-cmux-team':''})).status,403);
+  assert.deepEqual(await (await list({})).json(),{entries:[]});
   const files = url + '/api/files/';
   const headers = { 'content-type': 'application/json', origin: url, 'x-cmux-files': '1' };
   for (const origin of ['null', 'https://example.org', 'http://localhost:3000']) {

@@ -1,7 +1,9 @@
-import {useEffect, useRef, useState} from 'react';
+import {label, location, sessionTitle, Question, Activity, TeamProgress, Reply, MemberInfo} from './TeamConversation';
+import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {t} from '../runtime/i18n';
 import {Button, Icon, SelectCaption} from './controls';
-import {desktop} from './api';
+import {desktop, tasksChanged, teamRequest} from './api';
+import {createPortal} from 'react-dom';
 
 import {conversation, defaultRounds, isKimi, maxRounds, finished, remoteAbsolutePath, sourceKey, type TeamRun, type Target} from '../../worker/team-protocol.ts';
 
@@ -10,24 +12,7 @@ type Choice = {
   session?:{key:string;directory:string;override?:string};
 };
 type Snapshot = {targets?:Target[];run:TeamRun|null};
-const active = ['planning','working','deciding'];
-function label(state:string) {
-  const labels:Record<string,string> = {
-    idle:t('待命','On standby'),planning:t('协调者正在分工','Planning'), dispatch:t('确认分工','Review assignments'),
-    working:t('并行执行','Working in parallel'), review:t('确认回传','Review reports'),
-    deciding:t('协调者正在评估结果','Evaluating reports'),done:t('已完成','Completed'),
-    failed:t('失败','Failed'), partial:t('部分完成','Partial'),cancelled:t('已停止','Stopped'),
-    waiting:t('等待分派','Waiting'),running:t('执行中','Running'),
-  };
-  return labels[state] ?? state;
-}
-
-function location(target:Target) {
-  const base = target.remote ? t('远程','Remote')+' · '+target.name+' · Codex' : t('本机','Local')+' · '+target.name;
-  const session = target.existing;
-  return session ? [session.workspace,session.title,base,session.id.slice(-8)].filter(Boolean).join(' · ') : base;
-}
-
+const active = ['replying','planning','working','deciding'];
 function unavailable(target:Target) {
   switch (target.existing?.unavailable) {
     case 'busy': return t('忙碌中','Busy');
@@ -52,12 +37,11 @@ function SessionHint({source,choices}:{source:Target;choices:Target[]}) {
       ' in a local terminal. Merge the snippet into the CLI configuration, reopen the session and refresh.')}</small>;
 }
 
-async function request(body:object,signal?:AbortSignal):Promise<Snapshot> {
-  const response = await fetch('/api/team',{method:'POST',headers:{'Content-Type':'application/json','X-Cmux-Team':'1'},
-    body:JSON.stringify(body),signal});
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error || 'HTTP '+response.status);
-  return result;
+const request = teamRequest<Snapshot>;
+// Manual edits stay in memory only, scoped to one handoff in a specific run.
+const drafts = new Map<string,{stage:string; edits:string[]; question:string; scope?:string}>();
+function stage(run:TeamRun) {
+  return [run.phase,run.round,run.turns.length].join('/');
 }
 
 function choice(target:Target,role:string):Choice {
@@ -102,7 +86,7 @@ function DirectoryField({name,source,choices,value,onChange,onError}:{
   </>;
 }
 
-export function TeamPanel() {
+export function TeamPanel({id,navigate,close}:{id?:string|null;navigate:(id:string|null)=>void;close?:()=>void}) {
   const [targets,setTargets] = useState<Target[]>([]);
   const [goal,setGoal] = useState('');
   const [members,setMembers] = useState<Choice[]>([]);
@@ -115,9 +99,47 @@ export function TeamPanel() {
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState('');
   const [edits,setEdits] = useState<string[]>([]);
+  const [question,setQuestion] = useState('');
+  // null is a reply-only question, '' lets the coordinator choose, an ID restricts dispatch.
+  const [scope,setScope] = useState<string|null>(null);
+  const [progressOverride,setProgressOverride] = useState<boolean>();
+  const [compact,setCompact] = useState(false);
+  const showProgress=progressOverride ?? !compact;
+  const panel=useRef<HTMLElement>(null);
+  useLayoutEffect(()=>{
+    const el=panel.current!;
+    // Keep the current assignment in view when there is no room for the progress column.
+    const measure=()=>setCompact(el.clientWidth<1020);
+    measure();
+    const observer=new ResizeObserver(measure);
+    observer.observe(el);
+    return ()=>observer.disconnect();
+  },[]);
+  function toggleProgress() {
+    setProgressOverride(!showProgress);
+    if (!showProgress) requestAnimationFrame(()=>{
+      const pane=transcript.current;
+      const progress=pane?.querySelector<HTMLElement>('#task-progress');
+      if (pane && progress && getComputedStyle(progress).position==='static') {
+        pane.scrollTop+=progress.getBoundingClientRect().top-pane.getBoundingClientRect().top-12;
+      }
+    });
+  }
+  const transcript = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  useLayoutEffect(()=>{
+    const pane=transcript.current;
+    if (pane && following.current && run?.turns.length) pane.scrollTop=pane.scrollHeight;
+  },[run?.turns.length,run?.phase]);
+  useEffect(()=>{
+    if (run) tasksChanged();
+  },[run?.phase]);
   const pending = useRef<AbortController|null>(null);
+  const solo = members.length===1;
+  const [savedWorkers,setSavedWorkers] = useState<Choice[]>([]);
 
   function accept(data:Snapshot) {
+    if (data.run && !id) return navigate(data.run.id);
     if (data.targets) {
       const list = data.targets;
       setTargets(list);
@@ -127,24 +149,38 @@ export function TeamPanel() {
       ]);
     }
     setRun(data.run);
-    if (data.run && ['dispatch','review'].includes(data.run.phase)) {
-      setEdits(data.run.workers.filter(w=>w.state!=='idle').map(worker => data.run?.phase === 'dispatch' ? worker.task : worker.result));
+    const next=data.run;
+    if (!next) return;
+    const draft=drafts.get(next.id);
+    if (draft?.stage===stage(next)) {
+      setEdits(draft.edits);
+      setQuestion(draft.question);
+      setScope(draft.scope ?? null);
+    } else {
+      drafts.delete(next.id);
+      setScope(null);
+      setQuestion('');
+      setEdits(next.workers.filter(w=>w.state!=='idle').map(worker => next.phase==='dispatch' ? worker.task : worker.result));
     }
   }
   useEffect(() => {
     if (run === null || (run && !active.includes(run.phase))) return;
     const controller = new AbortController();
     pending.current = controller;
-    const timer = window.setTimeout(async () => {
+    let timer:number;
+    async function read() {
       try {
-        const data = await request({op:'status'},controller.signal);
+        const data = await request({op:'status',id},controller.signal);
         if (!controller.signal.aborted) {setError('');accept(data);}
       } catch (e) {
-        if (!controller.signal.aborted) setError((e as Error).message);
+        if (controller.signal.aborted) return;
+        setError((e as Error).message);
+        if (run) timer=window.setTimeout(read,3000);
       }
-    },run ? 1000 : 0);
+    }
+    timer=window.setTimeout(read,run ? 1000 : 0);
     return () => {clearTimeout(timer); controller.abort();};
-  },[run]);
+  },[run,id]);
 
   async function send(op:string,fields:object = {}) {
     if (busy) return;
@@ -152,9 +188,15 @@ export function TeamPanel() {
     setBusy(true);
     setError('');
     try {
-      const data = await request({op,id:run?.id,phase:run?.phase,round:run?.round,...fields});
-      if (op==='start') resetConsent();
-      accept(data);
+      const data = await request({op,id,phase:run?.phase,round:run?.round,...fields});
+      if (op==='reply'||op==='continue') following.current=true;
+      if (op!=='status') {
+        if (id) drafts.delete(id);
+        if (op==='start' || op==='clear') tasksChanged();
+        resetConsent();
+      }
+      if (op==='clear') navigate(null);
+      else accept(data);
     } catch (e) {
       setError((e as Error).message);
     } finally {setBusy(false);}
@@ -191,8 +233,42 @@ export function TeamPanel() {
   const current = run?.workers.filter(w=>w.state!=='idle') ?? [];
   const review = run?.phase === 'review';
   const dispatch = run?.phase === 'dispatch';
+  const collaboration = !!run?.workers.length;
+  const canReply = run && (run.phase==='done'||run.phase==='partial') && !!run.lead.session;
   const usesKimi = sources.some(item=>item && isKimi(item));
-  return <section className="team-panel">
+  const continuing = collaboration && scope!==null;
+  const participants = run ? [run.lead,...(continuing ? run.workers.filter(w=>!scope || w.id===scope) : [])] : [];
+  const needKimi = participants.some(m=>isKimi(m.target));
+  const needCross = !run?.confirm && participants.some(m=>m.target.remote?.profile_id!==run?.lead.target.remote?.profile_id);
+  function editReply(next:string, choice=scope) {
+    if (!run) return;
+    if (choice!==scope) resetConsent();
+    setScope(choice);
+    setQuestion(next);
+    drafts.set(run.id,{stage:stage(run),edits,question:next,scope:choice ?? undefined});
+  }
+  return <section className="team-panel" ref={panel}>
+    {id && <header className="task-session-bar">
+      {run && <div className="session-status" role="status">
+        <strong data-phase={run.phase}>{label(run.phase)}</strong>
+        {collaboration && <>
+          <span>{run.phase==='planning' ? t('最多 '+run.limit+' 轮','Up to '+run.limit+' rounds') :
+            run.roundBase ? t('累计 '+run.round+' 轮 · 本次 '+(run.round-run.roundBase)+' / '+run.limit,run.round+' total · Current '+(run.round-run.roundBase)+' / '+run.limit)
+              : t('第 '+run.round+' / '+run.limit+' 轮','Round '+run.round+' / '+run.limit)}</span>
+          <span>{run.confirm?t('逐轮确认','Review each round'):t('自主协调','Autonomous')}</span>
+        </>}
+      </div>}
+      <Button action="new-team" variant="subtle" onClick={()=>navigate(null)}>
+        <Icon name="plus"/>{t('新建任务','New task')}
+      </Button>
+      {run && <Button action="stop-team" variant="subtle" disabled={busy} onClick={()=>void send(finished.has(run.phase)?'clear':'cancel')}>
+        {finished.has(run.phase) ? t('清除记录','Clear task') : t('停止任务','Stop task')}</Button>}
+      {collaboration && <button className="btn small subtle" aria-controls="task-progress" aria-expanded={showProgress}
+        onClick={toggleProgress}>
+        <Icon name="split-row"/>{t('协作进度','Progress')}</button>}
+      <button className="btn small subtle" data-do="close" aria-label={t('返回工作区','Back to workspace')}
+        onClick={close}><Icon name="close"/></button>
+    </header>}
     {error && <div className="team-error" role="alert">{error}
       <Button action="refresh-team" onClick={() => void send('status')}>{t('刷新','Refresh')}</Button></div>}
     {run === undefined && !error && <p>{t('正在读取协作状态…','Loading…')}</p>}
@@ -204,26 +280,33 @@ export function TeamPanel() {
     {run === null && fresh.length > 0 && <>
       <div className="team-setup">
         <div className="team-heading">
-          <label htmlFor="team-goal">{t('协作目标','Goal')}</label>
-          <small>{t('协调者负责拆分任务、检查结果和决定下一轮分工。','The coordinator assigns work and evaluates each round.')}</small>
+          <label htmlFor="team-goal">{solo?t('任务目标','Task'):t('协作目标','Goal')}</label>
+          <div className="team-source">
+            <button type="button" aria-pressed={!solo} onClick={()=>{
+              if (solo) {resetConsent();setMembers([members[0],...savedWorkers]);}
+            }}>{t('多会话协作','Session team')}</button>
+            <button type="button" aria-pressed={solo} onClick={()=>{
+              if (!solo) {resetConsent();setSavedWorkers(members.slice(1));setMembers([members[0]]);}
+            }}>{t('单 Agent','Single agent')}</button>
+          </div>
         </div>
         <textarea id="team-goal" className="modal-input" rows={3} value={goal} maxLength={3000}
           placeholder={t('描述要解决的问题、分工要求和验收标准','Describe the goal, responsibilities and acceptance criteria')}
           onChange={e => {resetConsent();setGoal(e.target.value);}}/>
         <div className="team-heading">
-          <strong>{t('协作成员','Members')}</strong>
+          <strong>{solo?t('执行会话','Session'):t('协作成员','Members')}</strong>
           <div className="team-tools">
             <Button action="reload-sessions" variant="subtle" disabled={busy} onClick={()=>{
               resetConsent();void send('status');
             }}><Icon name="refresh"/>{t('刷新会话','Refresh sessions')}</Button>
-            <Button action="add-worker" disabled={members.length>=5} onClick={() => {
+            {!solo && <Button action="add-worker" disabled={members.length>=5} onClick={() => {
               resetConsent();setMembers([...members,choice(clis[0] ?? servers[0],t('验证','Verification'))]);
-            }}><Icon name="plus"/>Worker</Button>
+            }}><Icon name="plus"/>Worker</Button>}
           </div>
         </div>
         <div className="team-roster">
           {members.map((m,i) => {
-            const name = i ? 'W'+i : t('协调者','Coordinator');
+            const name = i ? 'W'+i : solo?'Agent':t('协调者','Coordinator');
             const target = selected[i];
             const source = sources[i];
             // A stale remote binding must require a new selection, never fall back to this PC.
@@ -263,7 +346,7 @@ export function TeamPanel() {
               </div>
               {i ? <input className="modal-input team-role" aria-label={name+t(' 职责',' role')} placeholder={t('职责','Role')}
                 value={m.role} maxLength={160} onChange={e => update(i,{role:e.target.value})}/> :
-                <span className="team-role">{t('分派与验收','Assign and review')}</span>}
+                <span className="team-role">{!solo && t('分派与验收','Assign and review')}</span>}
               {i>0 && <button type="button" data-do="remove-worker" className="btn small subtle" disabled={members.length<3}
                 title={t('移除','Remove')+' '+name} aria-label={t('移除','Remove')+' '+name}
                 onClick={() => {resetConsent();setMembers(members.filter((_,n)=>i!==n));}}><Icon name="close"/></button>}
@@ -300,6 +383,7 @@ export function TeamPanel() {
         </div>
         {existing && <p className="team-note">{t('续接会把任务和回复写入原会话。协作期间请保留对应标签，避免同时输入。原终端可能需要重新载入才能看到新消息。',
           'Turns are saved in the original conversation. Keep its tab open and avoid simultaneous input. Reload the original session to see updates if needed.')}</p>}
+      {!solo && <>
       <div className="team-settings">
         <label>{t('协作方式','Mode')}
           <select className="modal-input" value={confirm?'review':'auto'} onChange={e=>{
@@ -325,6 +409,7 @@ export function TeamPanel() {
       </div>
       <p className="team-note">{confirm ? t('每轮分派、回传前可审核并编辑内容。','Review and edit assignments and reports before each handoff.')
         : t('协调者根据结果决定是否继续，完成即停。你也可以随时停止。','The coordinator decides whether to continue and stops when done. You can stop at any time.')}</p>
+      </>}
       {cross && !confirm && <label className="team-confirm"><input type="checkbox" checked={allowCrossMachine}
         onChange={e=>setAllowCrossMachine(e.target.checked)}/>{t('允许本次协作在所选机器之间自动发送每轮任务和结果。','Allow automatic sharing of assignments and reports across the selected machines for this run.')}</label>}
       {usesKimi && <label className="team-confirm"><input type="checkbox" checked={allowKimiAuto}
@@ -333,44 +418,92 @@ export function TeamPanel() {
       <div className="team-actions team-start"><p>{t('启动将调用已登录的 CLI，可能消耗额度。不同会话可操作同一目录，并行修改请指定独立工作树。','Starting uses your signed-in CLIs and may incur charges. Use separate worktrees for concurrent edits.')}</p>
         <Button action="start-team" variant="primary"
         disabled={busy || invalid || !goal.trim() || (cross && !confirm && !allowCrossMachine) || (usesKimi && !allowKimiAuto)}
-        onClick={()=>void send('start',{goal,lead:member(members[0]),workers:members.slice(1).map(member),limit,confirm,allowCrossMachine,allowKimiAuto})}>{t('开始协作','Start team')}</Button></div>
+        onClick={()=>void send('start',{goal,solo,lead:member(members[0]),workers:members.slice(1).map(member),limit,confirm,allowCrossMachine,allowKimiAuto})}>{solo?t('开始任务','Start task'):t('开始协作','Start team')}</Button></div>
     </>}
     {run && <>
-      <div className="team-heading"><strong role="status">{run.round>0 && t('第 '+run.round+' / '+run.limit+' 轮 · ','Round '+run.round+' / '+run.limit+' · ')}{label(run.phase)}</strong>
-        <Button action="stop-team" disabled={busy} onClick={()=>void send(finished.has(run.phase)?'clear':'cancel')}>
-          {finished.has(run.phase) ? t('清除本次协作','Clear run') : t('停止协作','Stop team')}</Button></div>
-      <div className="team-lead">{t('协调者','Coordinator')} · {location(run.lead.target)} · {run.lead.target.directory} · {run.confirm?t('逐轮确认','Review each round'):t('自主协调','Autonomous')}</div>
-      <p className="team-report">{run.goal}</p>
-      {run.error && <div className="team-error" role="alert">{run.error}</div>}
-      {run.summary && <article><strong>{t('协调者结论','Coordinator summary')}</strong><div className="team-report">{run.summary}</div></article>}
-      {run.history.map(h=><details className="team-history" key={h.round}>
-        <summary>{t('第 '+h.round+' 轮','Round '+h.round)} · {h.objective || h.assignments.map(w=>w.id).join(', ')}</summary>
-        {h.assignments.map(w=><article key={w.id}>
-          <strong>{w.id} · {run.workers.find(member=>member.id===w.id)?.role} · {label(w.state)}</strong>
-          <p className="team-report">{w.task}</p><div className="team-report">{w.result}</div>
-        </article>)}
-      </details>)}
-      {run.objective && <h4 className="team-objective">{t('本轮目标','Round objective')} · {run.objective}</h4>}
-      {(dispatch || review) && <p>{dispatch
-        ? t('核对每位成员将收到的任务，可直接修改。','Review or edit each assignment before dispatch.')
-        : t('核对将回传给协调者的结果，可删去敏感内容。','Review reports and remove sensitive information before sending them to the lead.')}</p>}
-      {run.workers.some(w=>w.state==='idle') && <p>{t('待命','On standby')} · {run.workers.filter(w=>w.state==='idle').map(w=>w.id+' '+w.role).join(' / ')}</p>}
-      {current.map((worker,i) => <article key={worker.id}>
-        <div className="team-heading"><strong>{worker.id} · {worker.role}</strong>
-          <span className="task-pill" data-status={worker.state}>{label(worker.state)}</span></div>
-        <small>{location(worker.target)} · {worker.target.directory}</small>
-        {!dispatch && <p className="team-report">{worker.task}</p>}
-        {dispatch || review ? <textarea className="modal-input" aria-label={worker.id} rows={review?5:3}
-          maxLength={review ? 4000 : 3000} value={edits[i]??''} onChange={e=>{
-            const value=e.target.value;
-            setEdits(old=>old.map((v,n)=>n===i?value:v));
-          }}/> : <div className="team-report">{worker.result}</div>}
-      </article>)}
+      {createPortal(<div className="task-context">
+        <Icon name={collaboration?'sparkles':'terminal'}/>
+        <div><strong title={run.goal.split(/\r?\n/)[0]}>{sessionTitle(run.goal)}</strong>
+          <small>{collaboration && t('协调者 · ','Coordinator · ')}{location(run.lead.target)} · {run.lead.target.directory}</small>
+        </div>
+      </div>,document.querySelector('.topbar-left')!)}
+      <div className="task-content" data-progress={collaboration && showProgress}>
+      <div className="task-transcript" ref={transcript} onScroll={({currentTarget:el})=>{
+        following.current=el.scrollHeight-el.clientHeight-el.scrollTop<24;
+      }}>
+        <Question key={run.id} text={run.goal} target={run.lead.target}/>
+        {collaboration && <TeamProgress run={run} hidden={!showProgress}/>}
+        {(run.summary || !run.turns.length) && <Reply run={run} text={run.summary}/>}
+        {run.turns.map((turn,i)=><div key={i}>
+          <Question text={turn.question} target={run.lead.target} tag={turn.afterRound!==undefined
+            ? t('继续协作','Continue team')+(turn.worker?' · '+turn.worker:'') : undefined}/>
+          <Reply run={run} text={turn.answer}/>
+        </div>)}
+        {run.error && <div className="team-error" role="alert">{run.error}</div>}
+        {active.includes(run.phase) && <Activity key={run.round} run={run} current={current}/>}
+        {(dispatch || review) && <section className="handoff">
+          {run.objective && <strong>{run.objective}</strong>}
+          <p>{dispatch ? t('核对每位成员将收到的任务，可直接修改。','Review or edit each assignment before dispatch.')
+            : t('核对将回传给协调者的结果，可删去敏感内容。','Review reports and remove sensitive information before sending them to the lead.')}</p>
+          {current.map((worker,i)=><article key={worker.id}>
+            <MemberInfo worker={worker}/>
+            {review && <p className="team-report">{worker.task}</p>}
+            <textarea className="modal-input" aria-label={worker.id} rows={review?5:3}
+              maxLength={review?4000:3000} value={edits[i]??''} onChange={e=>{
+                const value=e.target.value;
+                const next=edits.map((v,n)=>n===i?value:v);
+                drafts.set(run.id,{stage:stage(run),edits:next,question});
+                setEdits(next);
+              }}/>
+          </article>)}
+        </section>}
+      </div>
+      <footer className="task-session-foot">
+      {canReply && <div className="task-reply">
+        <textarea className="modal-input" rows={2} maxLength={3000}
+          onKeyDown={event=>{
+            if (event.key==='Enter' && event.ctrlKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.currentTarget.parentElement?.querySelector<HTMLButtonElement>('[data-do=reply]')?.click();
+            }
+          }}
+          aria-label={continuing?t('补充协作要求','Additional instructions'):collaboration?t('追问协调者','Ask coordinator'):t('继续对话','Continue session')}
+          placeholder={continuing?t('补充要求，协调者将继续分派任务…','Add instructions for the next assignments…')
+            :collaboration?t('仅向协调者提问。需要成员执行时，选择「继续协作」','Ask the coordinator. Choose Continue team to dispatch work.')
+            :t('继续当前会话','Continue this session')}
+          value={question} disabled={busy} onChange={event=>editReply(event.target.value)}/>
+        {continuing && <small className="continue-limit">{t('沿用原会话，最多再执行 '+run.limit+' 轮，可能消耗额度。','Reuse sessions for up to '+run.limit+' more rounds. Usage may be billed.')}</small>}
+        {needCross && <label className="team-confirm"><input type="checkbox" checked={allowCrossMachine}
+          onChange={e=>setAllowCrossMachine(e.target.checked)}/>{t('允许本次在所选机器之间自动发送任务和结果。','Allow automatic cross-machine sharing for this continuation.')}</label>}
+        {needKimi && <label className="team-confirm">
+          <input type="checkbox" checked={allowKimiAuto} onChange={e=>setAllowKimiAuto(e.target.checked)}/>
+          {t('允许 Kimi Code 本次自动执行命令和修改文件。','Allow Kimi Code to run commands and edit files for this request.')}
+        </label>}
+        <div className="reply-controls">
+          {collaboration && <div className="team-source">
+            <button type="button" disabled={busy} aria-pressed={!continuing} onClick={()=>editReply(question,null)}>{t('仅追问','Ask only')}</button>
+            <button type="button" disabled={busy} aria-pressed={continuing} onClick={()=>editReply(question,scope ?? '')}>{t('继续协作','Continue team')}</button>
+          </div>}
+          {continuing && <select className="modal-input" aria-label={t('分派范围','Dispatch to')} disabled={busy} value={scope ?? ''}
+            onChange={e=>editReply(question,e.target.value)}>
+            <SelectCaption/>
+            <option value="">{t('协调者决定','Coordinator chooses')}</option>
+            {run.workers.map(w=><option value={w.id} key={w.id}>{w.id} · {w.role} · {location(w.target)}</option>)}
+          </select>}
+          <Button action="reply" variant="primary" disabled={busy || !question.trim() || (needKimi&&!allowKimiAuto) || (needCross&&!allowCrossMachine)}
+            onClick={()=>void send(continuing?'continue':'reply',{question,turn:run.turns.length,worker:scope || undefined,allowCrossMachine,allowKimiAuto})}>
+            {continuing?t('确认派工','Dispatch'):t('发送','Send')}
+            <svg className="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
+          </Button>
+        </div>
+      </div>}
       <div className="team-actions">
         {(review || dispatch) && <Button action="approve-team" variant="primary" disabled={busy || !edits.every(v=>v.trim())}
           onClick={()=>void send('approve',{values:edits})}>{dispatch?t('确认分派','Dispatch'):t('回传给协调者','Send to coordinator')}</Button>}
       </div>
-      <p>{t('关闭面板不影响协作。服务重启将清除协作状态。','Closing this panel keeps the team running. Restarting the service clears the run.')}</p>
+      <p className="task-retention">{canReply && t('Ctrl + Enter 发送 · ','Ctrl + Enter to send · ')}{t('重启服务会清除此记录。','Restarting the service clears this entry.')}</p>
+      </footer>
+      </div>
     </>}
   </section>;
 }

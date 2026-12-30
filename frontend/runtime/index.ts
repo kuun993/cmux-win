@@ -9,6 +9,7 @@ document.addEventListener('contextmenu', event => event.preventDefault(), true);
 
 export {language, saveLanguage, t} from './i18n.ts';
 export {trapTab} from './focus.ts';
+export {renderReply} from './codex-markdown.ts';
 export {api} from './protocol.ts';
 export {connectState} from './socket.ts';
 export {TerminalView, newlineShortcut, saveNewlineShortcut} from './terminal.ts';

@@ -30,6 +30,7 @@ const labels: Record<string, string> = {
   '开发工具': 'Developer tools',
   '并行任务与代码审阅': 'Parallel tasks and code review',
   '任务': 'Tasks',
+  '新建任务': 'New task',
   '打开文件管理器': 'Open file manager',
   '文件': 'Files',
   '查看与接管自动化页面': 'View and take control of automated browser sessions',

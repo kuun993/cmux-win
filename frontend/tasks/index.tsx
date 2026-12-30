@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { flushSync } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { t } from '../runtime/i18n.ts';
 import {
-  desktop, labels, listTasks, TaskInputError, type Creation, type OpenOptions, type Snapshot, type Task,
+  desktop, labels, listTasks, tasksChanged, TaskInputError, type Creation, type OpenOptions, type Snapshot, type Task,
 } from './api';
 import { Button, Icon, Pill, SelectCaption, cancelConfirmation, trapTab, useLanguage, type Run } from './controls';
 import { TaskDetail } from './TaskDetail';
 import { TaskForm } from './TaskForm';
 import { TeamPanel } from './TeamPanel';
+import { TaskSessions } from './TaskSessions';
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -16,9 +17,10 @@ interface PanelProps {
   options: OpenOptions;
   onReady: () => void;
   close: () => boolean;
+  navigate: (id:string|null) => void;
 }
 
-function TaskPanel({ options, onReady, close }: PanelProps) {
+function TaskPanel({ options, onReady, close, navigate }: PanelProps) {
   useLanguage();
   const states = Object.entries(labels);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -29,7 +31,7 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
   const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState(false);
   // Mount the team panel on first visit, then keep drafts when switching views.
-  const [team, setTeam] = useState<boolean>();
+  const [team, setTeam] = useState<boolean | undefined>(options.teamId===null ? true : undefined);
   const pending = useRef(false);
   const reading = useRef<AbortController | null>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -90,6 +92,7 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
   };
 
   function created({ tasks, warning }: Creation) {
+    tasksChanged();
     setSnapshot(data => data && { ...data, tasks: [...tasks].reverse().concat(data.tasks) });
     setFilter('');
     setSelected(tasks[0].id);
@@ -99,6 +102,7 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
   }
 
   function changed(task: Task) {
+    tasksChanged();
     setSnapshot(data => data && { ...data, tasks: data.tasks.map(row => row.id === task.id ? task : row) });
   }
 
@@ -148,7 +152,7 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
             <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
               <circle cx="9" cy="8" r="3.5" /><path d="M2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14a5 5 0 0 1 4 5v1" />
             </svg>
-            {t('多会话协作', 'Session team')}
+            {t('会话任务', 'Session tasks')}
           </button>
         </nav>
         {!team && !snapshot && !loadError && <span role="status">{t('正在读取任务…', 'Loading tasks…')}</span>}
@@ -160,7 +164,7 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
         <button type="button" className="btn small subtle" data-do="close" aria-label={t('关闭任务面板', 'Close task panel')}
           ref={closeButton} autoFocus onClick={close}><Icon name="close" /></button>
       </header>
-      {team !== undefined && <div className="task-team-view" hidden={!team}><TeamPanel /></div>}
+      {team !== undefined && <div className="task-team-view" hidden={!team}><TeamPanel id={options.create ? null : undefined} navigate={navigate} /></div>}
       <div id="task-error" role="alert" hidden={team}>{error instanceof TaskInputError ? t(error.zh, error.en) : error || loadError}</div>
       <div className="task-columns" hidden={team}>
         {tasks.length > 0 && <aside>
@@ -209,6 +213,28 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
   </div>;
 }
 
+// Keep the terminal mounted at its original size. Only the visible task owns
+// keyboard focus, and switching back never replays terminal history.
+function TaskSession({options,onReady,close,navigate}:PanelProps) {
+  useLanguage();
+  const area = document.getElementById('workspace-area')!;
+  const view = useRef<HTMLDivElement>(null);
+  useLayoutEffect(()=>{
+    const background = Array.from(area.children).filter((el):el is HTMLElement=>
+      el instanceof HTMLElement && el!==view.current && !el.inert);
+    for (const el of background) el.inert=true;
+    view.current?.focus({preventScroll:true});
+    onReady();
+    return ()=>{for (const el of background) el.inert=false;};
+  },[area,onReady]);
+  return createPortal(<div id="workspace-tasks" className="task-session task-window" data-id={options.teamId}
+    tabIndex={-1} ref={view} onKeyDown={event=>{
+      if (event.key==='Escape' && !event.nativeEvent.isComposing) close();
+    }}>
+    <TeamPanel id={options.teamId} navigate={navigate} close={close}/>
+  </div>,area);
+}
+
 // A fresh panel per open keeps pending reads, form state and keyboard focus scoped to one session.
 const root = createRoot(document.body.appendChild(document.createElement('div')));
 let generation = 0;
@@ -233,7 +259,10 @@ function open(options: OpenOptions = {}) {
   return new Promise<void>(ready => {
     const session = { previous, ready };
     active = session;
-    root.render(<TaskPanel key={++generation} options={options} onReady={ready} close={() => {
+    const Panel = options.teamId ? TaskSession : TaskPanel;
+    root.render(<Panel key={++generation} options={options} onReady={ready} navigate={id=>{
+      if (active===session) void open({teamId:id,create:id===null});
+    }} close={() => {
       if (active !== session) return false;
       close();
       return true;
@@ -242,3 +271,5 @@ function open(options: OpenOptions = {}) {
 }
 
 desktop.workspaceTasks = { open, close };
+const sidebar = document.getElementById('task-sessions');
+if (sidebar) createRoot(sidebar).render(<TaskSessions/>);

@@ -102,6 +102,17 @@
         </button>
       </div>
       <div id="workspace-list"></div>
+      <section id="task-section">
+        <div class="list-head">
+          <button type="button" class="list-toggle" aria-expanded="true" aria-controls="task-sessions">
+            <span>任务</span><span class="count-pill" id="task-session-count"></span>
+          </button>
+          <button type="button" id="new-task" class="link-btn" data-tool="create" title="新建任务" aria-label="新建任务">
+            <svg class="icon"><use href="#i-plus"/></svg>
+          </button>
+        </div>
+        <div id="task-sessions"></div>
+      </section>
 
       <div class="sidebar-foot">
         <button id="btn-config" class="link-btn"><svg class="icon"><use href="#i-settings"/></svg><span>配置</span></button>

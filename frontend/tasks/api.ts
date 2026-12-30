@@ -44,7 +44,7 @@ export class TaskInputError extends Error {
 }
 
 export type TaskState = keyof typeof labels;
-export type OpenOptions = { id?: string; create?: boolean; repo?: string; prompt?: string };
+export type OpenOptions = { id?: string; teamId?: string | null; create?: boolean; repo?: string; prompt?: string };
 export type Agent = { name: string; label: string; available: boolean };
 export type Job = { agent: string; prompt: string };
 
@@ -106,7 +106,7 @@ export const desktop = window as typeof window & {
   workspaceTasks: { open(options?: OpenOptions): Promise<void>; close(): void };
   workspaceFiles: { open(options: { path: string }): Promise<void> | void };
   workspaceBrowser: {
-    open(options: { surface: string } | { url: string; workspace_id: string | null; task_id: string }): Promise<unknown>;
+    open(options: { surface: string } | { url: string; profile_id?: string; workspace_id: string | null; task_id?: string }): Promise<unknown>;
   };
   cmuxDesktop?: { api?: { choose_directory?(): Promise<string | null> } };
 };
@@ -131,7 +131,7 @@ export function changeTask(id: string, ...[action, body]: TaskCommand) {
   return post<{ task: Task }>(`/${id}/${action}`, body);
 }
 
-export async function showTerminal(task: Task, logs: boolean) {
+export async function showTerminal(task: Pick<Task, "terminal_id" | "workspace_id" | "service_id">, logs: boolean) {
   const id = logs ? task.service_id : task.terminal_id;
   if (!id) throw new TaskInputError('未找到任务终端', 'Task terminal not found');
   await refreshState();
@@ -149,4 +149,16 @@ export async function showBrowser(task: Task) {
     }
   }
   await desktop.workspaceBrowser.open({ url: task.url, workspace_id: task.workspace_id, task_id: task.id });
+}
+
+export async function teamRequest<T>(body:object,signal?:AbortSignal):Promise<T> {
+  const response = await fetch('/api/team',{method:'POST',headers:{'Content-Type':'application/json','X-Cmux-Team':'1'},
+    body:JSON.stringify(body),signal});
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'HTTP '+response.status);
+  return result;
+}
+
+export function tasksChanged() {
+  window.dispatchEvent(new Event('cmux-tasks-changed'));
 }

@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Layout, Snapshot, TerminalInfo } from '../frontend/runtime/protocol.ts';
 import type { Task as PublicTask } from '../frontend/tasks/api.ts';
 import type { BrowserSessions } from './browser.ts';
+import type { TaskEntry } from './team-protocol.ts';
 import type { RequestData, Service } from './types.ts';
 import { HttpError, isObject, message, Serial, type Fields } from './common.ts';
 import {
@@ -136,6 +137,14 @@ export class Tasks {
     clearInterval(this.monitor);
     for (const check of this.checks.values()) check.abort();
     this.checks.clear();
+  }
+
+  // The sidebar does not need prompts, worktree contents or CLI detection.
+  entries(): TaskEntry[] {
+    return this.tasks.filter(task => task.state !== 'archived').map(task => ({
+      id:task.id, title:task.title, kind:'development', created:task.created_at * 1000,
+      state:task.state, agent:labels[task.agent], workspace_id:task.workspace_id, terminal_id:task.terminal_id,
+    }));
   }
 
   private state(): Promise<State> {
