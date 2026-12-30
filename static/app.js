@@ -1270,7 +1270,7 @@ function renderLayout() {
     fitAllViews();
     const target = focusedTerminalId && views.get(focusedTerminalId);
     if (target && !document.querySelector('dialog[open], #workspace-tasks:not(.hidden), .modal-backdrop:not(.hidden)') &&
-        !document.activeElement.closest('input, textarea, select, #sidebar-divider, [contenteditable=true]')) target.focus();
+        !document.activeElement.closest('input, textarea, select, #sidebar-divider, #sidebar .list-toggle, [contenteditable=true]')) target.focus();
   });
 }
 

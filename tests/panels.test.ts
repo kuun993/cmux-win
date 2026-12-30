@@ -1106,7 +1106,14 @@ test('sidebar lists collapse independently and keep counts and actions available
   await page.locator('#template-count', {hasText:'1'}).waitFor();
   assert.ok(await page.locator('#template-list').isHidden());
   assert.ok(await page.locator('.ws-item.active').isVisible());
-  await workspaces.press('Space');
+  // Saving a template triggers a snapshot refresh. Keep the key target through
+  // the next layout frame so Space still activates the button on keyup.
+  await workspaces.focus();
+  await page.keyboard.down('Space');
+  await page.evaluate('refreshState().then(() => new Promise(resolve => requestAnimationFrame(() => resolve())))');
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-controls')), 'workspace-list');
+  await page.keyboard.up('Space');
+  assert.equal(await workspaces.getAttribute('aria-expanded'), 'false');
   await page.click('#btn-shell');
   await page.locator('#workspace-count', {hasText:'2'}).waitFor();
   assert.ok(await page.locator('#workspace-list').isHidden());
