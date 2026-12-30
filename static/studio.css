@@ -6,12 +6,20 @@
 #studio-tools button { flex:1; display:flex; align-items:center; justify-content:center; gap:5px; }
 #studio-tools .icon { color:var(--accent); width:15px; height:15px; }
 #studio-tools button:hover, #studio-ports button:hover { color:var(--text); background:var(--panel-3); border-color:var(--border-2); }
+.active-context { display:flex; align-items:center; height:20px; gap:8px; }
 #studio-ports:not([hidden]) {
-  display:flex; align-items:center; gap:6px; padding:4px 14px; overflow-x:auto; flex:none;
-  background:var(--panel); color:var(--text-2); font-size:12px; white-space:nowrap;
-  border-bottom:1px solid var(--border);
+  display:flex; align-items:center; gap:5px; overflow-x:auto; scrollbar-width:none;
+  flex:none; max-width:100%; color:var(--muted); font-size:11px; white-space:nowrap;
 }
-#studio-ports button { font-size:11px; padding:3px 9px; color:var(--accent); background:var(--accent-soft); }
+#studio-ports button {
+  padding:0 6px; border-radius:5px; line-height:16px; font-size:11px;
+  color:var(--accent); background:var(--accent-soft);
+}
+#studio-ports button:focus-visible { outline-offset:-2px; }
+@container (max-width:730px) {
+  .active-context:has(#studio-ports:not([hidden])) .active-sub { display:none; }
+  #studio-ports .preview-label { display:none; }
+}
 #empty-hint:has(#first-run:not([hidden])) { padding-block:20px; overflow:auto; justify-content:flex-start; }
 #first-run:not([hidden]) ~ * { display:none; }
 #first-run { width:min(520px,100% - 40px); position:relative; margin:auto; color:var(--text); }

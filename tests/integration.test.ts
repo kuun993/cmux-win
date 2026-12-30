@@ -65,10 +65,17 @@ test('templates, notifications and CLI stay consistent after a service restart',
   const note = await api('notify', { title: '成功', message: '完成', terminal_id: copied.terminal_id });
   assert.equal(note.notification.workspace_id, copied.workspace.id);
   assert.match(cli('list'), /双栏/);
+  const before = await api('state');
   await stop();
   assert.equal(existsSync(join(data, 'server.ready')), false);
   await launch();
-  assert.equal((await api('resources')).alive, 4);
+  assert.equal((await api('resources')).alive, 0);
+  const restored = await api('state');
+  assert.deepEqual(restored.workspaces.map((w:any) => w.layout), before.workspaces.map((w:any) => w.layout));
+  assert.equal(restored.workspaces[0].layout.type, 'split');
+  assert.equal(Object.keys(restored.terminals).length, 4);
+  await api('terminals/' + copied.terminal_id + '/start', {});
+  assert.equal((await api('resources')).alive, 1);
   assert.equal((await api('state')).notifications[0].title, '成功');
   await api('notifications/clear', {});
   assert.deepEqual((await api('state')).notifications, []);

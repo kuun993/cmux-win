@@ -22,6 +22,9 @@ export interface TerminalInfo {
   alive: boolean;
   activity_source?: 'terminal' | 'process' | 'program' | 'proxy';
   program?: string | null;
+  tab_name?: string;
+  cli_title?: string;
+  recovery?: {cwd: string; observed: boolean; program: string; resume_command: string | null; has_session: boolean} | null;
   // Present on terminal socket init only. Older services replay without offsets.
   pty_backend?: 'conpty';
   output_stream?: string;

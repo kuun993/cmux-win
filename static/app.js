@@ -103,6 +103,7 @@ const STATE_LABEL = {
   done: ['已完成', 'Done'],
   notify: ['通知', 'Notification'],
   paused: ['待确认', 'Pending'],
+  recoverable: ['待恢复', 'Ready to reopen'],
   failed: ['启动失败', 'Start failed'],
   reconnecting: ['重连中', 'Reconnecting'],
   restoring: ['恢复中', 'Restoring'],
@@ -199,7 +200,7 @@ const configFields = () => [
   { key: 'terminal_newline', label: tr('终端换行快捷键', 'Newline shortcut'), type: 'select', hint: tr('需程序支持 Alt+Enter 换行', 'Requires Alt+Enter support in the CLI'), local: true },
   { key: 'remote_host', label: tr('远端主机', 'Remote host'), type: 'text' },
   { key: 'default_remote_cwd', label: tr('默认远端目录', 'Default remote folder'), type: 'text' },
-  { group: 'other', key: 'restore_sessions', label: tr('启动时恢复会话', 'Restore sessions on startup'), type: 'checkbox', hint: tr('恢复标签，历史输出请在「诊断」中开启', 'Restores tabs. Enable saved output in Diagnostics.') },
+  { group: 'other', key: 'restore_sessions', label: tr('启动时恢复会话', 'Restore sessions on startup'), type: 'checkbox', hint: tr('恢复标签，本地终端手动启动。可在「诊断」开启输出保存', 'Reopen local tabs manually. Enable saved output in Diagnostics.') },
   { group: 'other', key: 'files_host', label: tr('文件上传 Host', 'Upload host'), type: 'text', hint: tr('远端文件服务的入口地址', 'Remote file service host') },
   { group: 'other', key: 'upload_dir', label: tr('远端上传目录', 'Remote upload folder'), type: 'text' },
   { group: 'advanced', key: 'terminal_scrollback', label: tr('终端历史行数', 'Terminal scrollback'), type: 'number', min: 10000, max: 200000,
@@ -475,6 +476,27 @@ function setRemoteStatus(label, indicator = '') {
   els.remoteStatus.title = label;
 }
 
+function profileOption(profile) {
+  const kinds = availableRemoteKinds(profile).reverse().map(kindOf);
+  const caption = [profile.name, ...kinds.map(kind => kind.label)].join(' · ');
+  const option = new Option(caption, profile.id);
+  option.title = caption;
+  if (!('HTMLSelectedContentElement' in window)) return option;
+
+  option.innerHTML = iconSvg(kinds[0]?.icon || 'terminal');
+  const name = document.createElement('span');
+  name.className = 'server-name';
+  name.textContent = profile.name;
+  option.append(name);
+  for (const kind of kinds) {
+    const badge = document.createElement('span');
+    badge.className = 'server-type ' + kind.cls;
+    badge.textContent = kind.label;
+    option.append(' ', badge);
+  }
+  return option;
+}
+
 function setProfiles(data) {
   const before = selectedProfile();
   const entries = data.profiles?.length ? data.profiles : [{
@@ -497,14 +519,12 @@ function setProfiles(data) {
       const term = state.terminals[tab.dataset.tid];
       if (term) setTabTitle(tab.querySelector('.tab-title'), term);
     });
-    els.profileSelect.replaceChildren();
-    for (const p of profiles) {
-      const kinds = availableRemoteKinds(p).reverse().map(kind => kindOf(kind).label);
-      const name = p.id === 'default' && kinds.length > 1 && p.name === 'Default server' ? 'Default' : p.name;
-      els.profileSelect.add(new Option(kinds.length ? name + ' · ' + kinds.join(' / ') : name, p.id));
-    }
+    // Keep the select's button so the browser mirrors the current option.
+    els.profileSelect.options.length = 0;
+    els.profileSelect.append(...profiles.map(profileOption));
   }
-  els.profileSelect.value = statusInfo.active_profile;
+  if (els.profileSelect.value !== statusInfo.active_profile) els.profileSelect.value = statusInfo.active_profile;
+  els.profileSelect.title = els.profileSelect.selectedOptions[0]?.title || '';
   if (profile && (profile.id !== before?.id || profile.default_remote_cwd !== before?.default_remote_cwd)) {
     els.remoteCwd.value = localStorage.getItem(remoteCwdKey(profile.id)) ?? profile.default_remote_cwd ?? '';
   }
@@ -572,11 +592,20 @@ async function refreshStatus() {
   }
 }
 
+function launchGrid(kind, pane, dir) {
+  if (kind === 'jupyter') return;
+  const current = !dir && pane?.querySelector('.tab.active');
+  const grid = (current && views.get(current.dataset.tid)?.newTabGrid())
+    || TerminalView.measureGrids(pane || els.root, undefined, dir)[0];
+  if (grid && grid.cols >= 2 && grid.cols <= 1000 && grid.rows >= 1 && grid.rows <= 500) return grid;
+}
+
 async function launchWorkspace(payload, wid) {
   if (window.Notification && Notification.permission === 'default') {
     try { Notification.requestPermission(); } catch (e) {}
   }
   const url = wid ? '/api/workspaces/' + encodeURIComponent(wid) + '/terminals' : '/api/workspaces';
+  payload.grid = launchGrid(payload.kind);
   const data = await api(url, { method: 'POST', body: payload });
   pendingFocusTerminalId = data.terminal?.id || null;
   await refreshState();
@@ -852,6 +881,8 @@ function addTerminalToWorkspace(kind, dir = null) {
   }
   payload.pane_id = pane?.id || null;
   if (dir) payload.dir = dir;
+  const target = pane && els.root.querySelector('.pane[data-pane="' + CSS.escape(pane.id) + '"]');
+  payload.grid = launchGrid(kind, target, dir);
   return wsAction(ws.id, dir ? 'split' : 'terminals', payload);
 }
 
@@ -1035,7 +1066,7 @@ function applyTerminalUpdate(term) {
   renderTopbar();
   const tab = document.querySelector(`.tab[data-tid="${CSS.escape(term.id)}"]`);
   if (!tab) return;
-  if (term.kind === 'jupyter') setTabTitle(tab.querySelector('.tab-title'), term);
+  setTabTitle(tab.querySelector('.tab-title'), term);
   setTabStatus(tab.querySelector('.state-dot'), term);
   if (!tab.classList.contains('active')) return;
   if (pendingTerminal(term) || pendingTerminal(before) || before?.has_restored_output !== term.has_restored_output) {
@@ -1088,7 +1119,8 @@ function renderConnectionStatus(pane, term) {
       restart.disabled = true;
       try {
         const op = state.terminals[term.id]?.state === 'failed' ? 'start' : 'restart';
-        await api('/api/terminals/' + term.id + '/' + op, { method: 'POST' });
+        const grid = launchGrid(term.kind, restart.closest('.pane'));
+        await api('/api/terminals/' + term.id + '/' + op, { method: 'POST', body: {grid} });
         await refreshState();
       } catch (e) {
         showToast((custom ? tr('运行失败：', 'Command failed. ') : tr('重连失败：', 'Could not reconnect. ')) + e.message, 'error', 5000);
@@ -1138,7 +1170,8 @@ function ensureView(tid, host) {
     v = new TerminalView(tid, host, themeFor(tid), term => {
       const previous = state.terminals[tid];
       if (previous?.state !== term.state || previous?.activity_source !== term.activity_source ||
-          previous?.program !== term.program || previous?.spec?.jupyter_terminal !== term.spec?.jupyter_terminal) applyTerminalUpdate(term);
+          previous?.program !== term.program || previous?.spec?.jupyter_terminal !== term.spec?.jupyter_terminal ||
+          previous?.cli_title !== term.cli_title || previous?.tab_name !== term.tab_name) applyTerminalUpdate(term);
     }, (uri, labeled) => openTerminalLink(tid, uri, labeled), readingPositions.get(tid));
     readingPositions.delete(tid);
   } else {
@@ -1195,13 +1228,19 @@ function renderLayout() {
   const frag = document.createDocumentFragment();
   frag.appendChild(renderNode(ws, ws.layout));
   els.root.appendChild(frag);
+  // Open xterm only after the pane and its split ancestors have a real size.
+  for (const host of els.root.querySelectorAll('.term-host[data-view-id]')) {
+    const tid = host.dataset.viewId;
+    const view = ensureView(tid, host);
+    if (!state.terminals[tid]?.alive) view.setAlive(false);
+  }
   pruneViews();
   requestAnimationFrame(() => {
     els.root.querySelectorAll('.tab.active').forEach((tab) => tab.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
     fitAllViews();
     const target = focusedTerminalId && views.get(focusedTerminalId);
     if (target && !document.querySelector('dialog[open], #workspace-tasks:not(.hidden), .modal-backdrop:not(.hidden)') &&
-        !document.activeElement.matches('input, textarea, select, [contenteditable=true]')) target.focus();
+        !document.activeElement.closest('input, textarea, select, #sidebar-divider, [contenteditable=true]')) target.focus();
   });
 }
 
@@ -1255,41 +1294,112 @@ function attachDividerDrag(divider, container, childA, childB, node, ws) {
 
 function renderPendingTerminal(host, term) {
   const custom = term.kind === 'custom';
+  const local = custom || term.kind === 'shell';
+  const info = term.recovery;
+  const agent = programName(info?.program);
+  const cwd = info?.cwd ?? term.spec.local_cwd;
   const panel = document.createElement('div');
   panel.className = 'pane-empty pending-terminal';
-  const message = document.createElement('span');
-  message.textContent = term.kind === 'jupyter'
-    ? tr('如需 Token，请先在「管理服务器」中重新填写，再接入原终端。', 'If a token is required, enter it in Manage servers before reconnecting.')
-    : term.state === 'paused' ? tr('已恢复标签，尚未执行命令', 'Tab restored. The command has not run yet.') : tr('终端启动失败', 'Terminal failed to start');
-  panel.appendChild(message);
+  const message = document.createElement('strong');
+  if (local) {
+    message.textContent = [term.tab_name || term.title, agent].filter(Boolean).join(' · ');
+    const location = document.createElement('div');
+    location.className = 'recovery-directory';
+    const label = document.createElement('span');
+    label.textContent = info?.observed ? tr('上次工作目录', 'Last working directory') : tr('启动目录', 'Launch directory');
+    const path = document.createElement('code');
+    path.textContent = cwd || tr('默认目录（上次路径未知）', 'Default directory (previous path unknown)');
+    location.append(label, path);
+    panel.append(message, location);
+  } else {
+    message.textContent = term.kind === 'jupyter'
+      ? tr('如需 Token，请先在「管理服务器」中重新填写，再接入原终端。', 'If a token is required, enter it in Manage servers before reconnecting.')
+      : term.state === 'paused' ? tr('已恢复标签，尚未执行命令', 'Tab restored. The command has not run yet.') : tr('终端启动失败', 'Terminal failed to start');
+    panel.appendChild(message);
+  }
   if (term.state_detail) {
     const detail = document.createElement('span');
     detail.textContent = term.state_detail;
     panel.appendChild(detail);
   }
-  const button = document.createElement('button');
-  button.className = 'btn primary';
-  button.textContent = term.kind === 'jupyter' ? tr('重新连接', 'Reconnect')
-    : term.kind === 'task' ? tr('在任务中查看', 'View in Tasks') : custom ? tr('查看并运行', 'Review and run') : tr('重试启动', 'Retry');
-  button.addEventListener('click', async () => {
-    if (term.kind === 'task') return window.workspaceTasks.open({id: term.spec.task_id});
-    if (custom && !await confirmDialog(tr('运行保存的命令？', 'Run the saved command?'), term.spec.command, tr('运行命令', 'Run command'))) return;
-    button.disabled = true;
-    try {
-      await api('/api/terminals/' + term.id + '/start', { method: 'POST' });
-      await refreshState();
-    } catch (e) {
-      showToast(e.message, 'error', 5000);
-      button.disabled = false;
+  const actions = document.createElement('div');
+  actions.className = 'recovery-actions';
+  function addAction(label, mode = '', command = '') {
+    const button = document.createElement('button');
+    button.className = actions.childElementCount ? 'btn subtle' : 'btn primary';
+    button.textContent = label;
+    button.addEventListener('click', async () => {
+      if (term.kind === 'task') return window.workspaceTasks.open({id: term.spec.task_id});
+      if (command) {
+        // A script may start with a relative cd. Always replay it from its original directory.
+        const dir = mode === 'agent' ? cwd : term.spec.local_cwd;
+        const prompt = mode === 'agent' ? label : tr('运行保存的命令？', 'Run the saved command?');
+        const summary = (dir || tr('默认目录', 'Default directory')) + '\n\n' + command;
+        if (!await confirmDialog(prompt, summary, tr('运行命令', 'Run command'), false)) return;
+      }
+      if (!button.isConnected || !pendingTerminal(state.terminals[term.id])) return;
+      for (const item of actions.children) item.disabled = true;
+      try {
+        const grid = launchGrid(term.kind, button.closest('.pane'));
+        await api('/api/terminals/' + term.id + '/start', { method: 'POST', body: {grid, mode} });
+        await refreshState();
+      } catch (e) {
+        showToast(e.message, 'error', 5000);
+        for (const item of actions.children) item.disabled = false;
+      }
+    });
+    actions.appendChild(button);
+  }
+  if (local) {
+    if (agent && info?.resume_command) {
+      const action = info.has_session ? tr('恢复会话', 'Resume session') : tr('选择会话', 'Select session');
+      addAction(action, 'agent', info.resume_command);
     }
-  });
-  panel.appendChild(button);
+    if (custom) addAction(tr('查看并运行', 'Review and run'), '', term.spec.command);
+    addAction(custom || info?.resume_command ? tr('打开普通终端', 'Open shell') : tr('恢复终端', 'Reopen terminal'), 'shell');
+    if (term.state === 'failed' && cwd) addAction(tr('在默认目录打开', 'Open in default directory'), 'home');
+  } else {
+    addAction(term.kind === 'jupyter' ? tr('重新连接', 'Reconnect')
+      : term.kind === 'task' ? tr('在任务中查看', 'View in Tasks') : tr('重试启动', 'Retry'));
+  }
+  panel.appendChild(actions);
   host.appendChild(panel);
+}
+
+async function renameTab(tid) {
+  const term = state.terminals[tid];
+  if (!term) return;
+  const result = await showDialog({
+    title: tr('重命名终端标签', 'Rename terminal tab'),
+    description: tr('只修改这个标签。留空保存后，自动跟随终端标题。', 'Only this tab changes. Clear the name and save to follow the terminal title.'),
+    fields: [{ name: 'name', label: tr('标签名称', 'Tab name'), value: term.tab_name,
+      placeholder: term.cli_title || term.title, optional: true, maxLength: 100 }],
+    confirmText: tr('保存', 'Save'),
+  });
+  if (!result || result.name === (term.tab_name || '')) return;
+  try {
+    const {terminal} = await api('/api/terminals/' + encodeURIComponent(tid) + '/rename', {method: 'POST', body: result});
+    // Preserve any newer program title or activity received while saving.
+    const current = state.terminals[tid];
+    if (current) applyTerminalUpdate({...current, tab_name: terminal.tab_name});
+  } catch (e) {
+    showToast(tr('重命名失败：', 'Could not rename tab. ') + e.message, 'error', 5000);
+  }
 }
 
 function setTabTitle(title, term) {
   const id = term.spec?.profile_id;
   const server = profileById(id)?.name;
+  const path = pendingTerminal(term) && (term.recovery?.cwd ?? term.spec?.local_cwd);
+  const folder = path && path.split(/[\\/]/).filter(Boolean).pop();
+  const label = term.tab_name || term.cli_title || (folder && term.kind === 'shell'
+    ? (programName(term.recovery?.program) || term.title) + ' · ' + folder : '');
+  if (label) {
+    const number = term.spec?.jupyter_terminal;
+    title.textContent = label;
+    title.title = [...new Set([label, term.cli_title, server, term.title, path, number && '#' + number].filter(Boolean))].join(' · ');
+    return;
+  }
   if (term.kind === 'jupyter') {
     const name = term.spec?.jupyter_terminal;
     const host = server || term.subtitle;
@@ -1303,7 +1413,7 @@ function setTabTitle(title, term) {
   const subtitle = ['shell', 'custom'].includes(term.kind) && language() === 'en'
     ? term.subtitle?.replace(/^本机 · /, 'Local · ').replace(/ · 自定义$/, ' · Custom')
     : term.subtitle;
-  title.title = [server, term.title, subtitle].filter(Boolean).join(' · ');
+  title.title = [server, term.title, subtitle, path].filter(Boolean).join(' · ');
 }
 
 function renderLeaf(ws, leaf) {
@@ -1319,11 +1429,17 @@ function renderLeaf(ws, leaf) {
     const tabEl = document.createElement('div');
     tabEl.className = 'tab' + (tid === activeTid ? ' active' : '');
     tabEl.dataset.tid = tid;
-    const icon = document.createElement('span');
-    icon.className = 'kind-icon ' + meta.cls;
-    icon.innerHTML = iconSvg(meta.icon);
+    const icon = document.createElement('button');
+    icon.className = 'kind-icon tab-rename ' + meta.cls;
+    icon.title = tr('重命名终端标签', 'Rename terminal tab');
+    icon.innerHTML = iconSvg(meta.icon) + iconSvg('edit');
+    icon.addEventListener('click', ev => {
+      ev.stopPropagation();
+      renameTab(tid);
+    });
     const title = document.createElement('span');
     title.className = 'tab-title';
+    title.addEventListener('dblclick', () => renameTab(tid));
     setTabTitle(title, t);
     const dot = document.createElement('span');
     setTabStatus(dot, t);
@@ -1400,8 +1516,7 @@ function renderLeaf(ws, leaf) {
   if (pendingTerminal(active)) {
     renderPendingTerminal(host, active);
   } else if (activeTid) {
-    const view = ensureView(activeTid, host);
-    if (active && !active.alive) view.setAlive(false);
+    host.dataset.viewId = activeTid;
   } else {
     const empty = document.createElement('div');
     empty.className = 'pane-empty';
@@ -1686,10 +1801,11 @@ function showDialog(opts) {
       } else {
         input.value = f.value || '';
         input.placeholder = f.placeholder || '';
+        if (f.maxLength) input.maxLength = f.maxLength;
       }
       input.addEventListener('input', () => input.classList.remove('invalid'));
       input.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter') {
+        if (ev.key === 'Enter' && !ev.isComposing) {
           ev.preventDefault();
           els.dialogConfirm.click();
         }
@@ -2407,6 +2523,11 @@ function buildPaletteActions() {
       },
     },
     {
+      label: tr('重命名当前终端标签', 'Rename current terminal tab'),
+      hint: tr('双击标签名', 'Double-click tab title'),
+      run: () => renameTab(focusedTerminalId),
+    },
+    {
       label: tr('重命名当前工作区', 'Rename current workspace'),
       hint: '✎',
       run: async () => {
@@ -2691,7 +2812,8 @@ async function launchTemplate(id, reuse = true, wid) {
   templateLaunches.add(id);
   try {
     const data = await api('/api/workspaces/from-template', {
-      method: 'POST', body: {id, reuse, workspace_id:wid, ...options},
+      method: 'POST', body: {id, reuse, workspace_id:wid, ...options,
+        grids: template?.layout && TerminalView.measureGrids(els.root, template.layout)},
     });
     // An empty linked workspace has no terminal to focus. Select it by ID.
     activeWorkspaceId = data.workspace.id;
@@ -2806,6 +2928,89 @@ function applyTheme(theme) {
 
 function toggleTheme() {
   applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+}
+
+function initSidebarLists() {
+  for (const button of document.querySelectorAll('#sidebar .list-toggle')) {
+    const list = document.getElementById(button.getAttribute('aria-controls'));
+    const key = 'cmux-win:' + list.id + '-collapsed';
+    function setCollapsed(collapsed) {
+      button.setAttribute('aria-expanded', String(!collapsed));
+      list.classList.toggle('hidden', collapsed);
+    }
+    setCollapsed(localStorage.getItem(key) === '1');
+    button.addEventListener('click', () => {
+      const collapsed = button.getAttribute('aria-expanded') === 'true';
+      setCollapsed(collapsed);
+      localStorage.setItem(key, collapsed ? '1' : '0');
+    });
+  }
+}
+
+function initSidebarDivider() {
+  const sidebar = document.getElementById('sidebar');
+  const divider = document.getElementById('sidebar-divider');
+  const key = 'cmux-win:sidebar-width';
+  let drag = null;
+  let min, max;
+
+  function syncBounds() {
+    const style = getComputedStyle(sidebar);
+    min = parseFloat(style.minWidth);
+    max = parseFloat(style.maxWidth);
+    divider.ariaValueMin = String(min);
+    divider.ariaValueMax = String(max);
+    divider.ariaValueNow = String(Math.max(min, Math.min(max, parseFloat(style.width))));
+  }
+
+  function resize(width) {
+    const next = Math.max(min, Math.min(max, Math.round(width)));
+    sidebar.style.width = next + 'px';
+    divider.ariaValueNow = String(next);
+  }
+
+  function reset() {
+    sidebar.style.removeProperty('width');
+    localStorage.removeItem(key);
+    syncBounds();
+  }
+
+  // CSS clamps the preferred width temporarily when the window gets smaller.
+  const saved = Number(localStorage.getItem(key));
+  if (Number.isFinite(saved) && saved > 0) sidebar.style.width = saved + 'px';
+  syncBounds();
+  window.addEventListener('resize', syncBounds);
+  divider.addEventListener('dblclick', reset);
+  divider.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary || drag) return;
+    event.preventDefault();
+    divider.setPointerCapture(event.pointerId);
+    drag = {id: event.pointerId, offset: event.clientX - sidebar.offsetWidth, previous: sidebar.style.width};
+    divider.classList.add('dragging');
+  });
+  divider.addEventListener('pointermove', event => {
+    if (drag?.id === event.pointerId) resize(event.clientX - drag.offset);
+  });
+  divider.addEventListener('pointerup', event => {
+    if (drag?.id !== event.pointerId) return;
+    if (sidebar.style.width !== drag.previous) localStorage.setItem(key, divider.ariaValueNow);
+    drag = null;
+  });
+  divider.addEventListener('lostpointercapture', event => {
+    divider.classList.remove('dragging');
+    if (drag?.id !== event.pointerId) return;
+    sidebar.style.width = drag.previous;
+    drag = null;
+    syncBounds();
+  });
+  divider.addEventListener('keydown', event => {
+    if (event.key === 'Enter') return reset();
+    const widths = {ArrowLeft: sidebar.offsetWidth - 16, ArrowRight: sidebar.offsetWidth + 16, Home: min, End: max};
+    if (!Object.hasOwn(widths, event.key)) return;
+    event.preventDefault();
+    resize(widths[event.key]);
+    localStorage.setItem(key, divider.ariaValueNow);
+  });
 }
 
 function setSidebarCollapsed(collapsed) {
@@ -2976,6 +3181,8 @@ function boot() {
   if (window.cmuxDesktop) initWebviewChrome();
   loadSeenNotify();
   applyTheme(localStorage.getItem('cmux-win:theme') || 'dark');
+  initSidebarLists();
+  initSidebarDivider();
   setSidebarCollapsed(localStorage.getItem('cmux-win:sidebar-collapsed') === '1');
   initProfiles();
   els.remoteCwd.addEventListener('input', () => {
@@ -3201,7 +3408,7 @@ function boot() {
       }
       return;
     }
-    if (document.activeElement?.matches('input, select, textarea:not(.xterm-helper-textarea), [contenteditable=true]')) return;
+    if (document.activeElement?.closest('input, select, textarea:not(.xterm-helper-textarea), [contenteditable=true]')) return;
     if (paletteKey) {
       consume();
       openPalette();
@@ -3240,8 +3447,6 @@ function boot() {
       tr('cmux-win 服务已停止，可以关闭此窗口。', 'The cmux-win service has stopped. You can close this window.') + '</div>';
     try { window.close(); } catch (e) {}
   });
-
-  new ResizeObserver(() => requestAnimationFrame(fitAllViews)).observe(els.root);
 }
 
 boot();

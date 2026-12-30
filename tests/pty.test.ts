@@ -4,13 +4,107 @@ import { start, waitFor } from './harness.ts';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, realpathSync } from 'node:fs';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import xterm from '@xterm/xterm';
 import { UnicodeGraphemesAddon } from '@xterm/addon-unicode-graphemes';
 
 const win = process.platform === 'win32';
+test('three local tabs wait for manual recovery and only the chosen directory is reopened', async t => {
+  const {api, data: temp, stop, launch} = await start(t);
+  // PowerShell expands the runner's 8.3 TEMP path when resolving $PWD.
+  const data = realpathSync.native(temp);
+  const shell = {kind:'shell', shell_profile:'powershell', local_cwd:data};
+  const {workspace, terminal:a} = await api('workspaces', shell);
+  const path = 'workspaces/' + workspace.id + '/terminals';
+  const {terminal:b} = await api(path, shell);
+  const {terminal:c} = await api(path, shell);
+  const sub = join(data, '项目 with spaces');
+  await mkdir(sub);
+  const send = (id:string, command:string) => api('terminals/'+id+'/input', {data:command+'\r'});
+  const cd = win ? "Set-Location -LiteralPath '.\\项目 with spaces'"
+    : "cd '项目 with spaces' && printf '\\033]9;9;%s\\007' \"$PWD\"";
+  await send(a.id, cd);
+  const recovery = async () => (await api('state')).terminals[a.id].recovery;
+  try {
+    await waitFor(async () => (await recovery()).cwd === sub);
+  } catch (error) {
+    const {cwd, observed} = await recovery();
+    const {text} = await api('terminals/'+a.id+'/output');
+    t.diagnostic(JSON.stringify({cwd, observed, expected: sub,
+      promptReports: text.match(/\x1b\]9;9;[^\x07\x1b]*/g), cdFailed: text.includes('Set-Location :')}));
+    throw error;
+  }
+  const session = 'session_26bbac3f-4e4a-4763-9585-decbd2b5c1ba';
+  writeFileSync(join(data,'hook.cjs'), [
+    "const input = JSON.stringify({hook_event_name:'SessionStart',cwd:process.cwd(),prompt:'private-message',session_id:'"+session+"'});",
+    "require('node:child_process').execFileSync(process.env.CMUX_WIN_EXE, ['cli','agent-hook','kimi'], {input});",
+    "setInterval(()=>{},1000);",
+  ].join('\n'));
+  await send(b.id, 'node hook.cjs');
+  await waitFor(async () => (await api('state')).terminals[b.id].program === 'kimi-code');
+  await stop();
+  await launch();
+  const state = await api('state');
+  assert.deepEqual(state.workspaces[0].layout.tabs, [a.id, b.id, c.id]);
+  assert.equal((await api('resources')).alive, 0);
+  assert.equal(state.terminals[a.id].recovery.cwd, sub);
+  assert.equal(state.terminals[a.id].recovery.observed, true);
+  assert.equal(state.terminals[b.id].recovery.cwd, data);
+  assert.equal(state.terminals[b.id].recovery.resume_command, 'kimi --session ' + session);
+  assert.doesNotMatch(readFileSync(join(data,'state.json'),'utf8'), /private-message/);
+  assert.equal(state.terminals[c.id].recovery.cwd, data);
+  await api('terminals/'+a.id+'/start', {});
+  await assert.rejects(api('terminals/'+a.id+'/start', {}), /409/);
+  await send(a.id, 'node -e "require(\'node:fs\').writeFileSync(\'here\',process.cwd())"');
+  await waitFor(() => existsSync(join(sub, 'here')));
+  assert.equal(readFileSync(join(sub,'here'),'utf8'), sub);
+  assert.equal((await api('resources')).alive, 1);
+  await stop();
+  await rm(sub,{recursive:true});
+  await launch();
+  await assert.rejects(api('terminals/'+a.id+'/start', {}), /目录/);
+  assert.equal((await api('state')).terminals[a.id].recovery.cwd, sub);
+  await api('terminals/'+a.id+'/start', {mode:'home'});
+  assert.equal((await api('resources')).alive, 1);
+});
+
+test('each new PTY starts at its requested grid and only explicit tab names survive restart', async t => {
+  const {api, data, stop, launch} = await start(t);
+  await api('config', {restore_sessions:true, restore_history:false});
+  writeFileSync(join(data, 'grid.cjs'), [
+    "require('node:fs').writeFileSync(process.argv[2], process.stdout.columns+'x'+process.stdout.rows);",
+    "process.stdout.write('\\x1b]0;temporary-cli-caption\\x07');",
+  ].join('\n'));
+  // CMD uses /K for custom commands. Use a shell that exits after the probe.
+  const custom = {kind:'custom', shell_profile:'powershell', local_cwd:data, command:'node grid.cjs first', title:'Session'};
+  const {workspace,terminal} = await api('workspaces', {...custom, grid:{cols:163,rows:43}});
+  const path = 'workspaces/'+workspace.id+'/terminals';
+  const {terminal:b} = await api(path, {...custom, command:'node grid.cjs second', grid:{cols:97,rows:29}});
+  await waitFor(async () => {
+    const {terminals} = await api('state');
+    return terminals[terminal.id].state === 'exited' && terminals[b.id].state === 'exited';
+  });
+  assert.equal(readFileSync(join(data, 'first'), 'utf8'), '163x43');
+  assert.equal(readFileSync(join(data, 'second'), 'utf8'), '97x29');
+  await assert.rejects(api(path, {...custom, grid:{cols:0,rows:20}}), /400/);
+  const rename = (name: string) => api('terminals/'+terminal.id+'/rename', {name});
+  await rename('  退货单  ');
+  const saved = readFileSync(join(data, 'state.json'), 'utf8');
+  assert.ok(!saved.includes('temporary-cli-caption'));
+  await stop();
+  await launch();
+  const state = await api('state');
+  assert.equal(state.terminals[terminal.id].tab_name, '退货单');
+  assert.equal(state.terminals[terminal.id].cli_title, '');
+  assert.equal(state.terminals[b.id].tab_name, '');
+  assert.equal(state.workspaces[0].name, 'Session');
+  assert.equal(state.terminals[terminal.id].spec.command, custom.command);
+  await rename('');
+  assert.ok(!readFileSync(join(data, 'state.json'), 'utf8').includes('退货单'));
+});
+
 test('real terminal reports shell-expanded values and keeps tabs and splits isolated', async (t) => {
   const { api, cli, data } = await start(t);
   const state = JSON.parse(cli('status'));

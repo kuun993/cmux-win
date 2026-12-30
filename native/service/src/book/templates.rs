@@ -367,6 +367,14 @@ impl Book {
         let mut pending = vec![];
         let layout = plan(&tpl["layout"], &wid, pid, cwd, &mut pending, app)?;
         ensure!(!pending.is_empty(), "模板没有终端");
+        // A stale template must not apply another pane's startup dimensions.
+        if let Some(grids) = d["grids"].as_array()
+            && grids.len() == pending.len()
+        {
+            for (t, grid) in pending.iter_mut().zip(grids) {
+                t.initial_grid(grid)?;
+            }
+        }
         for t in &mut pending {
             if let Err(e) = t.start(app, None, false).await {
                 for t in &mut pending {

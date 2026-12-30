@@ -30,6 +30,18 @@ fn word(input: &mut impl Read) -> io::Result<u32> {
     Ok(u32::from_be_bytes(bytes))
 }
 
+// Keep resizes in input order. Never retry keystrokes or close the shell on
+// a transient ConPTY error while its window is being created or restored.
+fn resize_with_retry(mut apply: impl FnMut() -> Result<()>) -> Result<()> {
+    for delay in [10, 30] {
+        if apply().is_ok() {
+            return Ok(());
+        }
+        thread::sleep(std::time::Duration::from_millis(delay));
+    }
+    apply()
+}
+
 fn input_loop(
     master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: &Mutex<impl Write>,
@@ -41,9 +53,15 @@ fn input_loop(
             let dimensions = word(&mut input)?;
             let rows = (dimensions >> 16) as u16;
             let cols = dimensions as u16;
-            if let Some(pty) = master.lock().unwrap().as_ref() {
-                // Some hosts reject a transient resize. Keep the shell alive.
-                let _ = pty.resize(size(rows, cols)?);
+            let grid = size(rows, cols)?;
+            if resize_with_retry(|| match master.lock().unwrap().as_ref() {
+                Some(pty) => pty.resize(grid),
+                None => Ok(()),
+            })
+            .is_err()
+            {
+                // Diagnostic byte on the helper channel, never in PTY output.
+                let _ = io::stderr().write_all(&[2]);
             }
         } else {
             // Stream large pastes through a fixed-size buffer.
@@ -208,6 +226,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizes_retry_transient_failures_only() {
+        for (fails, expected) in [(0, 1), (1, 2), (3, 3)] {
+            let mut attempts = 0;
+            let result = resize_with_retry(|| {
+                attempts += 1;
+                ensure!(attempts > fails, "busy");
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), fails < 3);
+            assert_eq!(attempts, expected);
+        }
+    }
 
     #[test]
     fn cursor_query_is_answered_once_without_eating_application_output() {

@@ -242,6 +242,9 @@ fn codex_args(spec: &Value, port: u16, default_cwd: &str) -> Vec<String> {
         proxy::ROUTE_ENV.into(),
         "-C".into(),
         cwd.into(),
+        // Keep history in the terminal across pane resizes. The full-screen
+        // Codex UI owns the wheel and only paints a moving viewport into it.
+        "--no-alt-screen".into(),
     ]);
     args
 }
@@ -265,7 +268,24 @@ fn shell_args(pid: &str, spec: &Value) -> Result<Vec<String>> {
         ("wsl", true) => &["bash", "-lc"],
         ("cmd" | "wsl", false) => &[],
         (_, true) if cfg!(windows) => &["-NoLogo", "-Command"],
-        (_, false) if cfg!(windows) => &["-NoLogo"],
+        // Scope the wrapper to this PowerShell process. Preserve the user's
+        // prompt and report only filesystem locations, including after cd.
+        // Host.UI writes Unicode directly. Console.Write loses characters
+        // outside Windows PowerShell's current console code page.
+        (_, false) if cfg!(windows) => &[
+            "-NoLogo",
+            "-NoExit",
+            "-Command",
+            r#"
+$global:__cmuxSavedPrompt = $function:prompt
+function global:prompt {
+    $rendered = & $global:__cmuxSavedPrompt
+    if ($PWD.Provider.Name -eq 'FileSystem') {
+        $Host.UI.Write(([string][char]27 + ']9;9;' + $PWD.ProviderPath + [char]7))
+    }
+    $rendered
+}"#,
+        ],
         (_, true) => &["-c"],
         (_, false) => &[],
     };
@@ -565,13 +585,27 @@ mod tests {
         }
     }
     #[test]
-    fn resume_uses_only_selected_thread() {
+    fn codex_uses_terminal_scrollback_for_new_and_resumed_threads() {
         let id = "019c7714-3b77-74d1-9866-e1f484aae2ab";
-        let mut spec = json!({"thread_id":id,"_resume":true});
-        assert_eq!(codex_args(&spec, 1234, "/")[..2], ["resume", id]);
-        spec["thread_empty"] = json!(true);
-        assert_eq!(codex_args(&spec, 1234, "/")[0], "--remote");
-        let legacy = codex_args(&json!({"_resume":true}), 1234, "/");
-        assert_eq!(&legacy[..2], ["resume", "--remote"]);
+        for (spec, mut expected) in [
+            (json!({}), vec![]),
+            (json!({"thread_id":id,"_resume":true}), vec!["resume", id]),
+            (
+                json!({"thread_id":id,"_resume":true,"thread_empty":true}),
+                vec![],
+            ),
+            (json!({"_resume":true}), vec!["resume"]),
+        ] {
+            expected.extend([
+                "--remote",
+                "ws://127.0.0.1:1234",
+                "--remote-auth-token-env",
+                proxy::ROUTE_ENV,
+                "-C",
+                "/work dir",
+                "--no-alt-screen",
+            ]);
+            assert_eq!(codex_args(&spec, 1234, "/work dir"), expected);
+        }
     }
 }

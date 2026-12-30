@@ -1,6 +1,10 @@
 mod activity;
 mod buffer;
 mod jupyter;
+mod preview;
+pub use preview::refresh_previews;
+mod recovery;
+pub(crate) use recovery::valid_session;
 
 use activity::{Report, Source};
 
@@ -18,23 +22,30 @@ use tokio::{
     time::timeout,
 };
 
-static OSC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x1b\](7501;|133;|9;|777;notify;|99;)([^\x07\x1b]*)(?:\x07|\x1b\\)").unwrap()
+static OSC: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(
+        r"(?-u)\x1b\](0;|2;|7;|9;9;|7501;|133;|9;|777;notify;|99;)([^\x07\x1b]*)(?:\x07|\x1b\\)",
+    )
+    .unwrap()
 });
 static URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^\w./@-])(?:(https?)://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):([0-9]{1,5})(/[A-Za-z0-9_./%+~-]{1,256})?").unwrap()
 });
-// Bound the number of full buffer reflows during a cold attachment.
-const MAX_REPLAY_SIZES: usize = 32;
+// Keep the original grid through repeated pane and preview resizes. Bound
+// cold replay work and keep this in sync with maxReplaySizes in terminal.ts.
+const MAX_REPLAY_SIZES: usize = 128;
 
 pub struct Term {
     pub tid: String,
     pub wid: String,
     pub spec: Value,
+    pub tab_name: String,
+    recovery: recovery::Recovery,
+    launch_directory: Option<String>,
     pub created: f64,
     pub buffer: OutputBuffer,
-    // The same tab may launch several PTYs, but its output is one append-only
-    // stream. A service restart creates a new stream even for restored tab IDs.
+    // Socket reconnects share a stream. A Codex process that rebuilds the
+    // transcript starts a new stream even when the tab ID stays the same.
     output_stream: String,
     pub state: String,
     pub detail: String,
@@ -55,7 +66,10 @@ pub struct Term {
     replay_sizes: VecDeque<(u64, u16, u16)>,
     exit: Option<i32>,
     urls: Vec<String>,
-    tail: String,
+    live_urls: Vec<String>,
+    // CLI titles are transient terminal output, never part of the saved launcher.
+    cli_title: String,
+    tail: Vec<u8>,
 }
 impl Term {
     pub fn new(wid: &str, spec: Value, buffer_limit: usize) -> Self {
@@ -63,6 +77,9 @@ impl Term {
             tid: id("t"),
             wid: wid.to_owned(),
             spec,
+            tab_name: String::new(),
+            recovery: recovery::Recovery::default(),
+            launch_directory: None,
             created: now(),
             buffer: OutputBuffer::new(buffer_limit),
             output_stream: id("out"),
@@ -82,7 +99,9 @@ impl Term {
             replay_sizes: VecDeque::new(),
             exit: None,
             urls: vec![],
-            tail: String::new(),
+            live_urls: vec![],
+            cli_title: String::new(),
+            tail: Vec::new(),
         }
     }
     pub fn alive(&self) -> bool {
@@ -91,9 +110,9 @@ impl Term {
     pub fn meta(&self) -> Value {
         json!({"id":self.tid,"workspace_id":self.wid,"title":s(&self.spec,"title"),"subtitle":s(&self.spec,"subtitle"),
  "kind":self.spec["kind"],"state":self.state,"state_detail":self.detail,"created_at":self.created,
- "activity_source":self.source.label(),"program":self.program,
- "alive":self.alive(),"preview_urls":self.urls,"spec":self.spec,"exitstatus":self.exit,
- "has_restored_output":self.restored_output.is_some()})
+ "activity_source":self.source.label(),"program":self.program,"cli_title":self.cli_title,"tab_name":self.tab_name,
+ "alive":self.alive(),"preview_urls":self.preview_urls(),"spec":self.spec,"exitstatus":self.exit,
+ "recovery":self.recovery_meta(),"has_restored_output":self.restored_output.is_some()})
     }
     pub fn attach_meta(&self, scrollback: u64) -> Value {
         let mut info = self.meta();
@@ -154,6 +173,15 @@ impl Term {
         self.reset_activity();
         self.state = "working".into();
     }
+    fn begin_codex_transcript(&mut self, limit: usize) {
+        // Resume repaints the thread itself. Old cursor addresses, mouse
+        // modes and byte offsets belong to the previous PTY. Keep the
+        // encrypted previous output available separately from the live grid.
+        self.output_stream = id("out");
+        self.buffer = OutputBuffer::new(limit);
+        self.replay_sizes.clear();
+        self.dirty = false;
+    }
     fn initial_state(&mut self) {
         self.reset_activity();
         if self.spec["kind"] == "codex"
@@ -187,6 +215,21 @@ impl Term {
         self.program = Some("codex".into());
         true
     }
+    pub fn initial_grid(&mut self, grid: &Value) -> Result<()> {
+        if grid.is_null() {
+            return Ok(());
+        }
+        let (rows, cols) = (
+            grid["rows"].as_u64().unwrap_or(0),
+            grid["cols"].as_u64().unwrap_or(0),
+        );
+        ensure!(
+            (1..=500).contains(&rows) && (2..=1000).contains(&cols),
+            "无效终端尺寸"
+        );
+        self.dimensions = (rows as u16, cols as u16);
+        Ok(())
+    }
     pub fn resize(&mut self, rows: u64, cols: u64) -> Result<Vec<u8>> {
         ensure!(
             (1..=32767).contains(&rows) && (1..=32767).contains(&cols),
@@ -204,7 +247,15 @@ impl Term {
         task: Option<Vec<String>>,
         resume: bool,
     ) -> Result<()> {
-        let mut spec = self.spec.clone();
+        self.launch(app, task, resume, self.spec.clone()).await
+    }
+    pub async fn launch(
+        &mut self,
+        app: &App,
+        task: Option<Vec<String>>,
+        resume: bool,
+        mut spec: Value,
+    ) -> Result<()> {
         spec["_resume"] = json!(resume);
         spec["_retry"] = json!(self.retries > 0);
         if spec["kind"] == "jupyter" {
@@ -224,9 +275,12 @@ impl Term {
             .map(PathBuf::from)
             .or_else(env::home_dir)
             .context("主目录不可用")?;
+        if matches!(s(&spec, "kind"), "shell" | "custom") {
+            ensure!(cwd.is_dir(), "本机目录不存在或无法访问");
+        }
         let launch = frame(&serde_json::to_vec(&(
             argv,
-            cwd,
+            &cwd,
             self.dimensions.0,
             self.dimensions.1,
             std::process::id(),
@@ -234,7 +288,7 @@ impl Term {
         let mut cmd = tokio::process::Command::new(app.paths.bin("pty"));
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
@@ -256,7 +310,18 @@ impl Term {
             }
         }
         if matches!(s(&spec, "kind"), "shell" | "custom") && spec["shell_profile"] != "wsl" {
-            cmd.env("CMUX_WIN_TRACK_SHELL", "1").stderr(Stdio::piped());
+            cmd.env("CMUX_WIN_TRACK_SHELL", "1");
+            #[cfg(windows)]
+            if spec["shell_profile"] == "cmd" {
+                let prompt = env::var("PROMPT").unwrap_or_else(|_| "$P$G".into());
+                cmd.env("PROMPT", format!(r"$E]9;9;$P$E\{prompt}"));
+            } else if spec["shell_profile"] == "gitbash" && spec["kind"] == "shell" {
+                let old = env::var("PROMPT_COMMAND").unwrap_or_default();
+                cmd.env(
+                    "PROMPT_COMMAND",
+                    format!("{old}\nprintf '\\033]9;9;%s\\007' \"$(pwd -W 2>/dev/null || pwd)\""),
+                );
+            }
         }
         if spec["kind"] == "task" {
             cmd.env("PORT", spec["env_port"].to_string());
@@ -278,6 +343,12 @@ impl Term {
         .await
         .context("终端启动超时")?
         .context("无法启动终端，请检查命令和工作目录")?;
+        // Only switch after the PTY has acknowledged the launch. A failed
+        // spawn must leave the current transcript readable.
+        if spec["kind"] == "codex" && self.buffer.end() > 0 {
+            self.begin_codex_transcript(app.remote.buffer_limit());
+        }
+        self.started_local(&spec, &cwd);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
         let (cancel, closed) = oneshot::channel();
         self.cancel = Some(cancel);
@@ -287,7 +358,9 @@ impl Term {
         self.generation += 1;
         self.exit = None;
         self.urls.clear();
+        self.live_urls.clear();
         self.tail.clear();
+        self.cli_title.clear();
         self.initial_state();
         let writer = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
@@ -315,7 +388,11 @@ impl Term {
         if let Some(mut status) = child.stderr.take() {
             let (app, tid) = (app.clone(), tid.clone());
             tokio::spawn(async move {
-                while let Ok(active @ 0..=1) = status.read_u8().await {
+                while let Ok(active @ 0..=2) = status.read_u8().await {
+                    if active == 2 {
+                        eprintln!("终端 {tid} 调整尺寸失败，已重试两次");
+                        continue;
+                    }
                     let mut book = app.book.lock().await;
                     let Some(term) = book
                         .terms
@@ -370,16 +447,36 @@ impl Term {
         let mut changed = false;
         let mut notices = vec![];
         let mut agent_status = false;
-        self.tail.push_str(&String::from_utf8_lossy(chunk));
+        // A PTY read can split both the OSC terminator and a UTF-8 codepoint.
+        self.tail.extend_from_slice(chunk);
         let mut consumed = 0;
-        if self.tail.contains('\x1b') {
+        if self.tail.contains(&0x1b) {
             let tail = std::mem::take(&mut self.tail);
             for m in OSC.captures_iter(&tail) {
                 let sequence = m.get(0).unwrap();
                 consumed = sequence.end();
-                let text = m[2].trim();
+                let Ok(raw) = std::str::from_utf8(&m[2]) else {
+                    continue;
+                };
+                let text = raw.trim();
                 let notice = match &m[1] {
-                    "7501;" => {
+                    b"7;" | b"9;9;" => {
+                        if sequence.len() <= 8192 {
+                            changed |= self.directory_report(&m[1], raw);
+                        }
+                        continue;
+                    }
+                    b"0;" | b"2;" => {
+                        if sequence.len() <= 4096 {
+                            let title = tab_name(text);
+                            if self.cli_title != title {
+                                self.cli_title = title;
+                                changed = true;
+                            }
+                        }
+                        continue;
+                    }
+                    b"7501;" => {
                         if text == "?" {
                             self.answer_probe();
                         } else if sequence.len() <= 4096
@@ -390,14 +487,14 @@ impl Term {
                         }
                         continue;
                     }
-                    "133;" => {
+                    b"133;" => {
                         if text.split(';').next() == Some("A") {
                             changed |= self.observe_shell(false);
                         }
                         continue;
                     }
-                    "777;notify;" => text.split_once(';'),
-                    "99;" => text.split_once(';').map(|(_, msg)| ("终端通知", msg)),
+                    b"777;notify;" => text.split_once(';'),
+                    b"99;" => text.split_once(';').map(|(_, msg)| ("终端通知", msg)),
                     _ => Some(("终端通知", text)),
                 };
                 if let Some((title, message)) = notice {
@@ -406,11 +503,10 @@ impl Term {
             }
             self.tail = tail;
         }
-        let suffix = &self.tail[self
-            .tail
-            .ceil_char_boundary(self.tail.len().saturating_sub(chunk.len() + 384))..];
-        if self.spec["kind"] != "jupyter" && suffix.contains(':') {
-            let text = ANSI.replace_all(suffix, "");
+        let suffix = &self.tail[self.tail.len().saturating_sub(chunk.len() + 384)..];
+        if self.spec["kind"] != "jupyter" && suffix.contains(&b':') {
+            let suffix = String::from_utf8_lossy(suffix);
+            let text = ANSI.replace_all(&suffix, "");
             for m in URL.captures_iter(&text) {
                 let Ok(port) = m[2].parse::<u16>() else {
                     continue;
@@ -444,17 +540,23 @@ impl Term {
             }
         }
         self.tail.drain(..consumed);
-        let keep = if self.tail.contains('\x1b') {
-            8192
-        } else {
-            384
-        };
+        let keep = if self.tail.contains(&0x1b) { 8192 } else { 384 };
         if self.tail.len() > keep {
-            self.tail
-                .drain(..self.tail.ceil_char_boundary(self.tail.len() - keep));
+            self.tail.drain(..self.tail.len() - keep);
         }
         (changed, notices, agent_status)
     }
+}
+pub fn tab_name(text: &str) -> String {
+    text.trim()
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(100)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 pub fn frame(data: &[u8]) -> Result<Vec<u8>> {
     ensure!(data.len() <= 1024 * 1024, "终端输入过长");
@@ -546,6 +648,28 @@ pub fn schedule(app: &App, t: &mut Term) {
 mod tests {
     use super::*;
     #[test]
+    fn cli_titles_are_streamed_independently_of_saved_names_and_notifications() {
+        let mut t = Term::new("w", json!({"kind":"shell","title":"PowerShell"}), 4096);
+        for byte in "\x1b]0;采购退货 🧪\x1b\\".as_bytes() {
+            assert!(t.observe(&[*byte]).1.is_empty());
+        }
+        assert_eq!(t.meta()["cli_title"], "采购退货 🧪");
+        assert!(!t.observe("\x1b]0;采购退货 🧪\x07".as_bytes()).0);
+        t.tab_name = "manual".into();
+        let (changed, notes, _) =
+            t.observe("\x1b]2;Lab\u{202e}\t<b>\x07\x1b]9;done\x07".as_bytes());
+        assert!(changed);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(t.meta()["cli_title"], "Lab<b>");
+        assert_eq!(t.meta()["tab_name"], "manual");
+        assert_eq!(t.meta()["title"], "PowerShell");
+        assert_eq!(t.spec, json!({"kind":"shell","title":"PowerShell"}));
+        assert!(t.observe(b"\x1b]0;\x07").0);
+        assert_eq!(t.meta()["cli_title"], "");
+        assert_eq!(tab_name(&"名".repeat(150)).chars().count(), 100);
+    }
+
+    #[test]
     fn trimmed_snapshot_retains_terminal_modes_at_the_boundary() {
         let mut term = Term::new("w", json!({"kind":"shell"}), 4);
         for byte in b"\x1b[?1h\x1b[?7;25ltest" {
@@ -560,6 +684,33 @@ mod tests {
         assert_eq!(init["replay_modes_off"], json!([]));
         term.observe(b"\x1b[?7;25l\x1bcnext");
         assert_eq!(term.attach_meta(50000)["replay_modes_off"], json!([]));
+    }
+
+    #[test]
+    fn resumed_codex_replaces_the_screen_but_keeps_previous_output() {
+        let mut term = Term::new("w", json!({"kind":"codex"}), 4);
+        term.observe(b"\x1b[?1049h\x1b[?1003h\x1b[?25lold screen");
+        term.restored_output = Some("previous".into());
+        term.encrypted = term.restored_output.clone();
+        let old = term.attach_meta(50000);
+        assert_eq!(old["replay_modes"], json!([1049, 1003]));
+        term.resize(40, 100).unwrap();
+        term.begin_codex_transcript(1024);
+        let init = term.attach_meta(50000);
+        assert_ne!(init["output_stream"], old["output_stream"]);
+        assert_eq!(init["buffer_start"], 0);
+        assert_eq!(init["buffer_length"], 0);
+        assert_eq!(init["has_restored_output"], true);
+        assert!(!term.dirty);
+        assert_eq!(term.encrypted.as_deref(), Some("previous"));
+        term.observe("表格内容".as_bytes());
+        let next = term.attach_meta(50000);
+        assert_eq!(next["output_stream"], init["output_stream"]);
+        assert_eq!(next["replay_sizes"], json!([[0, 100, 40]]));
+        assert!(term.buffer.replay_modes().is_empty());
+        assert!(term.buffer.replay_modes_off().is_empty());
+        assert!(term.dirty);
+        assert_eq!(term.buffer.snapshot(1024).concat(), "表格内容".as_bytes());
     }
 
     #[test]
@@ -586,8 +737,17 @@ mod tests {
             term.resize(24, 100 + i).unwrap();
             term.observe(b"x");
         }
-        assert_eq!(term.replay_sizes.len(), MAX_REPLAY_SIZES);
+        assert_eq!(
+            term.attach_meta(50000)["replay_sizes"][0],
+            json!([11, 150, 37])
+        );
         assert_eq!(term.replay_sizes.back(), Some(&(77, 159, 24)));
+        for i in 0..MAX_REPLAY_SIZES {
+            term.resize(24, 200 + i as u64).unwrap();
+            term.observe(b"x");
+        }
+        assert_eq!(term.replay_sizes.len(), MAX_REPLAY_SIZES);
+        assert_eq!(term.replay_sizes.front(), Some(&(78, 200, 24)));
     }
 
     #[test]

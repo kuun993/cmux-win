@@ -1,7 +1,8 @@
 import {NativeLayer} from './native-renderer.ts';
+import {TranscriptRepaint} from './repaint.ts';
 import {CodexColors} from './codex-colors.ts';
 import {UnicodeGraphemesAddon} from '@xterm/addon-unicode-graphemes';
-import {parseInit, type TerminalInfo} from './protocol.ts';
+import {parseInit, type Layout, type TerminalInfo} from './protocol.ts';
 import {Channel} from './socket.ts';
 import type {ITheme, Terminal as XTerm} from '@xterm/xterm';
 import type {FitAddon as Fit} from '@xterm/addon-fit';
@@ -12,6 +13,10 @@ declare const FitAddon: typeof import('@xterm/addon-fit');
 declare const WebLinksAddon: typeof import('@xterm/addon-web-links');
 
 const defaultSize = 14;
+const gridFont = {
+  fontSize: defaultSize, lineHeight: 1.2,
+  fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei UI", "Microsoft YaHei", monospace',
+};
 const defaultScrollback = 50000;
 // Allow a full service snapshot (up to 64 MiB) plus a short burst of live
 // output. Bound tiny frames too when WebView2 stops painting in the tray.
@@ -41,6 +46,8 @@ interface ReadingPosition {
 }
 
 type ReplaySize = [offset: number, cols: number, rows: number];
+// Match MAX_REPLAY_SIZES in native/service/src/terminal.rs.
+const maxReplaySizes = 128;
 type OutputFrame = {bytes: Uint8Array; reveal?: boolean; size?: ReplaySize; reset?: boolean};
 
 // Cancel any incomplete VT sequence, then reset the parser and show the cursor.
@@ -57,7 +64,7 @@ function replayPrefix(init: TerminalInfo) {
 // Optional socket metadata. Keep older services working and never allocate
 // an unbounded grid or reflow a long transcript for an invalid size list.
 function replaySizes(sizes: TerminalInfo['replay_sizes'], start: number, end: number): ReplaySize[] {
-  if (!Array.isArray(sizes) || sizes.length > 32) return [];
+  if (!Array.isArray(sizes) || sizes.length > maxReplaySizes) return [];
   let previous = start - 1;
   for (const size of sizes) {
     if (!Array.isArray(size) || size.length !== 3 || !size.every(Number.isSafeInteger)) return [];
@@ -75,13 +82,66 @@ export class TerminalView {
   private readonly channel: Channel;
   private lastSize = '';
   private pendingFit?: number;
-  private fitFrame?: number;
+  private fitTimer?: number;
+  private fitDeadline = 0;
   private output: OutputFrame[] = [];
   private liveGrid?: {cols: number; rows: number};
   private restore?: ReadingPosition;
   private queuedBytes = 0;
   private alive = false;
   private native?: NativeLayer;
+  private readonly repaint: TranscriptRepaint;
+  private readonly bounds: ResizeObserver;
+
+  // Measure with the same character metrics, padding and scrollbar as a real
+  // tab, before starting the child. No PTY, socket or native layer is opened.
+  static measureGrids(parent: HTMLElement, layout?: Layout, split?: 'row' | 'col') {
+    if (!parent.clientWidth || !parent.clientHeight) return [];
+    const probe = document.createElement('div');
+    probe.className = 'pane grid-probe';
+    probe.ariaHidden = 'true';
+    probe.innerHTML = '<div class="pane-header"></div><div class="term-host"><div class="term-view"></div></div>';
+    parent.appendChild(probe);
+    // Use the normal initial column count: the DOM renderer rounds the
+    // entire row to device pixels before calculating each cell's width.
+    const term = new Terminal({...gridFont, rows: 1, scrollback: 1});
+    try {
+      const fit = new FitAddon.FitAddon();
+      term.loadAddon(fit);
+      term.open(probe.querySelector<HTMLElement>('.term-view')!);
+      // Templates may start several hidden tabs before any one of them has a
+      // view. Measure each leaf once, in the service's depth-first launch order.
+      const divider = parseFloat(getComputedStyle(parent).getPropertyValue('--divider-size'));
+      const grids: ReturnType<Fit['proposeDimensions']>[] = [];
+      function visit(node: Layout | undefined, width: number, height: number) {
+        if (node?.type === 'split') {
+          const ratio = Math.max(0.1, Math.min(0.9, node.ratio ?? 0.5));
+          const vertical = ['col', 'v', 'down'].includes(node.dir);
+          const span = (vertical ? height : width) - divider;
+          visit(node.a, vertical ? width : span * ratio, vertical ? span * ratio : height);
+          visit(node.b, vertical ? width : span * (1 - ratio), vertical ? span * (1 - ratio) : height);
+          return;
+        }
+        probe.style.width = Math.max(0, width) + 'px';
+        probe.style.height = Math.max(0, height) + 'px';
+        const grid = fit.proposeDimensions();
+        const valid = grid && grid.cols >= 2 && grid.cols <= 1000 && grid.rows >= 1 && grid.rows <= 500;
+        for (let i = 0; i < (node?.tabs?.length ?? 1); i++) grids.push(valid ? grid : undefined);
+      }
+      const {width, height} = parent.getBoundingClientRect();
+      visit(layout, split === 'row' ? (width - divider) / 2 : width, split === 'col' ? (height - divider) / 2 : height);
+      return grids;
+    } finally {
+      term.dispose();
+      probe.remove();
+    }
+  }
+
+  newTabGrid() {
+    if (!this.el.isConnected || this.term.options.fontSize !== defaultSize) return;
+    if (this.native?.hasGrid) return {cols: this.term.cols, rows: this.term.rows};
+    return this.fitAddon.proposeDimensions();
+  }
 
   constructor(tid: string, host: HTMLElement, theme: ITheme, onInit: (terminal: TerminalInfo) => void,
     onLink: (uri: string, labeled: boolean) => void, saved?: ReadingPosition) {
@@ -89,8 +149,7 @@ export class TerminalView {
     host.appendChild(this.el);
     this.term = new Terminal({
       disableStdin: true, cursorBlink: false, cursorStyle: 'bar', cursorWidth: 2, cursorInactiveStyle: 'outline',
-      fontSize: saved?.fontSize ?? defaultSize, lineHeight: 1.2,
-      fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei UI", "Microsoft YaHei", monospace',
+      ...gridFont, fontSize: saved?.fontSize ?? defaultSize,
       scrollback: defaultScrollback, convertEol: false, allowProposedApi: true, theme,
       // OSC 8 can hide the destination behind an arbitrary label.
       linkHandler: {activate: (_event, uri) => onLink(uri, true)},
@@ -102,6 +161,12 @@ export class TerminalView {
     this.term.loadAddon(this.fitAddon);
     this.term.loadAddon(new WebLinksAddon.WebLinksAddon((_event, uri) => onLink(uri, false)));
     this.term.open(this.el);
+    this.repaint = new TranscriptRepaint(this.term,
+      () => !this.native && this.el.ariaBusy !== 'true' && this.el.isConnected,
+      () => this.fitIfReady());
+    // The outer workspace need not resize when a tab mounts or a split changes.
+    this.bounds = new ResizeObserver(() => this.fit());
+    this.bounds.observe(this.el);
     // xterm owns the IME anchor, including when a TUI hides the cursor. Slide
     // only the visible preedit left at the edge, in unscaled screen coordinates.
     const textarea = this.term.textarea!;
@@ -130,9 +195,11 @@ export class TerminalView {
     let fractionalLines = 0;
     this.term.attachCustomWheelEventHandler(event => {
       const {type, viewportY, baseY} = this.term.buffer.active;
-      if (type !== 'normal' || !baseY || this.term.modes.mouseTrackingMode === 'none' ||
-          !event.deltaY || event.ctrlKey || event.altKey || event.metaKey ||
-          (!event.shiftKey && viewportY === baseY)) {
+      const tracksMouse = this.term.modes.mouseTrackingMode !== 'none';
+      const local = this.repaint.active
+        ? !tracksMouse || event.shiftKey || this.repaint.line != null
+        : tracksMouse && baseY && (event.shiftKey || viewportY < baseY);
+      if (type !== 'normal' || !local || !event.deltaY || event.ctrlKey || event.altKey || event.metaKey) {
         fractionalLines = 0;
         return true;
       }
@@ -143,7 +210,8 @@ export class TerminalView {
       fractionalLines += event.deltaY * unit;
       const lines = Math.trunc(fractionalLines);
       fractionalLines -= lines;
-      if (lines) this.term.scrollLines(lines);
+      if (lines && this.repaint.active) this.repaint.scroll(lines);
+      else if (lines) this.term.scrollLines(lines);
       return false;
     });
     // xterm normally extends a selection on Shift+click. With no anchor this
@@ -224,6 +292,7 @@ export class TerminalView {
           // Fresh service, missing history or a legacy server: rebuild once
           // from the authoritative snapshot, never on a bare socket open.
           if (attached) {
+            this.repaint.cancel();
             this.cancelPendingFit();
             this.output = [];
             this.queuedBytes = 0;
@@ -281,7 +350,7 @@ export class TerminalView {
       event.preventDefault();
       const size = event.key === '0' ? defaultSize : (this.term.options.fontSize ?? defaultSize) + (event.key === '-' ? -1 : 1);
       this.term.options.fontSize = Math.max(10, Math.min(24, size));
-      this.fit();
+      this.fit(true);
       return false;
     });
   }
@@ -308,6 +377,7 @@ export class TerminalView {
     }
     const done = () => {
       if (queue !== this.output) return;
+      this.repaint.progress();
       if (frame.reveal) {
         this.finishReplay();
         // xterm parses writes before painting its DOM rows. Wait for that
@@ -360,7 +430,8 @@ export class TerminalView {
   }
 
   private resize(cols: number, rows: number) {
-    if (this.liveGrid || (this.native && !this.native.hasGrid)) return;
+    if (this.liveGrid || !this.el.isConnected || !this.el.clientWidth || !this.el.clientHeight ||
+        (this.native && !this.native.hasGrid)) return;
     const next = cols + 'x' + rows;
     if (next !== this.lastSize && this.channel.send({type: 'resize', cols, rows})) this.lastSize = next;
   }
@@ -377,30 +448,47 @@ export class TerminalView {
 
   input(data: string) { return !this.term.options.disableStdin && this.channel.send({type: 'input', data}); }
 
-  fit() {
+  fit(zoom = false) {
     if (this.native || !this.lastSize || !this.alive) return this.applyFit();
-    if (this.pendingFit !== undefined || this.liveGrid || !this.el.isConnected) return;
-    // Coalesce divider/layout changes and let messages arriving in this frame
-    // use the grid that the PTY still sees. Remeasure at the point of resize.
-    this.fitFrame = requestAnimationFrame(() => {
-      this.fitFrame = undefined;
+    if (this.liveGrid || !this.el.isConnected) return;
+    const now = performance.now();
+    if (this.pendingFit === undefined) {
+      this.fitDeadline = now + 200;
+      this.pendingFit = window.setTimeout(this.forceFit, 1000);
+    } else if (!zoom && (this.fitTimer === undefined || now >= this.fitDeadline)) return;
+    clearTimeout(this.fitTimer);
+    // A zoom has already changed the cell metrics. Don't let the next
+    // scroll gesture target the old grid while waiting for a divider drag.
+    if (zoom) {
+      this.fitTimer = undefined;
       this.fitIfReady();
-    });
-    // Bound the wait for continuous output or a missing end marker to
-    // xterm's own synchronized output timeout.
-    this.pendingFit = window.setTimeout(() => this.applyFit(), 1000);
+      return;
+    }
+    // A divider drag can otherwise cause a PTY redraw and a full history
+    // reflow on every frame. Wait for a pause, but keep long drags responsive.
+    this.fitTimer = window.setTimeout(() => {
+      this.fitTimer = undefined;
+      this.fitIfReady();
+    }, Math.min(60, this.fitDeadline - now));
   }
+
+  private readonly forceFit = () => {
+    // If the redraw outlives xterm's sync timeout, retain the fallback
+    // until the redraw completes or reaches its own deadline.
+    if (this.repaint.active) this.pendingFit = window.setTimeout(this.forceFit, 100);
+    else this.applyFit();
+  };
 
   private fitIfReady() {
     // A synchronized repaint can span multiple WebSocket messages. Wait for
     // the parser to finish both the queued cursor moves and the repaint.
-    if (this.pendingFit !== undefined && this.fitFrame === undefined &&
-        !this.output.length && !this.term.modes.synchronizedOutputMode) this.applyFit();
+    if (this.pendingFit !== undefined && this.fitTimer === undefined &&
+        !this.output.length && !this.repaint.active && !this.term.modes.synchronizedOutputMode) this.applyFit();
   }
 
   private cancelPendingFit() {
-    if (this.fitFrame !== undefined) cancelAnimationFrame(this.fitFrame);
-    this.fitFrame = undefined;
+    clearTimeout(this.fitTimer);
+    this.fitTimer = undefined;
     clearTimeout(this.pendingFit);
     this.pendingFit = undefined;
   }
@@ -453,11 +541,14 @@ export class TerminalView {
     if (this.restore) return this.restore;
     const {viewportY, baseY} = this.term.buffer.active;
     const {cols, rows} = this.liveGrid ?? this.term;
-    const line = this.el.ariaBusy !== 'true' && viewportY < baseY ? viewportY : null;
+    const line = this.repaint.active ? this.repaint.line ?? null
+      : this.el.ariaBusy !== 'true' && viewportY < baseY ? viewportY : null;
     return {fontSize: this.term.options.fontSize ?? defaultSize, cols, rows, line};
   }
 
   dispose() {
+    this.repaint.cancel();
+    this.bounds.disconnect();
     this.cancelPendingFit();
     this.output = [];
     this.native?.dispose();

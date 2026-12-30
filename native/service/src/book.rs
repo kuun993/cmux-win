@@ -133,6 +133,10 @@ impl Book {
         for (tid, t) in &mut self.terms {
             t.sync_remote(app);
             let mut record = json!({"spec":t.spec,"created_at":t.created,"workspace_id":t.wid});
+            t.save_recovery(&mut record);
+            if !t.tab_name.is_empty() {
+                record["tab_name"] = json!(t.tab_name);
+            }
             if persist {
                 if t.dirty {
                     t.encrypted = history::encode(&t.buffer.snapshot(history::RAW_LIMIT).concat());
@@ -199,6 +203,8 @@ impl Book {
                 }
                 let mut t = Term::new(&wid, spec, app.remote.buffer_limit());
                 t.tid = tid.clone();
+                t.tab_name = terminal::tab_name(s(rec, "tab_name"));
+                t.load_recovery(&rec["recovery"]);
                 t.created = rec["created_at"].as_f64().unwrap_or_else(now);
                 if history && let Some(body) = rec["history"].as_str() {
                     if let Some(bytes) = history::decode(body) {
@@ -211,7 +217,7 @@ impl Book {
                 }
                 // Jupyter credentials are session-only and a restarted server
                 // may have assigned this terminal name to another shell.
-                if !matches!(kind.as_str(), "custom" | "task" | "jupyter")
+                if matches!(kind.as_str(), "ssh" | "codex")
                     && let Err(e) = t.start(app, None, true).await
                 {
                     t.state = "failed".into();
@@ -355,6 +361,7 @@ impl Book {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| id("w"));
                 let mut t = Term::new(&wid, spec, app.remote.buffer_limit());
+                t.initial_grid(&body["grid"])?;
                 let mut w = if parts.len() > 1 {
                     self.ws[self.index(&wid)?].clone()
                 } else {
@@ -458,6 +465,19 @@ impl Book {
                 }
                 ok
             }
+            ("POST", ["terminals", tid, "rename"]) => {
+                let name = terminal::tab_name(body["name"].as_str().context("请输入标签名称")?);
+                let t = self.terms.get_mut(*tid).context("终端不存在")?;
+                let previous = std::mem::replace(&mut t.tab_name, name);
+                if !self.save(app) {
+                    self.terms.get_mut(*tid).unwrap().tab_name = previous;
+                    bail!("无法保存标签名称");
+                }
+                // A label change must not remount the pane or steal keyboard focus.
+                let terminal = self.terms[*tid].meta();
+                app.emit(json!({"type":"terminal","terminal":terminal}));
+                return Ok(json!({"terminal":terminal}));
+            }
             ("POST", ["terminals", tid, op @ ("start" | "restart")]) => {
                 let t = self.terms.get_mut(*tid).context("终端不存在")?;
                 ensure!(t.spec["kind"] != "task", "请从任务面板确认启动");
@@ -474,9 +494,21 @@ impl Book {
                         == (*op == "start"),
                     "终端状态已改变，请刷新后重试"
                 );
+                ensure!(
+                    body["mode"].is_null() || body["mode"].is_string(),
+                    "无效的恢复方式"
+                );
+                let mode = s(&body, "mode");
+                ensure!(*op == "start" || mode.is_empty(), "仅暂停的终端可以恢复");
+                let launch = if *op == "start" {
+                    t.recovery_launch(mode)?
+                } else {
+                    t.spec.clone()
+                };
+                t.initial_grid(&body["grid"])?;
                 t.sync_remote(app);
                 t.stop();
-                if let Err(e) = t.start(app, None, true).await {
+                if let Err(e) = t.launch(app, None, true, launch).await {
                     t.state = "failed".into();
                     t.detail = e.to_string();
                     self.changed(app);

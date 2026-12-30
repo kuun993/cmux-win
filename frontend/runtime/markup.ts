@@ -49,6 +49,8 @@ const labels: Record<string, string> = {
   '诊断': 'Diagnostics',
   '停止服务': 'Stop service',
 
+  '侧栏宽度': 'Sidebar width',
+  '拖动调整侧栏宽度，双击恢复默认': 'Drag to resize the sidebar. Double-click to reset.',
   '折叠侧栏 (Ctrl+Shift+B)': 'Collapse sidebar (Ctrl+Shift+B)',
   '未选择工作区': 'No workspace',
   '重命名工作区': 'Rename workspace',

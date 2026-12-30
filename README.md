@@ -18,6 +18,7 @@ To switch to English, click the gear icon in the lower-left corner, find **Langu
 
 Open **Settings → Terminal renderer** to choose xterm.js (the default) or Windows Terminal. The choice applies to local, SSH, Jupyter and remote Codex tabs. Switching renderers reconnects the view to the running shell.
 
+- New and resumed Remote Codex sessions use `--no-alt-screen`. Scroll with the mouse wheel to read the output Codex prints into the terminal. Restart the Codex process to apply this change to an existing tab.
 - Scroll up to read earlier output. If a program captures the mouse in the normal buffer, hold `Shift` and scroll up, then release `Shift` to continue reading. On the alternate screen, the program controls scrolling.
 - In xterm.js, resizing a pane or switching workspaces tries to keep the same text at the top, even when long lines wrap differently.
 - If Windows Terminal and xterm.js report different history lengths, xterm.js displays the history and selection together until you return to the bottom.
@@ -39,6 +40,7 @@ See the [runtime guide](docs/runtime.md) for build, testing and rollback instruc
 ## Features
 
 - **Workspace tree**: workspaces → split panes → tabs, with draggable split ratios
+- **Tab names** follow the terminal title sent by the CLI (OSC 0 or 2), including Kimi Code session titles when available. Double-click a tab name or hover over the tab and click the pencil. The name stays with that tab when the workspace is restored. Clear it and save to resume automatic titles. The workspace name and launch command stay unchanged.
 - **SSH workspaces** use OpenSSH, per-tab server profiles and optional tmux sessions that survive a disconnect.
 - **[Jupyter terminals](#jupyter-terminals)** let you start a shell or attach to a running one by name. Closing the tab leaves the remote shell running.
 - **Remote Codex**: launches `codex --remote ws://127.0.0.1:<proxy_port>` through a local loopback proxy to a remote `codex app-server` WebSocket endpoint; supports your existing remote auth, skills and environment
@@ -49,6 +51,7 @@ See the [runtime guide](docs/runtime.md) for build, testing and rollback instruc
 - **Notifications**: OSC 7501 program status plus generic OSC 9 / 99 / 777 terminal notifications; `POST /api/notify` and `cmux-win cli notify` for scripts/hooks; notification center, unread badges and browser notifications
 - [Browser automation](docs/browser.md) gives each `cmux browser open` page an isolated context. Use `snapshot`, `click`, `fill`, `eval` and `screenshot` on the same surface across commands. Add `--profile ID` for a forwarded remote page.
 - **Built-in browser**: right-side browser panel; `localhost:<port>` on the remote host is forwarded over a raw TCP tunnel and rendered inline, with refresh and open-in-system-browser
+- **Local preview** links appear in the header for addresses printed by the active terminal. Every three seconds cmux-win checks the local TCP listener list without making HTTP requests. Stopped ports disappear without resizing the terminal.
 - **File upload**: drag files into the window or use the upload button to push local files to the remote upload directory; the remote path is inserted into the active terminal
 - **UI**: light/dark themes, command palette (`Ctrl+K`), collapsible sidebar, custom dialogs, window controls in the desktop toolbar. Drag the workspace title or empty toolbar space to move the window, or double-click to maximize or restore it.
 - **Persistence**: restore the active workspace, layout, notifications and each Codex tab’s own session from `state.json`. Templates are stored separately in `templates.json`.
@@ -69,7 +72,7 @@ For local CLIs without working status reporting, use the optional commands below
 | [Codex](https://developers.openai.com/codex/hooks/) | `cmux agent-hook-config codex` | `$CODEX_HOME/hooks.json`, usually `~/.codex/hooks.json` |
 | [Gemini CLI](https://geminicli.com/docs/hooks/reference/) | `cmux agent-hook-config gemini` | `~/.gemini/settings.json` |
 
-Review and trust Codex hooks in `/hooks`. The Windows Codex and Gemini snippets assume PowerShell. Check event support and shell quoting on older releases, especially Kimi versions using `~/.kimi/config.toml`. The helper reports only the program, status and PTY generation to the local service. Event coverage varies by provider. For example, the Gemini hooks cannot distinguish every interruption or failure.
+Review and trust Codex hooks in `/hooks`. The Windows Codex and Gemini snippets assume PowerShell. Check event support and shell quoting on older releases, especially Kimi versions using `~/.kimi/config.toml`. The helper sends the program, status, PTY generation and, when available, the working directory and a recognized session ID to the local service. It omits prompts and responses. Event coverage varies by provider. For example, the Gemini hooks cannot distinguish every interruption or failure.
 
 ## Windows installer
 
@@ -93,7 +96,7 @@ npm start
 Install optional tools for the features you use.
 
 - SSH terminals need OpenSSH. The SSH file panel also needs `node` on the remote host. For the optional upload and tunnel service, use Node.js 24 on the remote host.
-- Remote Codex workspaces need a local Codex CLI supporting `--remote-auth-token-env` for both new and resumed sessions, plus a reachable remote `codex app-server`.
+- Remote Codex workspaces need a local Codex CLI supporting `--remote-auth-token-env` and `--no-alt-screen` for both new and resumed sessions, plus a reachable remote `codex app-server`.
 - Git Bash and WSL each need their own installation.
 
 ## Configuration
@@ -290,9 +293,11 @@ If a snapshot is unreadable, the service tries the previous valid `state.backup`
 
 When `restore_sessions` is enabled, the local proxy correlates successful Codex requests with their originating tab. The CLI sends a temporary per-process identifier to the proxy. Only the configured server token goes upstream. Neither value is saved in workspace state.
 
-- Codex tabs resume their saved thread IDs, even in the same directory. A new tab with no turns reopens empty. Older state files without an ID open the session picker. An ID must still exist on the configured remote.
+- Local tabs wait for you to reopen them individually. Each shows its last reported working directory or, if unavailable, its launch directory. If the folder has been removed, you can open a shell in the default directory instead.
+- When a local CLI reports its identity, the tab can offer to resume a session by a validated ID from its hook or open a supported session picker. Review the command before it runs. Session IDs and working directories are stored in local workspace metadata.
+- Remote Codex tabs resume their saved thread IDs, even in the same directory. A new tab with no turns reopens empty. Older state files without an ID open the session picker. An ID must still exist on the configured remote.
 - [Jupyter tabs](#jupyter-terminals) stay paused after a service restart. Re-enter the token in **Manage servers** if required, then select **Reconnect** on the tab.
-- Restored custom commands stay paused. Select **Review and run** to inspect the command, then **Run command** to run it once. Explicitly creating a workspace from a template still runs its commands.
+- Restored custom commands stay paused. Select **Review and run** to inspect the command, then **Run command** to run it once from the original launch directory. Explicitly creating a workspace from a template still runs its commands.
 - If a terminal fails to launch during restore, the tab stays available for retry. The API accepts `POST /api/terminals/{tid}/start` for a paused or failed tab. Starting it twice returns HTTP 409. Use POST for restart as well.
 - If a template fails to launch, cmux-win closes the terminals it started for that template. This cannot undo side effects of commands that already ran.
 
@@ -329,7 +334,7 @@ An additional [Windows installer check](.github/workflows/windows-delivery.yml) 
 
 ## Known limitations
 
-- Local shells start new processes after a server restart. There is no generic remote PTY daemon yet.
+- Reopening a local tab starts a new process. A service restart ends running local jobs. There is no generic remote PTY daemon yet.
 - A Windows client talking to a Linux remote app-server shows `failed to refresh skills: ... AbsolutePathBuf deserialized without a base path`; this is an upstream Codex remote cross-OS path decoding issue affecting the skills list only. Chat and command execution are unaffected.
 - If framing is blocked by `X-Frame-Options` or CSP, switch from quick preview to the automation panel or an external browser.
 

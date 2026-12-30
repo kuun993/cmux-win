@@ -59,10 +59,10 @@
           <div class="section-label">新建独立工作区</div>
           <button id="btn-profiles" class="link-btn">管理服务器</button>
         </div>
-        <label class="input-wrap">
-          <svg class="icon input-icon"><use href="#i-server"/></svg>
-          <select id="profile-select" aria-label="新建终端使用的服务器" disabled><option>正在加载服务器…</option></select>
-        </label>
+        <select id="profile-select" aria-label="新建终端使用的服务器" disabled>
+          <button type="button"><selectedcontent></selectedcontent></button>
+          <option>正在加载服务器…</option>
+        </select>
         <div class="input-wrap">
           <svg class="icon input-icon"><use href="#i-folder"/></svg>
           <input id="remote-cwd" spellcheck="false" placeholder="远端目录" aria-label="新建终端的远端目录" disabled />
@@ -86,16 +86,20 @@
       </nav>
       <section class="template-section" id="template-section">
         <div class="list-head">
-          <span>工作区模板</span>
-          <span id="template-count" class="count-pill">0</span>
+          <button type="button" class="list-toggle" aria-expanded="true" aria-controls="template-list">
+            <span>工作区模板</span>
+            <span id="template-count" class="count-pill">0</span>
+          </button>
           <button id="template-capture" class="link-btn hidden" title="将当前工作区保存为模板">保存当前</button>
         </div>
         <div id="template-list"></div>
       </section>
 
       <div class="list-head">
-        <span>工作区</span>
-        <span id="workspace-count" class="count-pill">0</span>
+        <button type="button" class="list-toggle" aria-expanded="true" aria-controls="workspace-list">
+          <span>工作区</span>
+          <span id="workspace-count" class="count-pill">0</span>
+        </button>
       </div>
       <div id="workspace-list"></div>
 
@@ -105,6 +109,8 @@
         <button id="btn-shutdown" class="link-btn danger"><svg class="icon"><use href="#i-power"/></svg><span>停止服务</span></button>
       </div>
     </aside>
+    <div id="sidebar-divider" role="separator" tabindex="0" aria-orientation="vertical"
+         aria-controls="sidebar" aria-label="侧栏宽度" title="拖动调整侧栏宽度，双击恢复默认"></div>
 
     <main id="main">
       <header id="topbar" class="cmux-drag-region">
@@ -118,7 +124,10 @@
                 <button id="btn-rename" class="icon-tiny hidden" title="重命名工作区"><svg class="icon"><use href="#i-edit"/></svg></button>
                 <span id="active-state" class="state-pill"></span>
               </div>
-              <div id="active-subtitle" class="active-sub"></div>
+              <div class="active-context">
+                <div id="active-subtitle" class="active-sub"></div>
+                <div id="studio-ports" hidden></div>
+              </div>
             </div>
           </div>
         </div>
@@ -149,7 +158,6 @@
         </div>
       </header>
 
-      <div id="studio-ports" hidden></div>
       <div id="workspace-area">
         <div id="layout-root"></div>
         <aside id="browser-panel" class="browser-panel hidden">

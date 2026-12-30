@@ -385,11 +385,15 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
       ports.append(review);
     }
     if (!term || !urls.length) return;
-    ports.append(profile_id ? t('远端预览', 'Remote preview') : t('本机预览', 'Local preview'));
+    const label = document.createElement('span');
+    label.className = 'preview-label';
+    label.textContent = profile_id ? t('远端预览', 'Remote preview') : t('本机预览', 'Local preview');
+    ports.append(label);
     for (const url of urls) {
       const open = document.createElement('button');
       open.textContent = url.split('//')[1];
       open.title = t('内置预览 · ', 'Built-in preview · ') + (profile_id ? profileById(profile_id)?.name || profile_id : t('本机', 'Local')) + ' · ' + url;
+      open.setAttribute('aria-label', open.title);
       open.onclick = () => openTerminalLink(term.id, url, false);
       ports.append(open);
     }

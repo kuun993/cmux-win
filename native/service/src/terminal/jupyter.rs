@@ -19,6 +19,8 @@ impl Term {
         self.cancel = Some(cancel);
         self.generation += 1;
         self.exit = None;
+        self.tail.clear();
+        self.cli_title.clear();
         self.reset_activity();
         self.state = "restoring".into();
         self.detail = "正在连接 Jupyter 终端".into();

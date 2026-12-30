@@ -75,6 +75,9 @@ test('language changes are local, reversible and keep live terminal content inta
   await page.waitForSelector('html[lang=en] #config-msg.ok');
   assert.equal(await save.innerText(), 'Save settings');
   assert.equal(await page.innerText('#btn-config'), 'Settings');
+  assert.equal(await page.getAttribute('#sidebar-divider', 'aria-label'), 'Sidebar width');
+  assert.ok(await page.getByRole('button', {name:/^Workspace templates /}).isVisible());
+  assert.ok(await page.getByRole('button', {name:/^Workspaces /}).isVisible());
   assert.equal(await page.innerText('#btn-custom'), 'Run command');
   assert.equal(await page.innerText('#config-form label[for=setting-language]'), 'Language');
   assert.match(await page.innerText('#config-advanced summary'), /Advanced settings/);
@@ -607,6 +610,83 @@ test('closing an earlier tab keeps input on the selected shell and dialogs isola
   assert.deepEqual(errors, []);
 });
 
+test('new tabs and splits start with the visible grid and refit after a background resize', options, async t => {
+  const {page, errors} = await desktop(t);
+  await page.setViewportSize({width:1740,height:960});
+  const launch = async (button: string, route: string) => {
+    const [result] = await Promise.all([page.waitForResponse('**/api/'+route), page.click(button)]);
+    const {grid} = result.request().postDataJSON();
+    const {terminal} = await result.json();
+    const term = 'views.get('+JSON.stringify(terminal.id)+')?.term';
+    await page.waitForFunction(term+'?.options.disableStdin === false && '+term+'.cols > 2');
+    const proposed = await page.evaluate<{cols:number;rows:number}>('views.get('+JSON.stringify(terminal.id)+').fitAddon.proposeDimensions()');
+    assert.deepEqual(grid, proposed);
+    await page.waitForFunction(term+'.cols === '+grid.cols+' && '+term+'.rows === '+grid.rows);
+    return {id:terminal.id as string, cols:grid.cols as number, rows:grid.rows as number};
+  };
+  const a = await launch('#btn-shell','workspaces');
+  assert.ok(a.cols > 130);
+  const b = await launch('.tab-add','workspaces/*/terminals');
+  assert.equal(b.cols, a.cols);
+  await page.setViewportSize({width:1160,height:840});
+  await page.waitForFunction('views.get('+JSON.stringify(b.id)+').term.cols < '+b.cols);
+  const c = await launch('#btn-add-shell','workspaces/*/terminals');
+  assert.ok(c.cols < b.cols);
+  for (const tab of [a, b, c, a]) {
+    await page.locator('.tab[data-tid="'+tab.id+'"]').click();
+    await page.waitForFunction('document.querySelector(".tab.active").dataset.tid === '+JSON.stringify(tab.id)+
+      ' && views.get('+JSON.stringify(tab.id)+')?.term.cols === '+c.cols);
+  }
+  const d = await launch('#btn-split-row','workspaces/*/split');
+  assert.ok(d.cols < c.cols);
+  const e = await launch('#btn-split-col','workspaces/*/split');
+  assert.ok(e.rows < d.rows);
+  assert.equal(e.cols, d.cols);
+  assert.deepEqual(errors, []);
+});
+
+test('CLI titles and manual names stay with their own tab even when the view is evicted', options, async t => {
+  const {page, api, data, errors} = await desktop(t);
+  await page.evaluate(() => localStorage.setItem('cmux-win:background-views', '0'));
+  await writeFile(join(data, 'cli.cjs'), [
+    "process.stdout.write('\\x1b]0;Kimi · 退货单 <b>\\x07');",
+    "require('node:readline').createInterface({input:process.stdin}).on('line',()=>process.stdout.write('\\x1b]2;审核单\\x1b\\\\'));",
+  ].join('\n'));
+  const shell = {kind:'shell', local_cwd:data, title:'Shell'};
+  const {workspace, terminal:a} = await api('workspaces', shell);
+  const {terminal:b} = await api('workspaces/'+workspace.id+'/terminals', shell);
+  await page.reload();
+  const first = page.locator('.tab[data-tid="'+a.id+'"]');
+  const title = first.locator('.tab-title');
+  const current = page.locator('.tab.active[data-tid="'+b.id+'"]');
+  await current.waitFor();
+  assert.equal(await page.evaluate('views.has('+JSON.stringify(a.id)+')'), false);
+  const send = (data:string) => api('terminals/'+a.id+'/input', {data});
+  await send('node cli.cjs\r');
+  await title.filter({hasText:'Kimi · 退货单 <b>'}).waitFor();
+  assert.equal(await title.locator('b').count(), 0);
+  await first.locator('.tab-rename').click();
+  const input = page.locator('#dialog-fields input');
+  await input.fill('采购');
+  await input.press('Enter');
+  await title.filter({hasText:'采购'}).waitFor();
+  await send('next\r');
+  await waitFor(async () => (await api('state')).terminals[a.id].cli_title === '审核单');
+  assert.equal(await title.innerText(), '采购');
+  assert.equal(await current.locator('.tab-title').innerText(), 'Shell');
+  assert.equal(await page.innerText('#active-title'), workspace.name);
+  await page.reload();
+  await title.filter({hasText:'采购'}).waitFor();
+  await first.click();
+  await page.waitForSelector('.tab.active[data-tid="'+a.id+'"]');
+  await title.dblclick();
+  assert.equal(await input.inputValue(), '采购');
+  await input.fill('');
+  await input.press('Enter');
+  await title.filter({hasText:'审核单'}).waitFor();
+  assert.deepEqual(errors, []);
+});
+
 test('split creation, workspace focus, terminal zoom and preview width stay scoped', options, async t => {
   const { page, api, data, errors } = await desktop(t);
   const left = join(data, 'left'), right = join(data, 'right');
@@ -983,6 +1063,138 @@ test('sidebar status describes the connection without exposing the address in it
   assert.equal(await badge.textContent(), '服务未连接');
   assert.equal(await badge.getAttribute('title'), '服务未连接');
   assert.equal(await badge.locator('.dot.warn').count(), 1);
+  assert.deepEqual(errors, []);
+});
+
+test('sidebar lists collapse independently and keep counts and actions available across reloads', options, async t => {
+  const {page, api, data, errors} = await desktop(t);
+  const templates = page.locator('button[aria-controls="template-list"]');
+  const workspaces = page.locator('button[aria-controls="workspace-list"]');
+  const footerY = () => page.locator('.sidebar-foot').evaluate(el => el.getBoundingClientRect().top);
+  await page.click('#btn-shell');
+  await page.waitForSelector('.ws-item.active');
+  const bottom = await footerY();
+  assert.equal(await templates.getAttribute('aria-expanded'), 'true');
+  assert.equal(await workspaces.getAttribute('aria-expanded'), 'true');
+  await templates.click();
+  await page.click('#template-capture');
+  await page.fill('#dialog-fields [data-field=name]', '开发环境');
+  await page.click('#dialog-confirm');
+  await page.locator('#template-count', {hasText:'1'}).waitFor();
+  assert.ok(await page.locator('#template-list').isHidden());
+  assert.ok(await page.locator('.ws-item.active').isVisible());
+  await workspaces.press('Space');
+  await page.click('#btn-shell');
+  await page.locator('#workspace-count', {hasText:'2'}).waitFor();
+  assert.ok(await page.locator('#workspace-list').isHidden());
+  assert.equal(await footerY(), bottom);
+  for (let i = 0; i < 10; i++) {
+    await api('templates/custom', {name:'Template ' + i, shell_profile:'powershell', local_cwd:data, command:'echo test'});
+  }
+  await page.reload();
+  await page.waitForSelector('.tab.active');
+  assert.equal(await templates.getAttribute('aria-expanded'), 'false');
+  assert.equal(await workspaces.getAttribute('aria-expanded'), 'false');
+  await templates.press('Enter');
+  await page.locator('.tpl-name', {hasText:'开发环境'}).waitFor();
+  assert.ok(await page.locator('#workspace-list').isHidden());
+  await page.setViewportSize({width:1050, height:810});
+  assert.ok(await page.locator('#template-list').evaluate(el => el.scrollHeight > el.clientHeight && el.clientHeight > 150));
+  assert.ok(await page.locator('#sidebar').evaluate(el => el.scrollHeight === el.clientHeight));
+  await page.reload();
+  await page.waitForSelector('#template-list .tpl-item');
+  assert.ok(await page.locator('#workspace-list').isHidden());
+  await workspaces.click();
+  await page.waitForSelector('.ws-item.active');
+  assert.equal(await page.locator('.ws-item').count(), 2);
+  assert.deepEqual(errors, []);
+});
+
+test('sidebar divider resizes the terminal, remembers the preferred width and resets on double click', options, async t => {
+  const {page, errors, resizes, inputs} = await xtermOnly(t, Buffer.from('ready\r\n'));
+  const divider = page.getByRole('separator', {name:'侧栏宽度'});
+  const width = () => page.locator('#sidebar').evaluate(el => el.getBoundingClientRect().width);
+  const initial = await width();
+  await waitFor(() => resizes.length > 0);
+  const cols = resizes.at(-1)![0];
+  const box = (await divider.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  assert.equal(x, initial);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 100, y, {steps:5});
+  await page.mouse.up();
+  assert.equal(await width(), initial + 100);
+  await waitFor(() => resizes.at(-1)![0] < cols);
+  assert.deepEqual(inputs, []);
+
+  await page.click('#btn-collapse');
+  assert.ok(await divider.isHidden());
+  await page.click('#btn-collapse');
+  assert.equal(await width(), initial + 100);
+  await page.reload();
+  await divider.waitFor();
+  assert.equal(await width(), initial + 100);
+  await page.setViewportSize({width:720, height:620});
+  assert.ok(await width() <= 360);
+  await page.setViewportSize({width:500, height:620});
+  assert.ok(await divider.isHidden());
+  assert.equal(await width(), 245);
+  await page.setViewportSize({width:1050, height:730});
+  assert.equal(await width(), initial + 100);
+  await divider.press('ArrowRight');
+  assert.equal(await width(), initial + 116);
+  await divider.press('End');
+  assert.equal(await width(), Number(await divider.getAttribute('aria-valuemax')));
+  assert.ok(await page.locator('#main').evaluate(el => el.clientWidth >= 550));
+  await divider.press('Home');
+  assert.equal(await width(), Number(await divider.getAttribute('aria-valuemin')));
+  await divider.dblclick();
+  assert.equal(await width(), initial);
+  assert.equal(await page.evaluate(() => localStorage.getItem('cmux-win:sidebar-width')), null);
+  assert.deepEqual(errors, []);
+});
+
+test('sidebar server picker keeps long names compact and switches by keyboard and mouse', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const dev = {id:'dev', name:'开发机', ssh_target:'user@devbox', default_remote_cwd:'/work/dev'};
+  const lab = {id:'lab', name:'研究 <b>Lab</b> staging.cluster-cn-03.example.test', jupyter_url:'https://lab.example.test/'};
+  const both = {id:'both', name:'构建', ssh_target:'build', remote_host:'example.test', token_file:'fixture-path'};
+  await api('config', {profiles:[dev, lab, both], active_profile:dev.id});
+  await page.setViewportSize({width:720, height:530});
+  await page.reload();
+  const picker = page.locator('#profile-select');
+  await page.waitForSelector('#profile-select:enabled');
+  assert.equal(await picker.locator('selectedcontent .server-name').textContent(), dev.name);
+  assert.deepEqual(await picker.locator('option[value=both] .server-type').allTextContents(), ['SSH', 'Codex']);
+  assert.equal(await picker.locator('b').count(), 0);
+
+  await picker.click();
+  const row = picker.locator('option[value=lab]');
+  await row.waitFor();
+  assert.equal(await row.locator('.server-name').textContent(), lab.name);
+  assert.ok(await row.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    const trigger = el.closest('select')!.getBoundingClientRect();
+    return rect.left >= trigger.left && rect.right <= trigger.right && rect.height === el.previousElementSibling!.clientHeight;
+  }));
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Escape');
+  assert.equal(await picker.inputValue(), dev.id);
+
+  await picker.click();
+  await page.keyboard.press('ArrowDown');
+  await page.evaluate('refreshStatus()');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#btn-jupyter:visible');
+  assert.equal(await picker.locator('selectedcontent .server-type').textContent(), 'Jupyter');
+  assert.ok((await picker.getAttribute('title'))?.includes(lab.name));
+  await picker.click();
+  await picker.locator('option[value=dev] .server-name').click();
+  await page.waitForSelector('#btn-ssh:visible');
+  assert.equal(await picker.inputValue(), dev.id);
+  assert.equal(await page.inputValue('#remote-cwd'), dev.default_remote_cwd);
   assert.deepEqual(errors, []);
 });
 
@@ -1380,6 +1592,105 @@ test('xterm erases full-width prompts containing split emoji clusters without le
   assert.deepEqual(errors, []);
 });
 
+test('xterm keeps the last complete frame during a split transcript repaint, even past one second', options, async t => {
+  const {page, errors, send, resizes} = await xtermOnly(t, Buffer.alloc(0), undefined, 'conpty');
+  const lines = (from:number, count:number) =>
+    Array.from({length:count}, (_, i) => 'history-' + (from+i) + ' 中文\r\n').join('');
+  const rows = page.locator('.xterm-rows');
+  send(lines(0,300) + 'PREVIOUS');
+  await rows.filter({hasText:'PREVIOUS'}).waitFor();
+  const sizeCount = resizes.length;
+  // Observe DOM paints, not just the parsed buffer after the last packet.
+  await rows.evaluate(el => {
+    const w = Object.assign(window, {checkFrame:0, incomplete:0});
+    const sample = () => {
+      if (!/PREVIOUS|COMPLETE/.test(el.textContent || '')) w.incomplete++;
+      w.checkFrame = requestAnimationFrame(sample);
+    };
+    sample();
+  });
+  send('\x1b[?20');
+  send('26h\x1b[2J\x1b[H\x1b[3J' + lines(0,100));
+  for (let i=1; i<=4; i++) {
+    // An active redraw outlives xterm's internal one-second sync timeout.
+    await page.waitForTimeout(300);
+    send(lines(100*i,100));
+  }
+  await page.waitForFunction('views.get("plain").term.buffer.active.baseY > 400');
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const beforeEnd = await rows.innerText();
+  send('COMPLETE\x1b[?2026l');
+  await rows.filter({hasText:'COMPLETE'}).waitFor();
+  assert.equal(await page.evaluate('cancelAnimationFrame(window.checkFrame); window.incomplete'), 0);
+  assert.match(beforeEnd, /PREVIOUS/);
+  assert.equal(resizes.length,sizeCount);
+  assert.deepEqual(errors,[]);
+});
+
+test('xterm retains the reading position across a history rewrite and recovers a missing end marker', options, async t => {
+  const body = Array.from({length:300},(_,i) => 'record-' + i + ' 中文\r\n').join('');
+  const {page, errors, send} = await xtermOnly(t,Buffer.from(body+'PROMPT'));
+  const term = 'views.get("plain").term';
+  const rows = page.locator('.xterm-rows');
+  await page.evaluate(term+'.scrollToLine(80)');
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.startsWith("record-80 ")');
+  const clear = '\x1b[2J\x1b[H\x1b[3J';
+  send('\x1b[?2026h' + clear + body.replace('record-5 ','changed-5 ') + 'NEW PROMPT\x1b[?2026l');
+  await page.waitForFunction(term+'.buffer.active.getLine(300)?.translateToString(true) === "NEW PROMPT"');
+  assert.equal(await page.evaluate(term+'.buffer.active.viewportY'),80);
+  assert.match(await rows.innerText(), /^record-80 /);
+  // The parsed buffer is now much shorter than the visible one. Wheel input
+  // should still be relative to record 80, not the new buffer's first row.
+  await page.locator('.xterm-screen').hover();
+  const cut = body.indexOf('record-20 ');
+  send('\x1b[?2026h' + clear + body.slice(0,cut));
+  await page.waitForFunction(term+'.modes.synchronizedOutputMode');
+  await page.mouse.wheel(0,-120);
+  await page.waitForFunction('views.get("plain").readingPosition().line === 77',null,{timeout:2000});
+  send(body.slice(cut) + 'NEW PROMPT\x1b[?2026l');
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.startsWith("record-77 ")');
+  assert.equal(await page.evaluate(term+'.buffer.active.viewportY'),77);
+  await page.evaluate(term+'.focus()');
+  send('\x1b[?2026h' + clear + body.slice(0,cut));
+  await page.waitForFunction(term+'.modes.synchronizedOutputMode');
+  await page.keyboard.press('x');
+  send(body.slice(cut) + 'LIVE PROMPT\x1b[?2026l');
+  await rows.filter({hasText:'LIVE PROMPT'}).waitFor({timeout:2500});
+  const width = await page.evaluate<number>(term+'.cols');
+  send('\x1b[?2026h' + clear + 'MISSING END');
+  await page.waitForFunction(term+'.modes.synchronizedOutputMode');
+  await page.setViewportSize({width:930,height:805});
+  await rows.filter({hasText:'MISSING END'}).waitFor({timeout:3000});
+  await page.waitForFunction(term+'.cols !== '+width,null,{timeout:2000});
+  send('\r\nLIVE AGAIN');
+  await rows.filter({hasText:'LIVE AGAIN'}).waitFor();
+  assert.deepEqual(errors,[]);
+});
+
+test('xterm coalesces unmarked history purges without holding ordinary clears or alternate screens', options, async t => {
+  const {page, errors, send} = await xtermOnly(t,Buffer.from('history\r\n'.repeat(150)+'PREVIOUS'));
+  const rows = page.locator('.xterm-rows');
+  const clear = '\x1b[2J\x1b[H';
+  await rows.filter({hasText:'PREVIOUS'}).waitFor();
+  // Record inside the parser event so test-runner latency cannot exhaust
+  // the short idle window before the assertion.
+  await page.evaluate('window.midPurge = new Promise(resolve => {'+
+    'const term = views.get("plain").term; const sub = term.onWriteParsed(() => {'+
+    'if (term.buffer.active.getLine(0)?.translateToString(true) !== "old history") return;'+
+    'sub.dispose(); resolve(document.querySelector(".xterm-rows").innerText); }); }); void 0');
+  send(clear + '\x1b[3J' + 'old history\r\n'.repeat(100));
+  assert.match(await page.evaluate<string>('window.midPurge'), /PREVIOUS/);
+  send('final history\r\n'.repeat(100) + 'READY');
+  await rows.filter({hasText:'READY'}).waitFor({timeout:2000});
+  send(clear + 'PROGRESS');
+  await rows.filter({hasText:'PROGRESS'}).waitFor();
+  assert.equal(await page.evaluate('views.get("plain").repaint.active'),false);
+  send(clear + '\x1b[3J\x1b[?1049h' + clear + 'ALTERNATE');
+  await rows.filter({hasText:'ALTERNATE'}).waitFor();
+  assert.equal(await page.evaluate('views.get("plain").repaint.active'),false);
+  assert.deepEqual(errors,[]);
+});
+
 test('xterm finishes a live Kimi-style redraw before narrowing the grid', options, async t => {
   const {page, errors, inputs, resizes, send} = await xtermOnly(t, Buffer.alloc(0), undefined, 'conpty');
   const term = 'views.get("plain").term';
@@ -1505,12 +1816,40 @@ test('xterm alone keeps the same Chinese history in view during output, mouse mo
   assert.deepEqual(errors, []);
 });
 
+test('xterm coalesces a live divider drag and commits its final grid', options, async t => {
+  const {page, resizes, errors} = await xtermOnly(t, Buffer.alloc(0), undefined, 'conpty');
+  const term = 'views.get("plain").term';
+  await waitFor(() => resizes.length > 0);
+  const start = resizes.length;
+  const initial = await page.evaluate<number>(term+'.cols');
+  const final = await page.evaluate(async () => {
+    const el = document.querySelector<HTMLElement>('.term-view')!;
+    for (let i=1; i<=12; i++) {
+      el.style.width = (100-i*3)+'%';
+      await new Promise<void>(done => requestAnimationFrame(() => done()));
+    }
+    return el.clientWidth;
+  });
+  assert.ok(final > 0);
+  const target = await page.evaluate<number>('views.get("plain").fitAddon.proposeDimensions().cols');
+  assert.ok(target < initial);
+  await waitFor(() => resizes.at(-1)?.[0] === target);
+  assert.equal(await page.evaluate(term+'.cols'),target);
+  assert.ok(resizes.length - start <= 3, 'sent '+(resizes.length-start)+' resizes for one drag');
+  assert.deepEqual(errors,[]);
+});
+
 test('xterm alone replays overwritten prompts at their original widths after a cold switch', options, async t => {
   const wide = Buffer.from('› 现在的能力如何？'+' '.repeat(120)+'\r\x1b[2KP0 长时间运行稳定性\r\n');
   // At 32 columns the tail wraps. Erase it first and then the row above it.
   const narrow = Buffer.from('› 待清除'+' '.repeat(30)+'\r\x1b[2K\x1b[1A\r\x1b[2KP1 历史记录\r\n');
-  const data = Buffer.concat([wide, narrow, Buffer.from('完成')]);
-  const sizes = [[0,155,24], [wide.length,32,24], [wide.length+narrow.length,130,40]];
+  // A long drag used to evict the early widths while the original bytes
+  // were still in history. Their row erases then missed the wrapped prompt.
+  const redraw = Buffer.from('\x1b[0m');
+  const drag = Array.from({length:64},(_, i) =>
+    [wide.length+narrow.length+i*redraw.length, 160+i, 40]);
+  const data = Buffer.concat([wide, narrow, ...drag.map(() => redraw), Buffer.from('完成')]);
+  const sizes = [[0,155,24], [wide.length,32,24], ...drag];
   const {page, resizes, errors} = await xtermOnly(t, data, sizes);
   const check = async () => {
     await page.waitForFunction('document.querySelector(".xterm-rows")?.innerText.includes("完成")');
@@ -1720,6 +2059,52 @@ async function clickTerminalLink(page: Page, text: string) {
   await page.mouse.click(rect.x + 18, rect.y + rect.height / 2);
 }
 
+test('local preview follows listening ports without moving the terminal when switching tabs', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const server = createServer();
+  let connections = 0;
+  server.on('connection', () => connections++);
+  t.after(() => { server.close(); });
+  const listen = (port:number) => new Promise<void>(resolve => server.listen(port, '127.0.0.1', resolve));
+  await listen(0);
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const {port} = address;
+  const {workspace, terminal:a} = await api('workspaces', {kind:'shell'});
+  const {terminal:b} = await api('workspaces/'+workspace.id+'/terminals', {kind:'shell'});
+  const active = (id:string) => page.locator('.tab.active[data-tid="'+id+'"]');
+  const select = async (id:string) => {
+    await page.click('.tab[data-tid="'+id+'"]');
+    await active(id).waitFor();
+  };
+  await active(b.id).waitFor();
+  const geometry = () => page.locator('.term-host').evaluate(el => {
+    const {top, height} = el.getBoundingClientRect();
+    return [top,height];
+  });
+  const baseline = await geometry();
+  const preview = page.locator('#studio-ports button');
+  await api('terminals/'+a.id+'/input', {data:'echo http://localhost:'+port+'\r'});
+  await waitFor(async () => (await api('state')).terminals[a.id].preview_urls.length === 1);
+  assert.equal(await preview.count(), 0);
+  await select(a.id);
+  assert.equal(await preview.innerText(), 'localhost:'+port);
+  assert.deepEqual(await geometry(), baseline);
+  await select(b.id);
+  assert.equal(await preview.count(), 0);
+  assert.deepEqual(await geometry(), baseline);
+  await select(a.id);
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  await preview.waitFor({state:'detached'});
+  assert.equal((await api('state')).terminals[a.id].alive, true);
+  assert.deepEqual(await geometry(), baseline);
+  await listen(port);
+  await preview.waitFor();
+  assert.deepEqual(await geometry(), baseline);
+  assert.equal(connections, 0);
+  assert.deepEqual(errors, []);
+});
+
 test('a service started in a local shell opens inside the workbench from both terminal and port links', options, async t => {
   const {page, api, cli, data, errors} = await desktop(t);
   await api('config', {profiles:[{id:'dev',name:'开发机',ssh_target:'devbox'}],active_profile:'dev'});
@@ -1791,7 +2176,7 @@ test('local and SSH panes distinguish the same port across quick preview, automa
   await page.route(remote, route => route.fulfill({contentType:'text/html',body:'Remote site'}));
   await page.setViewportSize({width:1620,height:760});
   await page.reload();
-  await page.waitForFunction('profileById("dev") && window.workspaceBrowser');
+  await page.waitForFunction('window.workspaceBrowser && window.profileById?.("dev")');
   await page.evaluate('window.opened=[];window.cmuxDesktop={api:{open_external:async url=>opened.push(url)}}');
   const host = page.locator('#wb-host');
   const frame = page.frameLocator('#browser-frame');
@@ -1894,6 +2279,50 @@ test('sidebar and tabs distinguish an active program, user action and a finished
     assert.equal(await page.locator('.connection-status, .pending-terminal').count(), 0);
   }
   assert.deepEqual(errors, []);
+});
+
+test('remote Codex resume keeps a single scrollable Chinese table after preview and tab changes', options, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'cmux-codex-history-'));
+  t.after(() => rm(folder, {force:true,recursive:true}));
+  const agent = join(folder, 'agent.cjs');
+  const table = Array.from({length:72}, (_, i) => 'T' + (100+i) + '  中文表格  测试通过');
+  await writeFile(agent, [
+    'if (!process.argv.includes("--no-alt-screen")) process.stdout.write("\\x1b[?1049h\\x1b[?1003h");',
+    'console.log("› TABLE-PROMPT");',
+    'console.log(' + JSON.stringify(table.join('\n')) + ');',
+    'console.log(process.argv.includes("resume") ? "RESUMED" : "ORIGINAL");',
+    'process.stdin.resume();',
+  ].join('\n'));
+  const {page, api, errors} = await desktop(t, agent);
+  await page.evaluate(() => localStorage.setItem('cmux-win:renderer','xterm'));
+  const {terminal, workspace} = await api('workspaces',{kind:'codex'});
+  await page.reload();
+  const rows = page.locator('.xterm-rows');
+  await rows.filter({hasText:'ORIGINAL'}).waitFor();
+  await page.evaluate('toggleBrowser(true)');
+  const term = 'views.get(' + JSON.stringify(terminal.id) + ').term';
+  const checkTable = async () => {
+    const lines = await page.evaluate<string[]>(
+      '((b) => Array.from({length:b.length},(_,i)=>b.getLine(i).translateToString(true)))('+term+'.buffer.active)');
+    assert.equal(lines.filter(l => l.includes('TABLE-PROMPT')).length,1);
+    assert.deepEqual(lines.filter(l => /^T\d/.test(l)),table);
+    return lines;
+  };
+  await page.waitForFunction(term + '.cols < 70');
+  await api('workspaces/'+workspace.id+'/terminals', {kind:'shell', pane_id:workspace.layout.id});
+  await page.waitForSelector('.tab:nth-child(2).active');
+  await page.evaluate('toggleBrowser(false)');
+  await page.setViewportSize({width:1500,height:915});
+  await page.locator('.tab').first().click();
+  await page.waitForFunction(term + '.cols > 100');
+  await checkTable();
+  await api('terminals/'+terminal.id+'/restart', {});
+  await rows.filter({hasText:'RESUMED'}).waitFor();
+  assert.equal((await checkTable()).includes('ORIGINAL'),false);
+  await page.locator('.xterm-screen').hover();
+  await page.mouse.wheel(0,-600);
+  await page.waitForFunction('((b) => b.viewportY < b.baseY)('+term+'.buffer.active)');
+  assert.deepEqual(errors,[]);
 });
 
 test('Codex app metadata and prior status messages stay out of exit and retry controls', options, async t => {
@@ -2309,9 +2738,15 @@ test('the sidebar captures, renames and reopens a split layout without duplicati
   }
   await page.waitForSelector('#empty-restore-template');
   assert.equal(await page.innerText('#empty-add-custom'), '查看并运行');
+  const launch = page.waitForRequest('**/api/workspaces/from-template');
   await page.click('#empty-restore-template');
   await page.waitForFunction(() => document.querySelectorAll('.tab.active').length === 2);
   assert.equal(await page.locator('.tab').count(), 3);
+  const {grids} = (await launch).postDataJSON();
+  assert.equal(grids.length, 3);
+  assert.deepEqual(grids[1], grids[2]);
+  assert.ok(grids[0].cols > 10 && grids[0].cols < 100);
+  assert.deepEqual(grids[0], await page.evaluate('views.get(document.querySelector(".tab.active").dataset.tid).fitAddon.proposeDimensions()'));
   assert.deepEqual((await api('state')).workspaces.map((w:any) => w.id), [ws.id]);
   assert.deepEqual(errors, []);
 });
@@ -2347,6 +2782,48 @@ test('save and restart ignores repeat clicks and only reloads a different ready 
   await page.waitForSelector('#btn-config');
   assert.ok(ready >= 4);
   assert.deepEqual([config,restart,loads],[1,1,1]);
+  assert.deepEqual(errors, []);
+});
+
+test('restored local tabs show their own directories and wait for an explicit start', options, async t => {
+  const {page, api, data, stop, launch, errors, url} = await desktop(t);
+  const project = join(data, 'gzg & 财务');
+  await mkdir(project);
+  const shell = {kind:'shell', local_cwd:project, shell_profile:'powershell'};
+  const {workspace,terminal:first} = await api('workspaces', shell);
+  const add = 'workspaces/'+workspace.id+'/terminals';
+  const {terminal:second} = await api(add, {...shell,local_cwd:data});
+  const {terminal:last} = await api(add, {...shell,kind:'custom',command:'echo preview'});
+  await api('terminals/'+second.id+'/rename',{name:'采购订单'});
+  await api('terminals/'+second.id+'/agent-state',{generation:1,app:'kimi-code',state:'idle',cwd:data});
+  await page.goto('about:blank');
+  await stop();
+  await launch();
+  await page.goto(url);
+  const panel = page.locator('.pending-terminal');
+  const path = panel.locator('.recovery-directory code');
+  const tab = (id:string) => page.locator('.tab[data-tid="'+id+'"]');
+  await tab(last.id).waitFor();
+  assert.equal(await path.innerText(), project);
+  await panel.getByRole('button',{name:'查看并运行'}).click();
+  assert.match(await page.innerText('#dialog-desc'), /echo preview/);
+  await page.keyboard.press('Escape');
+  await tab(second.id).click();
+  await page.waitForSelector('.tab.active[data-tid="'+second.id+'"]');
+  assert.equal(await path.innerText(), data);
+  assert.match(await panel.innerText(), /采购订单.*Kimi Code/);
+  await panel.getByRole('button',{name:'选择会话'}).click();
+  assert.match(await page.innerText('#dialog-desc'), /kimi --session/);
+  await page.keyboard.press('Escape');
+  assert.equal((await api('resources')).alive, 0);
+  await tab(first.id).click();
+  await page.waitForSelector('.tab.active[data-tid="'+first.id+'"]');
+  assert.equal(await path.innerText(), project);
+  assert.ok((await tab(first.id).locator('.tab-title').getAttribute('title'))?.includes(project));
+  await panel.getByRole('button',{name:'恢复终端'}).click();
+  await page.waitForSelector('.term-view:visible');
+  assert.equal((await api('resources')).alive, 1);
+  assert.equal((await api('state')).terminals[first.id].alive, true);
   assert.deepEqual(errors, []);
 });
 

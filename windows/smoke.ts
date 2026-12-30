@@ -304,6 +304,16 @@ async function main() {
     });
     assert.equal(JSON.parse(call('cmux', 'status')).version, version);
     assert.match(call('cmux', 'list'), /Project & space/);
+    assert.equal(JSON.parse(call('cmux', 'resources')).alive, 0);
+    const restored = await fetch(endpoint + '/api/state').then(r => r.json()) as {
+      terminals: Record<string, {id: string; state: string; recovery?: {cwd: string}}>
+    };
+    const tab = Object.values(restored.terminals).find(t => t.recovery?.cwd === project);
+    assert.ok(tab && tab.state === 'paused');
+    const opened = await fetch(endpoint + '/api/terminals/' + tab.id + '/start', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:'{}', signal:AbortSignal.timeout(15_000),
+    });
+    assert.ok(opened.ok, await opened.text());
     assert.equal(JSON.parse(call('cmux', 'resources')).alive, 1);
   } finally {
     call('cmux-win', 'stop');
