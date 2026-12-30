@@ -210,6 +210,7 @@ impl Tracker {
 }
 
 struct Route {
+    team_cwd: Option<String>,
     remote: Remote,
     tid: String,
     route: String,
@@ -298,6 +299,7 @@ impl Remote {
         }
         let profile = profile.clone();
         let route = Route {
+            team_cwd: session.team_cwd.clone(),
             remote: self.clone(),
             tid: tid.clone(),
             route: token.into(),
@@ -309,16 +311,32 @@ impl Remote {
 }
 
 type Failure = (StatusCode, &'static str);
-type Upstream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(super) type Upstream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn connect(
     State(remote): State<Remote>,
     headers: HeaderMap,
     client: WebSocketUpgrade,
 ) -> Result<Response, Failure> {
+    let (profile, route) = remote.resolve_route(&headers)?;
+    let upstream = open_upstream(&profile, None).await?;
+    Ok(client
+        .max_message_size(usize::MAX)
+        .max_frame_size(usize::MAX)
+        .on_upgrade(move |socket| async move {
+            if let Some(r) = &route {
+                r.lost(false);
+            }
+            relay(socket, upstream, route).await;
+        }))
+}
+
+pub(super) async fn open_upstream(
+    profile: &Profile,
+    limit: Option<usize>,
+) -> Result<Upstream, Failure> {
     const FAILED: Failure = (StatusCode::BAD_GATEWAY, "Codex connection failed");
     const TOKEN_ERROR: Failure = (StatusCode::SERVICE_UNAVAILABLE, "Token file unavailable");
-    let (profile, route) = remote.resolve_route(&headers)?;
     let scheme = if profile.tls { "wss" } else { "ws" };
     let url = format!("{scheme}://{}/", profile.authority());
     let mut request = url.into_client_request().map_err(|_| FAILED)?;
@@ -332,8 +350,8 @@ async fn connect(
     bearer.set_sensitive(true);
     request.headers_mut().insert(header::AUTHORIZATION, bearer);
     let cfg = WebSocketConfig::default()
-        .max_frame_size(None)
-        .max_message_size(None);
+        .max_frame_size(limit)
+        .max_message_size(limit);
     let upstream = match timeout(
         Duration::from_secs(15),
         connect_async_with_config(request, Some(cfg), true),
@@ -348,15 +366,23 @@ async fn connect(
         }
         _ => return Err(FAILED),
     };
-    Ok(client
-        .max_message_size(usize::MAX)
-        .max_frame_size(usize::MAX)
-        .on_upgrade(move |socket| async move {
-            if let Some(r) = &route {
-                r.lost(false);
-            }
-            relay(socket, upstream, route).await;
-        }))
+    Ok(upstream)
+}
+
+// codex exec --remote rejects -C. Set the server-side working directory
+// only for dedicated team routes, never for an interactive terminal.
+fn team_request(text: &str, cwd: &str) -> Option<String> {
+    let mut request: Value = serde_json::from_str(text).ok()?;
+    if !matches!(
+        field(&request, "method"),
+        "thread/start" | "thread/resume" | "turn/start"
+    ) {
+        return None;
+    }
+    request["params"]
+        .as_object_mut()?
+        .insert("cwd".into(), json!(cwd));
+    Some(request.to_string())
 }
 
 async fn relay(client: WebSocket, upstream: Upstream, route: Option<Route>) {
@@ -370,7 +396,12 @@ async fn relay(client: WebSocket, upstream: Upstream, route: Option<Route>) {
                     if let Some(r) = &route {
                         r.observe(&tracker, &text, true);
                     }
-                    Frame::Text(text.to_string().into())
+                    let data = route
+                        .as_ref()
+                        .and_then(|r| r.team_cwd.as_deref())
+                        .and_then(|cwd| team_request(&text, cwd))
+                        .unwrap_or_else(|| text.to_string());
+                    Frame::Text(data.into())
                 }
                 Message::Binary(bytes) => Frame::Binary(bytes),
                 Message::Close(_) => break,
@@ -420,6 +451,19 @@ mod tests {
     use super::*;
     const ID: &str = "019c6e27-e55b-73d1-87d8-4e01f1f75043";
     const OTHER: &str = "019c7714-3b77-74d1-9866-e1f484aae2ab";
+    #[test]
+    fn team_directory_is_applied_only_to_start_and_resume_requests() {
+        for method in ["thread/start", "thread/resume", "turn/start"] {
+            let mut request =
+                json!({"id":1,"method":method,"params":{"cwd":"C:/local","threadId":ID}});
+            let changed = team_request(&request.to_string(), "/remote/project").unwrap();
+            request["params"]["cwd"] = json!("/remote/project");
+            assert_eq!(serde_json::from_str::<Value>(&changed).unwrap(), request);
+        }
+        assert!(team_request(r#"{"method":"thread/read","params":{}}"#, "/other").is_none());
+        assert!(team_request(r#"{"method":"turn/start","params":[]}"#, "/other").is_none());
+        assert!(team_request("unparsed", "/other").is_none());
+    }
     #[test]
     fn only_selected_thread_marks_first_turn() {
         let mut t = Tracker::default();

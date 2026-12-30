@@ -24,6 +24,15 @@ function fixture(t: TestContext) {
   return {dir, name, data, publicKey, seed, pub};
 }
 
+test('setup follows the Windows language without prompting and keeps both translations', () => {
+  const script = readFileSync(new URL('../windows/installer.iss', import.meta.url), 'utf8');
+  const [setup, languages] = script.split('[Languages]');
+  assert.match(setup, /^ShowLanguageDialog=no$/m);
+  assert.match(setup, /^LanguageDetectionMethod=uilanguage$/m);
+  assert.match(languages, /^Name: "english";/m);
+  assert.match(languages, /^Name: "chinesesimp";/m);
+});
+
 test('accept only stable Windows versions and disposable preview upgrades', async () => {
   assert.equal(installerName('0.65535.1'), 'cmux-win-0.65535.1-windows-x64.exe');
   for (const version of ['1.0', '1.02.0', '1.2.3-rc1', '1.0.0/evil', '1.0.0\n', '65536.0.0', '1.+1.0']) {

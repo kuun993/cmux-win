@@ -1,7 +1,7 @@
 import { Fragment, memo, useEffect, useState } from 'react';
 import { t } from '../runtime/i18n.ts';
 import {
-  TaskInputError, taskMessage, changeTask, desktop, getDiff, getPRs, labels, showBrowser, showTerminal,
+  TaskInputError, taskMessage, changeTask, desktop, getDiff, getPRs, kimiLaunchWarning, labels, showBrowser, showTerminal,
   type Diff, type PullRequest, type Task, type TaskCommand,
 } from './api';
 import { Button, Pill, confirmAction, confirmFinish, useLanguage, type Run } from './controls';
@@ -40,8 +40,10 @@ interface ReviewProps extends Pick<DetailProps, 'task' | 'gh' | 'run'> {
   change: (...command: TaskCommand) => Promise<void>;
 }
 
-function automaticServiceNote(task: Task) {
-  return task.auto ? t(' 完成后会自动执行 ', ' The following command runs automatically on completion.\n') + task.service : '';
+function launchDetails(task: Task, description: string) {
+  return [task.agent === 'kimi' && kimiLaunchWarning(), description,
+    task.auto && t('完成后会自动执行 ', 'The following command runs automatically on completion.\n') + task.service,
+  ].filter(Boolean).join('\n');
 }
 
 function Review({ task, gh, run, change }: ReviewProps) {
@@ -56,15 +58,15 @@ function Review({ task, gh, run, change }: ReviewProps) {
 
   async function sendFeedback() {
     const text = feedback.trim();
+    const allowKimiAuto = task.agent === 'kimi' && restart;
     if (!text) throw new TaskInputError('请先填写审阅意见', 'Enter your review feedback first.');
     if (!await confirmAction(() => [
       t(`将意见交回 ${task.agent}？`, `Send feedback to ${task.agent}?`),
-      (restart ? t('将结合原需求重新启动 Agent。', 'The agent will restart with the original prompt and your feedback.')
-        : t('请先确认 Agent 在等待文本输入，发送后会自动按回车。', 'Make sure the agent is waiting for text input. Enter will be pressed automatically.'))
-        + automaticServiceNote(task),
-      t('发送意见', 'Send feedback'),
-    ])) return;
-    await change('review', { text, restart });
+      launchDetails(task, restart ? t('将结合原需求重新启动 Agent。', 'The agent will restart with the original prompt and your feedback.')
+        : t('请先确认 Agent 在等待文本输入，发送后会自动按回车。', 'Make sure the agent is waiting for text input. Enter will be pressed automatically.')),
+      allowKimiAuto ? t('允许并重新执行', 'Allow and rerun') : t('发送意见', 'Send feedback'),
+    ], allowKimiAuto)) return;
+    await change('review', { text, restart, allowKimiAuto });
     setFeedback(draft => draft === feedback ? '' : draft);
   }
 
@@ -109,13 +111,15 @@ export function TaskDetail({ task, gh, run, onChanged, close }: DetailProps) {
   }
 
   async function toggle(start: boolean) {
+    const allowKimiAuto = start && task.agent === 'kimi';
     if (await confirmAction(() => [
       start ? t('重新启动任务？', 'Restart this task?') : t('停止任务？', 'Stop this task?'),
-      start ? task.prompt + automaticServiceNote(task)
+      start ? launchDetails(task, task.prompt)
         : t('将结束此任务的 Agent、终端和服务进程，磁盘文件保留。', 'This stops the agent, terminals and service processes for this task. Files stay on disk.'),
-      start ? t('启动', 'Start') : t('停止', 'Stop'),
-    ], !start)) {
-      await change(start ? 'start' : 'stop');
+      allowKimiAuto ? t('允许并启动', 'Allow and start') : start ? t('启动', 'Start') : t('停止', 'Stop'),
+    ], !start || allowKimiAuto)) {
+      if (start) await change('start', { allowKimiAuto });
+      else await change('stop');
     }
   }
 

@@ -81,12 +81,36 @@ const THEME_LIGHT = {
   brightWhite: '#1b2438',
 };
 
+// CodexColors uses SGR 40 for user turns and 34 for attachments and links.
+// xterm and the Windows renderer both read the same 16 indexed colors.
+const CODEX_LIGHT = {
+  background: '#f7f9fc',
+  foreground: '#243044',
+  cursor: '#28569c',
+  cursorAccent: '#f7f9fc',
+  selectionBackground: '#bdd4f5',
+  black: '#e4edfc',
+  red: '#a43e4e',
+  green: '#19684b',
+  yellow: '#83561e',
+  blue: '#28569c',
+  magenta: '#704194',
+  cyan: '#13647a',
+  white: '#485970',
+  brightBlack: '#586982',
+  brightRed: '#ac3f50',
+  brightGreen: '#16704f',
+  brightYellow: '#865b20',
+  brightBlue: '#245da1',
+  brightMagenta: '#734998',
+  brightCyan: '#08647c',
+  brightWhite: '#344258',
+};
+
 function themeFor(tid) {
   const light = document.documentElement.dataset.theme === 'light';
-  const theme = light ? THEME_LIGHT : THEME_DARK;
-  if (state.terminals[tid]?.kind !== 'codex') return theme;
-  // SGR 40 for the turn background, 34 for attachment labels (CodexColors).
-  return { ...theme, black: light ? '#edf3ff' : '#172236', blue: light ? '#305daa' : '#91baff' };
+  if (state.terminals[tid]?.kind !== 'codex') return light ? THEME_LIGHT : THEME_DARK;
+  return light ? CODEX_LIGHT : { ...THEME_DARK, black: '#172236', blue: '#91baff' };
 }
 
 function iconSvg(name) {
@@ -1061,6 +1085,7 @@ function pendingTerminal(term) {
 function applyTerminalUpdate(term) {
   const before = state.terminals[term.id];
   state.terminals[term.id] = term;
+  views.get(term.id)?.setThread(term);
   if (!term.alive) views.get(term.id)?.setAlive(false);
   renderSidebar();
   renderTopbar();
@@ -1069,6 +1094,10 @@ function applyTerminalUpdate(term) {
   setTabTitle(tab.querySelector('.tab-title'), term);
   setTabStatus(tab.querySelector('.state-dot'), term);
   if (!tab.classList.contains('active')) return;
+  if (term.kind === 'codex') {
+    const history = tab.closest('.pane-header')?.querySelector('.codex-history-open');
+    if (history) history.disabled = !term.alive || !term.spec.thread_id || !!term.spec.thread_empty;
+  }
   if (pendingTerminal(term) || pendingTerminal(before) || before?.has_restored_output !== term.has_restored_output) {
     renderLayout();
   } else {
@@ -1178,6 +1207,7 @@ function ensureView(tid, host) {
     views.delete(tid);
     host.appendChild(v.el);
   }
+  v.setThread(state.terminals[tid]);
   views.set(tid, v);
   return v;
 }
@@ -1493,6 +1523,16 @@ function renderLeaf(ws, leaf) {
   host.addEventListener('mousedown', focusPane);
   host.addEventListener('focusin', focusPane);
   const active = state.terminals[activeTid];
+  if (active?.kind === 'codex') {
+    host.classList.add('codex');
+    const history = document.createElement('button');
+    history.className = 'btn subtle small codex-history-open';
+    history.textContent = tr('会话记录', 'Conversation');
+    history.title = tr('查看远端保存的提问和回答', 'Read questions and replies saved by the remote server');
+    history.disabled = !active.alive || !active.spec.thread_id || !!active.spec.thread_empty;
+    history.addEventListener('click', () => views.get(activeTid)?.openHistory());
+    header.appendChild(history);
+  }
   if (active?.has_restored_output) {
     const previous = document.createElement('button');
     previous.className = 'btn subtle small restored-output';
@@ -1632,6 +1672,21 @@ function terminalBrowserProfile(term) {
 }
 
 let browserCurrent;
+let browserPending;
+
+function previewPending(request) {
+  browserPending = request;
+  for (const id of ['browser-go', 'browser-refresh', 'browser-external']) {
+    document.getElementById(id).disabled = !!request;
+  }
+  document.getElementById('browser-go').textContent = request ? tr('连接中…', 'Connecting…') : tr('打开', 'Open');
+}
+
+function closeCodexPreview(lease) {
+  if (!lease) return;
+  // The service also expires unused listeners if the desktop disappears.
+  void api('/api/port-forward/close', {method:'POST', body:{lease}}).catch(() => {});
+}
 
 function toggleBrowser(force) {
   if (!els.browserPanel) return;
@@ -1641,6 +1696,14 @@ function toggleBrowser(force) {
   if (show) {
     setTimeout(() => { fitAllViews(); try { els.browserUrl.focus(); } catch (e) {} }, 40);
   } else {
+    if (browserPending) previewPending(null);
+    if (browserCurrent?.lease) {
+      closeCodexPreview(browserCurrent.lease);
+      browserCurrent = null;
+      els.browserFrame.src = 'about:blank';
+      els.browserEmpty.classList.remove('hidden');
+      document.getElementById('browser-target').classList.add('hidden');
+    }
     setTimeout(() => fitAllViews(), 40);
   }
 }
@@ -1673,16 +1736,36 @@ function loopbackPort(url) {
     ? Number(url.port || (url.protocol === 'https:' ? 443 : 80)) : null;
 }
 
-async function resolveBrowserUrl(url, profile_id) {
+async function resolveBrowserUrl(url, profile_id, previous, request) {
+  let lease;
   if (profile_id) {
     if (profileById(profile_id)?.jupyter_url) throw new Error(jupyterPreviewMessage());
     const port = loopbackPort(url);
     if (!port) throw new Error(tr('远端预览仅支持 localhost 或端口号，访问其他网址请选「本机」', 'Remote previews require localhost or a port. Choose Local for other URLs.'));
-    const result = await api('/api/port-forward', { method: 'POST', body: { profile_id, port } });
+    const forward = (codex) => api('/api/port-forward', {method:'POST', body:{profile_id, port, codex}});
+    const reuse = previous?.lease && previous.profile === profile_id && previous.port === port;
+    let result = await forward(reuse ? {lease:previous.lease} : undefined);
+    if (result.confirm_codex) {
+      if (request && browserPending !== request) return null;
+      const [id, [host, serverPort, ingress], targetPort] = result.confirm_codex;
+      if (id !== profile_id || targetPort !== port) throw new Error(tr('预览目标已变更', 'Preview target changed'));
+      const server = result.name + ' (' + host + ':' + serverPort + (ingress && ingress !== host ? ' · ' + ingress : '') + ')';
+      const target = '127.0.0.1:' + port;
+      const consent = await confirmDialog(tr('通过 Codex 预览？', 'Preview through Codex?'),
+        tr(`将在「${server}」的 Codex 环境中运行临时 Node.js 进程，仅连接该环境的 ${target}。请确认有权访问此服务。不会修改远端权限。`,
+          `Start a temporary Node.js process in the Codex environment on ${server} to reach only ${target} there. Continue only if authorized. Remote permissions stay unchanged.`),
+        tr('启动预览', 'Start preview'), false);
+      if (!consent || (request && browserPending !== request)) return null;
+      result = await forward({confirm:result.confirm_codex});
+    }
+    if (!Number.isInteger(result.local_port) || result.local_port < 1 || result.local_port > 65535) {
+      throw new Error(tr('未能建立预览连接', 'Could not establish a preview connection'));
+    }
+    lease = result.lease;
     url.hostname = '127.0.0.1';
     url.port = String(result.local_port);
   }
-  return url.href;
+  return {url:url.href, lease};
 }
 
 async function openExternalPage(raw) {
@@ -1719,26 +1802,41 @@ async function openTerminalLink(tid, uri, labeled) {
 }
 
 async function browserNavigate(rawInput, external = false) {
+  if (browserPending) return;
   const raw = rawInput.trim();
   if (!raw) return els.browserUrl.focus();
+  const request = {};
+  previewPending(request);
   try {
     const url = browserAddress(raw);
     const port = loopbackPort(url);
     const profile = port ? document.getElementById('wb-host').value : '';
-    if (external && raw === browserCurrent?.input && profile === browserCurrent.profile) {
+    if (external && raw === browserCurrent?.input && profile === browserCurrent.profile && !browserCurrent.lease) {
       return await openExternalPage(browserCurrent.url);
     }
-    const target = await resolveBrowserUrl(url, profile);
-    if (external) return await openExternalPage(target);
+    const target = await resolveBrowserUrl(url, profile, external ? null : browserCurrent, request);
+    if (!target) return;
+    if (browserPending !== request) {
+      if (target.lease !== browserCurrent?.lease) closeCodexPreview(target.lease);
+      return;
+    }
+    if (external) {
+      try { return await openExternalPage(target.url); }
+      catch (e) { closeCodexPreview(target.lease); throw e; }
+    }
     const label = document.getElementById('browser-target');
     label.classList.toggle('hidden', !port);
     label.textContent = port ? tr('正在预览 ', 'Previewing ') + (profileById(profile)?.name || profile || tr('本机', 'Local')) + ' · localhost:' + port : '';
-    browserCurrent = {input: raw, url: target, profile};
-    els.browserUrl.value = raw;
+    if (target.lease) label.textContent += tr(' · Codex 通道', ' · via Codex');
+    if (browserCurrent?.lease !== target.lease) closeCodexPreview(browserCurrent?.lease);
+    browserCurrent = {input: raw, ...target, profile, port};
+    if (els.browserUrl.value.trim() === raw) els.browserUrl.value = raw;
     els.browserEmpty.classList.add('hidden');
-    els.browserFrame.src = target;
+    els.browserFrame.src = target.url;
   } catch (e) {
-    showToast(tr('打开失败：', 'Could not open. ') + e.message, 'error', 5000);
+    if (browserPending === request) showToast(tr('打开失败：', 'Could not open. ') + e.message, 'error', 5000);
+  } finally {
+    if (browserPending === request) previewPending(null);
   }
 }
 

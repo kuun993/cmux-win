@@ -8,9 +8,9 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Tasks } from './tasks.ts';
-import { serviceArgv } from './task-commands.ts';
+import { agentCommands, serviceArgv, teamCommands } from './task-commands.ts';
 import type { Service } from './types.ts';
-import type { Task } from '../frontend/tasks/api.ts';
+import type { Snapshot, Task } from '../frontend/tasks/api.ts';
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test',
@@ -109,14 +109,104 @@ async function fixture(t: TestContext) {
   function call(id: string, action: string, body = {}) {
     return manager.handle({ ...input, body }, id, action) as Promise<{ task: Task }>;
   }
+  function snapshot(source = manager) {
+    return source.handle({ ...input, method: 'GET' }) as Promise<Snapshot>;
+  }
   async function list(source = manager) {
-    const result = await source.handle({ ...input, method: 'GET' }) as { tasks: Task[] };
-    return result.tasks;
+    return (await snapshot(source)).tasks;
   }
   return {
-    folder, repo, manager, list, create, call, prompt, argv, terminals, inputs, service, browser, checks, notices, serviceStarts,
+    folder, repo, manager, list, snapshot, create, call, prompt, argv, terminals, inputs, service, browser, checks, notices, serviceStarts,
   };
 }
+
+function setTestPath(t: TestContext, folder: string, keepSystemPath = false) {
+  const old = process.env.PATH;
+  process.env.PATH = keepSystemPath && old ? folder + path.delimiter + old : folder;
+  t.after(() => {
+    if (old === undefined) delete process.env.PATH;
+    else process.env.PATH = old;
+  });
+}
+
+const binary = (name: string) => process.platform === 'win32'
+  ? name + (process.env.PATHEXT?.split(';').find(ext => ext.toLowerCase() === '.exe') ?? '.EXE') : name;
+
+test('development and team pickers share detected CLIs and only development offers a shell', async t => {
+  const { folder, snapshot, create } = await fixture(t);
+  setTestPath(t, folder);
+  const shell = process.platform === 'win32' ? 'cmd.exe' : 'sh';
+  await writeFile(path.join(folder, shell), '', { mode: 0o755 });
+  assert.deepEqual((await snapshot()).agents.map(agent => agent.name), ['codex', 'manual']);
+  await assert.rejects(create({ jobs: [{ agent: 'kimi' }], mode: 'batch', allowKimiAuto: true }), /Agent 不可用/);
+  for (const name of ['kimi', 'claude', 'gemini']) {
+    await writeFile(path.join(folder, binary(name)), '', { mode: 0o755 });
+  }
+  const { manual, ...agents } = agentCommands();
+  assert.deepEqual(manual, [path.join(folder, shell)]);
+  assert.deepEqual(agents, teamCommands());
+  assert.deepEqual((await snapshot()).agents.map(agent => agent.name), ['codex', 'kimi', 'claude', 'gemini', 'manual']);
+});
+
+test('Windows npm wrappers resolve known native and JS entries without launching a batch file', async t => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'cmux-npm-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  for (const name of ['kimi', 'claude', 'gemini']) {
+    await writeFile(path.join(folder, name + '.CMD'), '', { mode: 0o755 });
+  }
+  async function install(entry: string) {
+    const file = path.join(folder, 'node_modules', entry);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, '', { mode: 0o755 });
+    return file;
+  }
+  t.mock.property(process, 'env', { ...process.env, PATH: folder, PATHEXT: '.EXE;.CMD' });
+  t.mock.property(process, 'platform', 'win32');
+  assert.equal(teamCommands().kimi, undefined);
+  const kimi = await install('@moonshot-ai/kimi-code/dist/main.mjs');
+  const claude = await install('@anthropic-ai/claude-code/cli.js');
+  const gemini = await install('@google/gemini-cli/dist/index.js');
+  assert.deepEqual(teamCommands().kimi, [process.execPath, kimi]);
+  assert.deepEqual(teamCommands().claude, [process.execPath, claude]);
+  assert.deepEqual(teamCommands().gemini, [process.execPath, gemini]);
+  const native = await install('@anthropic-ai/claude-code/bin/claude.exe');
+  const bundle = await install('@google/gemini-cli/bundle/gemini.js');
+  assert.deepEqual(teamCommands().claude, [native]);
+  assert.deepEqual(teamCommands().gemini, [process.execPath, bundle]);
+});
+
+test('Kimi requires one-shot mode and fresh consent for creation, restart and feedback', async t => {
+  const { folder, create, call, repo, argv, prompt, service, browser, list } = await fixture(t);
+  const kimi = path.join(folder, binary('kimi'));
+  await writeFile(kimi, '', { mode: 0o755 });
+  setTestPath(t, folder, true);
+  const jobs = [{ agent: 'codex' }, { agent: 'kimi' }];
+  const consent = { allowKimiAuto: true };
+  await assert.rejects(create({ jobs, ...consent }), /单次执行/);
+  await assert.rejects(create({ jobs, mode: 'batch', allowKimiAuto: 'true' }), { status: 403 });
+  assert.equal(git(repo, 'worktree', 'list').split('\n').length, 1);
+
+  const [task] = (await create({ jobs: [{ agent: 'kimi' }], mode: 'batch', ...consent })).tasks;
+  const args = argv[task.terminal_id!];
+  assert.deepEqual(args, [kimi, '-p', '开发任务（服务端口 PORT=' + task.port + '）\n' + prompt]);
+  assert.ok(!(await readFile(path.join(folder, 'tasks.json'), 'utf8')).includes('allowKimiAuto'));
+  await call(task.id, 'stop');
+  await assert.rejects(call(task.id, 'start'), { status: 403 });
+  await call(task.id, 'start', consent);
+  await call(task.id, 'stop');
+  const feedback = { restart: true, text: '检查 "输出" & 复测' };
+  await assert.rejects(call(task.id, 'review', feedback), { status: 403 });
+  await call(task.id, 'review', { ...feedback, ...consent });
+  assert.deepEqual(argv[task.terminal_id!], [kimi, '-p', args[2] + '\n请结合当前工作树按审阅意见修改：\n' + feedback.text]);
+
+  await rm(kimi);
+  process.env.PATH = folder;
+  const restored = new Tasks(service, browser);
+  t.after(() => restored.shutdown());
+  const [previous] = await list(restored);
+  assert.equal(previous.agent, 'kimi');
+  assert.equal(previous.state, 'paused');
+});
 
 test('task validation happens before worktree creation and command tokens stay separate', async t => {
   const { create, repo } = await fixture(t);

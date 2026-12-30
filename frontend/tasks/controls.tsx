@@ -1,4 +1,4 @@
-import { useSyncExternalStore, type ReactNode } from 'react';
+import { createElement, useLayoutEffect, useRef, useSyncExternalStore, type ReactNode } from 'react';
 import {trapTab} from '../runtime/focus';
 import { t } from '../runtime/i18n.ts';
 export {trapTab};
@@ -14,6 +14,23 @@ function onLanguageChange(render: () => void) {
 // Subscribe without remounting the panel or dropping unsaved form state.
 export function useLanguage() {
   return useSyncExternalStore(onLanguageChange, () => document.documentElement.lang);
+}
+
+export function Icon({ name }: { name: string }) {
+  return <svg className="icon" aria-hidden="true"><use href={`#i-${name}`} /></svg>;
+}
+
+// The native picker copies the selected option here so long names can be ellipsized.
+export function SelectCaption() {
+  const caption = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    // Chromium refreshes the copy on selection changes, but not on label or locale changes.
+    const node = caption.current;
+    const label = node?.closest('select')?.selectedOptions[0]?.label;
+    if (node && label !== undefined && node.textContent !== label) node.textContent = label;
+  });
+  if (!CSS.supports('appearance: base-select')) return null;
+  return <button type="button" tabIndex={-1}>{createElement('selectedcontent', { ref: caption })}</button>;
 }
 
 interface ButtonProps {

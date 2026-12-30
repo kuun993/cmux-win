@@ -1,6 +1,7 @@
 import {NativeLayer} from './native-renderer.ts';
 import {TranscriptRepaint} from './repaint.ts';
 import {CodexColors} from './codex-colors.ts';
+import {CodexHistory} from './codex-history.ts';
 import {UnicodeGraphemesAddon} from '@xterm/addon-unicode-graphemes';
 import {parseInit, type Layout, type TerminalInfo} from './protocol.ts';
 import {Channel} from './socket.ts';
@@ -90,6 +91,8 @@ export class TerminalView {
   private queuedBytes = 0;
   private alive = false;
   private native?: NativeLayer;
+  private thread?: string;
+  private history?: CodexHistory;
   private readonly repaint: TranscriptRepaint;
   private readonly bounds: ResizeObserver;
 
@@ -143,7 +146,7 @@ export class TerminalView {
     return this.fitAddon.proposeDimensions();
   }
 
-  constructor(tid: string, host: HTMLElement, theme: ITheme, onInit: (terminal: TerminalInfo) => void,
+  constructor(private tid: string, host: HTMLElement, theme: ITheme, onInit: (terminal: TerminalInfo) => void,
     onLink: (uri: string, labeled: boolean) => void, saved?: ReadingPosition) {
     this.el.className = 'term-view';
     host.appendChild(this.el);
@@ -190,15 +193,28 @@ export class TerminalView {
         event.stopPropagation();
       }
     }, true);
-    // In the normal buffer Shift+wheel starts local reading even when the
-    // program owns the mouse. Keep wheel gestures local until the live edge.
+    // Check the boundary before xterm processes the wheel. The gesture that
+    // reaches row zero should still let the user read that row.
+    this.term.element!.addEventListener('wheel', event => {
+      const {type, viewportY} = this.term.buffer.active;
+      if (!this.history && this.thread && this.alive && type === 'normal' && viewportY === 0 &&
+          event.deltaY < 0 && !event.ctrlKey && !event.altKey && !event.metaKey &&
+          !this.repaint.replacingHistory && this.el.ariaBusy !== 'true') {
+        event.preventDefault();
+        event.stopPropagation();
+        this.openHistory(true);
+      }
+    }, {capture:true, passive:false});
+    // Local reading wins for remote Codex in the normal buffer. Other TUIs
+    // that own the mouse retain their usual Shift+wheel shortcut.
     let fractionalLines = 0;
     this.term.attachCustomWheelEventHandler(event => {
       const {type, viewportY, baseY} = this.term.buffer.active;
+      if (this.history) return false;
       const tracksMouse = this.term.modes.mouseTrackingMode !== 'none';
-      const local = this.repaint.active
-        ? !tracksMouse || event.shiftKey || this.repaint.line != null
-        : tracksMouse && baseY && (event.shiftKey || viewportY < baseY);
+      const local = this.repaint.replacingHistory
+        ? !!this.thread || !tracksMouse || event.shiftKey || this.repaint.line != null
+        : tracksMouse && baseY && (!!this.thread || event.shiftKey || viewportY < baseY);
       if (type !== 'normal' || !local || !event.deltaY || event.ctrlKey || event.altKey || event.metaKey) {
         fractionalLines = 0;
         return true;
@@ -210,7 +226,7 @@ export class TerminalView {
       fractionalLines += event.deltaY * unit;
       const lines = Math.trunc(fractionalLines);
       fractionalLines -= lines;
-      if (lines && this.repaint.active) this.repaint.scroll(lines);
+      if (lines && this.repaint.replacingHistory) this.repaint.scroll(lines);
       else if (lines) this.term.scrollLines(lines);
       return false;
     });
@@ -320,6 +336,7 @@ export class TerminalView {
           if (prefix) this.enqueue({bytes:new TextEncoder().encode(prefix), reveal:replayEnd === undefined});
         }
         attached = true;
+        this.setThread(init);
         this.setAlive(init.alive);
         onInit(init);
       },
@@ -534,19 +551,42 @@ export class TerminalView {
     }
   }
 
-  focus() { this.term.focus(); }
+  setThread(meta: TerminalInfo) {
+    const thread = meta.kind === 'codex' && !meta.spec.thread_empty ? meta.spec.thread_id : undefined;
+    if (this.thread !== thread) this.closeHistory(false);
+    this.thread = thread;
+  }
+
+  openHistory(fromWheel = false) {
+    if (this.history) return this.history.focus();
+    if (!this.thread) return;
+    this.history = new CodexHistory(this.tid, this.thread, this.term, this.el,
+      () => this.closeHistory(true), fromWheel);
+  }
+
+  private closeHistory(focus: boolean) {
+    this.history?.dispose();
+    this.history = undefined;
+    if (focus) this.term.focus();
+  }
+
+  focus() {
+    if (this.history) this.history.focus();
+    else this.term.focus();
+  }
 
   readingPosition(): ReadingPosition {
     // Switching away again during reconstruction must not save a partial frame.
     if (this.restore) return this.restore;
     const {viewportY, baseY} = this.term.buffer.active;
     const {cols, rows} = this.liveGrid ?? this.term;
-    const line = this.repaint.active ? this.repaint.line ?? null
+    const line = this.repaint.replacingHistory ? this.repaint.line
       : this.el.ariaBusy !== 'true' && viewportY < baseY ? viewportY : null;
     return {fontSize: this.term.options.fontSize ?? defaultSize, cols, rows, line};
   }
 
   dispose() {
+    this.closeHistory(false);
     this.repaint.cancel();
     this.bounds.disconnect();
     this.cancelPendingFit();

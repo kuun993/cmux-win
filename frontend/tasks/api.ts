@@ -48,6 +48,13 @@ export type OpenOptions = { id?: string; create?: boolean; repo?: string; prompt
 export type Agent = { name: string; label: string; available: boolean };
 export type Job = { agent: string; prompt: string };
 
+type LaunchConsent = { allowKimiAuto?: boolean };
+
+export function kimiLaunchWarning() {
+  return t('Kimi Code 可自动运行命令和修改文件。需求和审阅意见会出现在进程参数中，请勿填写密钥。',
+    'Kimi Code can run commands and edit files automatically. Prompts and feedback appear in process arguments. Omit secrets.');
+}
+
 export interface NewTask {
   repo: string;
   prompt: string;
@@ -107,14 +114,15 @@ export const desktop = window as typeof window & {
 const post = <T>(path: string, body: object = {}) => api<T>('/api/tasks' + path, { method: 'POST', body });
 
 export const listTasks = (signal: AbortSignal) => api<Snapshot>('/api/tasks', { signal });
-export const createTasks = (body: NewTask) => post<Creation>('', body);
+export const createTasks = (body: NewTask & LaunchConsent) => post<Creation>('', body);
 export const getDiff = (id: string) => post<Diff>(`/${id}/diff`);
 export const getPRs = (id: string) => post<{ prs: PullRequest[] }>(`/${id}/pr`);
 export const refreshWorkspaces = () => refreshState();
 
 export type TaskCommand =
-  | ['start' | 'stop' | 'open']
-  | ['review', { text: string; restart: boolean }]
+  | ['stop' | 'open']
+  | ['start', LaunchConsent]
+  | ['review', { text: string; restart: boolean } & LaunchConsent]
   | ['state', { state: TaskState }]
   | ['verify', { start: boolean }]
   | ['finish', { confirm: string }];

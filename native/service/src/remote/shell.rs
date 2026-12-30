@@ -341,8 +341,9 @@ impl Remote {
                 } else {
                     cwd.trim()
                 };
+                let drive_path = matches!(cwd.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
                 ensure!(
-                    cwd.is_empty() || cwd.starts_with('/'),
+                    cwd.is_empty() || cwd.starts_with('/') || (kind == "codex" && drive_path),
                     "远端目录必须是绝对路径"
                 );
                 let (label, host) = if kind == "ssh" {

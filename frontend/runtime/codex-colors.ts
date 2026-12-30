@@ -3,13 +3,15 @@
 // Use the same indexed colors in xterm and WT so scrollback can be recolored
 // without clearing the screen or replaying output on a theme change.
 const pairs = [
-  // Body, attachment, background. Each row is one observed Codex palette.
+  // Body, attachment, turn background, optional distinct composer background.
   ['2;238;238;238', '2;121;180;249', '2;68;68;68'],
-  ['2;203;213;225', '2;99;168;248', '2;49;50;55'],
-  ['2;27;36;56', '2;28;100;200', '2;249;249;249'],
+  ['2;203;213;225', '2;99;168;248', '2;49;50;55', '2;39;41;46'],
+  ['2;27;36;56', '2;28;100;200', '2;249;249;249', '2;244;244;244'],
+  ['2;36;48;68', '2;28;100;200', '2;242;244;246', '2;237;239;241'],
   ['5;255', '5;147', '5;238'],
-  ['5;188', '5;75', '5;236'],
-  ['5;235', '5;26', '5;231'],
+  ['5;188', '5;75', '5;236', '5;235'],
+  ['5;235', '5;26', '5;231', '5;255'],
+  ['5;236', '5;26', '5;255'],
 ];
 
 interface Prefix {
@@ -28,19 +30,38 @@ function register(sequence: string, replacement: string) {
   prefix.replacement = encode.encode(replacement);
 }
 
-for (const [body, image, bg] of pairs) {
-  for (const fg of [body, image]) {
+for (const [body, image, ...backgrounds] of pairs) {
+  for (const bg of backgrounds) for (const fg of [body, image]) {
     const color = fg === body ? '39;40m' : '34;40m';
-    const attrs = '38;' + fg + ';48;' + bg + 'm';
-    register('\x1b[' + attrs, '\x1b[' + color);
-    register('\x1b[0;' + attrs, '\x1b[0;' + color);
-    // ConPTY can emit the foreground and background separately.
-    register('\x1b[38;' + fg + 'm\x1b[48;' + bg + 'm', '\x1b[' + color);
-    register('\x1b[48;' + bg + 'm\x1b[38;' + fg + 'm', '\x1b[' + color);
+    const front = '38;' + fg, back = '48;' + bg;
+    // ConPTY can split or reorder the two colors and prefix a reset.
+    for (const start of ['\x1b[', '\x1b[0;']) {
+      for (const join of [';', 'm\x1b[']) {
+        register(start + front + join + back + 'm', start + color);
+        register(start + back + join + front + 'm', start + color);
+      }
+    }
     // Keep the existing chevron and its two cells. Only change the dim
     // styling around it, so selecting or copying still yields the same text.
-    if (fg === body) register('\x1b[1m\x1b[2m\x1b[' + attrs + '› \x1b[22m', '\x1b[34;40m› \x1b[39m');
+    if (fg === body) register('\x1b[1m\x1b[2m\x1b[' + front + ';' + back + 'm› \x1b[22m', '\x1b[34;40m› \x1b[39m');
   }
+}
+
+// Codex CLI emits explicit RGB or 256-color foregrounds after querying OSC
+// 10/11. Match only its known default-background forms. Leave standalone SGR,
+// custom backgrounds, OSC 8 links and ordinary ANSI errors intact.
+const accents = [
+  ['34', '2;137;180;250', '5;111', '2;30;102;245', '5;27'], // Markdown links
+  ['34', '2;99;168;248', '5;75', '2;28;100;200', '5;26'],  // Codex prompt
+  ['33', '2;246;226;183', '5;223', '2;154;104;34', '5;94', '2;160;108;36'], // model
+  ['32', '2;171;223;167', '5;151', '2;60;130;45', '5;22', '2;62;134;47', '5;28'], // path
+  ['35', '2;203;166;247', '5;183', '2;136;57;239', '2;235;160;172'],
+  ['36', '2;116;199;236', '2;90;107;201'],
+  ['31', '2;243;139;168', '5;211', '2;210;15;57', '5;124'],
+  ['90', '2;125;132;142', '5;244', '2;108;115;127', '5;242', '2;113;118;130', '5;243'], // hints
+];
+for (const [index, ...colors] of accents) {
+  for (const fg of colors) register('\x1b[38;' + fg + ';49m', '\x1b[' + index + ';49m');
 }
 
 export class CodexColors {

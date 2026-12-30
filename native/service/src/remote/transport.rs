@@ -182,12 +182,8 @@ async fn listen(listener: TcpListener, p: Profile, port: u16) {
 }
 
 impl Remote {
-    async fn forward(&self, id: &Value, port: u16) -> Result<u16, ApiError> {
-        let p = self.state.lock().unwrap().profile(id).map_err(bad)?.clone();
-        if p.ssh_target.is_empty() && p.files_host.is_empty() {
-            return Err(bad("请配置 SSH 或文件服务后再预览"));
-        }
-        let key = (p.id.clone(), port);
+    async fn forward(&self, p: Profile, port: u16) -> Result<u16, ApiError> {
+        let key = (p.id.clone(), port, None);
         if let Some(entry) = self.state.lock().unwrap().forwards.get(&key)
             && !entry.task.is_finished()
         {
@@ -216,9 +212,34 @@ impl Remote {
     }
 }
 
-pub(super) async fn port_forward(State(remote): State<Remote>, Json(body): Json<Value>) -> Reply {
+pub(super) async fn port_forward(
+    State(remote): State<Remote>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Reply {
     let port = port(&body["port"]).map_err(bad)?;
-    let local = remote.forward(&body["profile_id"], port).await?;
+    let p = remote
+        .state
+        .lock()
+        .unwrap()
+        .profile(&body["profile_id"])
+        .map_err(bad)?
+        .clone();
+    if p.files_host.is_empty() && p.ssh_target.is_empty() {
+        // api::local validates the origin when present. CLI calls cannot
+        // interactively authorize starting a process on the Codex server.
+        if !headers.contains_key("origin") || p.remote_host.is_empty() || body["profile_id"] != p.id
+        {
+            return Err(bad(
+                "请在内置浏览器中确认 Codex 预览，或配置 SSH 或文件服务",
+            ));
+        }
+        return codex_preview::open(&remote, p, port, &body).await;
+    }
+    if body.get("codex").is_some() {
+        return Err(bad("服务器已变更，请重新打开预览"));
+    }
+    let local = remote.forward(p, port).await?;
     Ok(Json(
         json!({"port":port,"local_port":local,"url":format!("http://127.0.0.1:{local}/")}),
     ))

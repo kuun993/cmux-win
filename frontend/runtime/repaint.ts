@@ -23,8 +23,7 @@ function holdRows(term: Terminal) {
 export class TranscriptRepaint {
   private frame?: {
     release: () => void;
-    line: number | null;
-    base: number;
+    reading?: {line: number | null; base: number};
     synchronized: boolean;
     deadline: number;
   };
@@ -38,8 +37,14 @@ export class TranscriptRepaint {
     // Observe complete parser sequences, including those split across packets.
     // Returning false leaves erasure, cursor movement and mode changes to xterm.
     term.parser.registerCsiHandler({final:'J'}, ([mode]) => {
-      if ((mode === 2 || mode === 3) && enabled()) this.begin(mode === 3);
+      if ((mode === 2 || mode === 3) && enabled()) this.begin(mode === 3 ? 'history' : 'screen');
       return false;
+    });
+    // Kimi's incremental replies erase individual lines and scroll without
+    // clearing the screen. Guard only if parsing yields mid-update.
+    // A complete update in one pass can use xterm's normal paint path.
+    term.onWriteParsed(() => {
+      if (!this.frame && term.modes.synchronizedOutputMode && enabled()) this.begin('incremental');
     });
     term.parser.registerCsiHandler({prefix:'?', final:'l'}, params => {
       if (params.includes(2026)) this.finish();
@@ -48,28 +53,33 @@ export class TranscriptRepaint {
     // A keystroke returns to the prompt even if the buffer is temporarily
     // too short for xterm's normal scroll-on-input behavior to take effect.
     term.onKey(() => {
-      if (this.frame && term.options.scrollOnUserInput) this.frame.line = null;
+      if (this.frame?.reading && term.options.scrollOnUserInput) this.frame.reading.line = null;
     });
     term.buffer.onBufferChange(() => this.cancel());
   }
 
   get active() { return !!this.frame; }
-  get line() { return this.frame?.line; }
+  get replacingHistory() { return !!this.frame?.reading; }
+  get line() { return this.frame?.reading?.line ?? null; }
 
-  private begin(history: boolean) {
+  private begin(kind: 'incremental' | 'screen' | 'history') {
     const {type, baseY, viewportY} = this.term.buffer.active;
     if (type !== 'normal') return;
     if (!this.frame) {
       const synchronized = this.term.modes.synchronizedOutputMode;
       // Plain screen clears are common in progress displays. Only coalesce
       // unmarked writes when the application actually purges scrollback.
-      if (!synchronized && !(history && baseY)) return;
+      if (!synchronized && !(kind === 'history' && baseY)) return;
       const release = holdRows(this.term);
       if (!release) return;
       this.frame = {
-        release, line: viewportY < baseY ? viewportY : null, base: baseY,
-        synchronized, deadline: performance.now() + 4000,
+        release, synchronized, deadline: performance.now() + 4000,
       };
+    }
+    // Appends leave history intact. Let xterm track wheel input and trimmed
+    // lines until a screen clear actually starts replacing the transcript.
+    if (kind !== 'incremental') {
+      this.frame.reading ??= {line: viewportY < baseY ? viewportY : null, base: baseY};
     }
     this.progress();
   }
@@ -87,7 +97,7 @@ export class TranscriptRepaint {
 
   // Wheel input is relative to what the user sees, not a half-written buffer.
   scroll(lines: number) {
-    const f = this.frame;
+    const f = this.frame?.reading;
     if (!f) return;
     const next = Math.max(0, (f.line ?? f.base) + lines);
     f.line = next >= f.base ? null : next;
@@ -97,11 +107,13 @@ export class TranscriptRepaint {
     const f = this.frame;
     if (!f) return;
     this.cancel();
-    const {baseY} = this.term.buffer.active;
-    const line = Math.min(f.line ?? baseY, baseY);
-    this.term.scrollToLine(line);
-    // xterm's scrollbar height can lag a purge by one scroll event.
-    if (this.term.buffer.active.viewportY !== line) this.term.scrollToLine(line);
+    if (f.reading) {
+      const {baseY} = this.term.buffer.active;
+      const line = Math.min(f.reading.line ?? baseY, baseY);
+      this.term.scrollToLine(line);
+      // xterm's scrollbar height can lag a purge by one scroll event.
+      if (this.term.buffer.active.viewportY !== line) this.term.scrollToLine(line);
+    }
     this.term.refresh(0, this.term.rows - 1);
     this.finished();
   }

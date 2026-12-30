@@ -2,12 +2,14 @@ import { BrowserSessions } from './browser.ts';
 import { HttpError, isObject, message } from './common.ts';
 import { Files } from './files.ts';
 import { Tasks } from './tasks.ts';
+import { Team } from './team.ts';
 import type { Reply, RequestData, Service } from './types.ts';
 
 interface Session {
   browser: BrowserSessions;
   files: Files;
   tasks?: Tasks;
+  team?: Team;
 }
 
 const sessions = new Map<Service, Session>();
@@ -22,8 +24,9 @@ function session(service: Service) {
 }
 
 export async function shutdown(): Promise<void> {
-  const pending = [...sessions.values()].map(async ({ browser, tasks }) => {
+  const pending = [...sessions.values()].map(async ({ browser, tasks, team }) => {
     tasks?.shutdown();
+    team?.shutdown();
     await browser.shutdown();
   });
   sessions.clear();
@@ -43,6 +46,15 @@ export async function handle(input: RequestData, service: Service): Promise<Repl
   const responseHeaders: Record<string, string> = { 'cache-control': 'no-store' };
   const file = /^\/api\/files\/([^/]+)$/.exec(path);
   try {
+    if (path === '/api/team') {
+      if (method !== 'POST' || !sameOrigin(headers, service.port) || headers['x-cmux-team'] !== '1'
+          || headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+        throw new HttpError(403, '仅允许本机工作台访问协作');
+      }
+      const current = session(service);
+      current.team ??= new Team(service);
+      return {headers: responseHeaders, body: await current.team.handle(body)};
+    }
     const task = /^\/api\/tasks(?:\/([^/]+)\/([^/]+))?$/.exec(path);
     if (task) {
       const current = session(service);

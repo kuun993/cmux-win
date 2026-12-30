@@ -26,6 +26,60 @@ struct Request {
 #[derive(Default)]
 pub struct Worker(Mutex<Option<mpsc::Sender<Request>>>);
 
+// Read the session identifiers already recorded by the Codex proxy or agent
+// hooks. Never infer a session from a tab title, screen text or shell command.
+fn team_sessions(book: &crate::book::Book) -> Value {
+    let mut rows = Vec::new();
+    for t in book.terms.values() {
+        let mut saved = json!({});
+        let (agent, session, directory) = match s(&t.spec, "kind") {
+            "codex" => (
+                "remote",
+                if t.spec["thread_empty"] == true {
+                    ""
+                } else {
+                    s(&t.spec, "thread_id")
+                },
+                s(&t.spec, "remote_cwd"),
+            ),
+            "shell" | "custom" if t.spec["shell_profile"] != "wsl" => {
+                t.save_recovery(&mut saved);
+                let r = &saved["recovery"];
+                let agent = match s(r, "program") {
+                    "kimi" | "kimi-code" => "kimi",
+                    "codex" | "codex-cli" => "codex",
+                    "claude" | "claude-code" => "claude",
+                    "gemini" | "gemini-cli" => "gemini",
+                    _ => continue,
+                };
+                (agent, s(r, "session_id"), s(r, "cwd"))
+            }
+            _ => continue,
+        };
+        let meta = t.meta();
+        let title = [&t.tab_name, s(&meta, "cli_title"), s(&meta, "title")]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or("");
+        let workspace = book
+            .ws
+            .iter()
+            .find(|ws| ws["id"] == t.wid)
+            .map(|ws| s(ws, "name"));
+        let session = terminal::valid_session(agent, session).then_some(session);
+        let busy = matches!(
+            t.state.as_str(),
+            "working" | "blocked" | "restoring" | "reconnecting"
+        );
+        rows.push(json!({
+            "terminal":t.tid,"workspace":workspace,"title":title,"directory":directory,
+            "agent":agent,"session":session,"busy":busy,"profile":t.spec["profile_id"],
+            "binding":t.spec["binding"]
+        }));
+    }
+    Value::Array(rows)
+}
+
 async fn callback(app: &App, op: &str, body: &Value) -> Result<Value> {
     match op {
         "input" => {
@@ -39,6 +93,8 @@ async fn callback(app: &App, op: &str, body: &Value) -> Result<Value> {
             Ok(json!({}))
         }
         "profiles" => Ok(app.remote.profiles()),
+        "team-profiles" => Ok(app.remote.team_profiles()),
+        "team-sessions" => Ok(team_sessions(&*app.book.lock().await)),
         "state" => Ok(app.book.lock().await.snapshot()),
         "notify" => {
             let mut book = app.book.lock().await;
@@ -55,6 +111,30 @@ async fn callback(app: &App, op: &str, body: &Value) -> Result<Value> {
     }
 }
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+
+// Dedicated batch sessions use the same local proxy as terminal tabs. A
+// crashed worker cannot leave registrations behind or lock profile editing.
+fn team_route(app: &App, leases: &mut Vec<String>, body: &Value) -> Result<Value> {
+    if let Some(key) = body["release"].as_str() {
+        if let Some(index) = leases.iter().position(|id| id == key) {
+            app.remote.unregister(&leases.swap_remove(index));
+        }
+        return Ok(json!({}));
+    }
+    ensure!(leases.len() < 8, "协作会话数已达上限");
+    let spec = app.remote.spec(&json!({
+        "kind":"codex","profile_id":body["profile_id"],"remote_cwd":body["cwd"]
+    }))?;
+    ensure!(
+        spec["binding"] == body["binding"],
+        "远程服务器已变化，请重新选择"
+    );
+    let lease = id("team:");
+    let (_, secret) = app.remote.register(&lease, &spec)?;
+    leases.push(lease.clone());
+    Ok(json!({"lease":lease,"port":app.remote.proxy_port(),"route":secret}))
+}
+
 fn spawn(app: &App) -> Result<mpsc::Sender<Request>> {
     let p = &app.paths;
     let mut exe = p.root.join("node.exe");
@@ -116,6 +196,7 @@ fn spawn(app: &App) -> Result<mpsc::Sender<Request>> {
                 }
             }
         };
+        let mut leases = Vec::new();
         let reader = async {
             while let Ok(Some(line)) = lines.next_line().await {
                 let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
@@ -131,6 +212,14 @@ fn spawn(app: &App) -> Result<mpsc::Sender<Request>> {
                     };
                     let tx = answers.clone();
                     let body = v["body"].take();
+                    if s(&v, "method") == "team-route" {
+                        let reply = match team_route(&app, &mut leases, &body) {
+                            Ok(data) => json!({"call":call,"body":data}),
+                            Err(e) => json!({"call":call,"error":e.to_string()}),
+                        };
+                        let _ = tx.send(reply).await;
+                        continue;
+                    }
                     tokio::spawn(async move {
                         let result = match callback(&app, s(&v, "method"), &body).await {
                             Ok(body) => json!({"call":call,"body":body}),
@@ -145,6 +234,11 @@ fn spawn(app: &App) -> Result<mpsc::Sender<Request>> {
             _ = writer => {},
             _ = reader => {},
             _ = child.wait() => {}
+        }
+        if let Some(app) = Weak::upgrade(&weak) {
+            for lease in leases {
+                app.remote.unregister(&lease);
+            }
         }
         drop(rx);
         pending.lock().unwrap().clear();
@@ -219,5 +313,63 @@ impl Worker {
             }
         }
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod team_tests {
+    use super::*;
+    #[test]
+    fn session_list_uses_bound_threads_and_hook_ids_without_command_text() {
+        let mut book = book::Book::default();
+        let id = "79712469-a6e7-4869-813c-f74d288228ef";
+        let mut remote = terminal::Term::new(
+            "w",
+            json!({"kind":"codex","profile_id":"peer",
+            "binding":["app",443,"app",true],"thread_id":id,"remote_cwd":"/project"}),
+            4096,
+        );
+        remote.state = "working".into();
+        remote.tab_name = "Design".into();
+        let mut local = terminal::Term::new(
+            "w",
+            json!({"kind":"custom","command":"do-not-export"}),
+            4096,
+        );
+        local.load_recovery(&json!({"program":"kimi-code","session_id":format!("session_{id}")}));
+        let mut shell = terminal::Term::new("w", json!({"kind":"shell"}), 4096);
+        shell.load_recovery(&json!({"program":"codex","session_id":"untrusted"}));
+        let ssh = terminal::Term::new("w", json!({"kind":"ssh","thread_id":id}), 4096);
+        book.ws.push(json!({"id":"w","name":"Example"}));
+        for term in [local, remote, shell, ssh] {
+            book.terms.insert(term.tid.clone(), term);
+        }
+        for program in ["claude-code", "gemini-cli"] {
+            let mut term = terminal::Term::new("w", json!({"kind":"shell"}), 4096);
+            term.load_recovery(&json!({"program":program,"session_id":id}));
+            book.terms.insert(term.tid.clone(), term);
+        }
+        let sessions = team_sessions(&book);
+        assert_eq!(sessions.as_array().unwrap().len(), 5);
+        assert!(!sessions.to_string().contains("do-not-export"));
+        let find = |agent: &str| {
+            sessions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["agent"] == agent)
+                .unwrap()
+        };
+        assert_eq!(find("kimi")["session"], format!("session_{id}"));
+        assert!(find("codex")["session"].is_null());
+        assert_eq!(find("claude")["session"], id);
+        assert_eq!(find("gemini")["session"], id);
+        let peer = find("remote");
+        assert_eq!(peer["workspace"], "Example");
+        assert_eq!(peer["title"], "Design");
+        assert_eq!(peer["session"], id);
+        assert_eq!(peer["profile"], "peer");
+        assert_eq!(peer["busy"], true);
+        assert_eq!(peer["directory"], "/project");
     }
 }

@@ -281,7 +281,7 @@ export class NativeLayer {
     const ratio = devicePixelRatio;
     if (!el.isConnected || document.hidden || r.width < 48 || r.height < 32 ||
         r.left < 0 || r.top < 0 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1 ||
-        document.querySelector(overlays) ||
+        document.querySelector(overlays) || el.querySelector('.codex-history') ||
         // Older desktop hosts cannot expose just the WebView's IME text.
         (!this.grid?.preeditClip && this.composition.classList.contains('active')) ||
         (this.grid && (!this.grid.selectionOverlay || this.overlayFailed) && term.hasSelection()) ||
