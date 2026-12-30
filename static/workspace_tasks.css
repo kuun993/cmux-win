@@ -475,7 +475,7 @@
 }
 .task-entry button:hover, .task-empty:hover { background: var(--panel-2); }
 .task-entry .task-link[aria-current] { background: var(--accent-soft); border-color: var(--border-3); }
-.task-caption { display: grid; gap: 4px; min-width: 0; }
+.task-caption { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; }
 .task-caption strong, .task-caption small span, .task-context :is(small,strong) {
   white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
 }
@@ -526,7 +526,7 @@
 .session-status [data-phase=cancelled] { color: var(--muted); }
 .session-status span + span { padding-left: 12px; border-left: 1px solid var(--border-2); }
 .task-content {
-  --inset: max(clamp(16px, 4cqi, 56px), (100% - 1040px) / 2);
+  --inset: clamp(14px, 1.6cqi, 28px);
   flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column;
 }
 .task-transcript, .task-session-foot { padding-inline: var(--inset); }

@@ -3711,14 +3711,14 @@ test('long instructions leave the live assignment in view and preserve the full 
       {id:'W1',role:'收集',state:'running',target:local,task:'读取本机的**核查清单**',result:''},
       {id:'W2',role:'复审',state:'idle',target:remote,task:'',result:''},
     ]};
-  const entries=[{id:run.id,title:goal.split('\n')[0],kind:'team',state:run.phase,agent:'Server'}];
+  const entries=[{id:run.id,title:goal.split('\n')[0],kind:'team',state:run.phase,agent:'Build server with a long display name · Codex'}];
   let reads=0;
   await page.route('**/api/team',route=>{
     const list=route.request().postDataJSON().op==='list';
     if (!list) reads++;
     return route.fulfill({json:list?{entries}:{run}});
   });
-  await page.setViewportSize({width:1640,height:810});
+  await page.setViewportSize({width:2560,height:1384});
   await page.reload();
   await page.locator('.task-link').filter({hasText:'订单域核查'}).click();
   await page.locator('.focus-assignment strong').filter({hasText:'核查清单'}).waitFor();
@@ -3728,6 +3728,12 @@ test('long instructions leave the live assignment in view and preserve the full 
   assert.equal(await page.locator('.member-list .member-info').count(),2);
   assert.equal(await page.innerText('.awaiting'),'等待 W1 回报');
   assert.doesNotMatch(await page.innerText('.brief-preview'),/##|核对记录/);
+  const sidebar=await page.locator('#task-sessions').evaluate(el=>el.scrollWidth-el.clientWidth);
+  assert.equal(sidebar,0);
+  for(const selector of ['.task-transcript','.task-session-foot']) {
+    const inset=await page.locator(selector).evaluate(el=>parseFloat(getComputedStyle(el).paddingLeft));
+    assert.ok(inset>0 && inset<=32,selector+' inset: '+inset);
+  }
   const toggle=page.locator('.brief-toggle');
   assert.equal(await toggle.getAttribute('aria-expanded'),'false');
   await toggle.click();
