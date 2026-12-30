@@ -1173,6 +1173,15 @@ test('sidebar divider resizes the terminal, remembers the preferred width and re
   assert.equal(await width(), 245);
   await page.setViewportSize({width:1050, height:730});
   assert.equal(await width(), initial + 100);
+  // Simulate the narrow bounds still cached when CSS has already widened the
+  // sidebar. Updating the style alone does not dispatch a window resize.
+  await page.waitForFunction(() => document.querySelector('#sidebar-divider')?.getAttribute('aria-valuemax') === '500');
+  await page.locator('#sidebar').evaluate(sidebar => {
+    sidebar.style.maxWidth = '245px';
+    window.dispatchEvent(new Event('resize'));
+    sidebar.style.removeProperty('max-width');
+  });
+  assert.equal(await divider.getAttribute('aria-valuemax'), '245');
   await divider.press('ArrowRight');
   assert.equal(await width(), initial + 116);
   await divider.press('End');

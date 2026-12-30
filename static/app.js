@@ -3082,6 +3082,7 @@ function initSidebarDivider() {
   divider.addEventListener('pointerdown', event => {
     if (event.button !== 0 || !event.isPrimary || drag) return;
     event.preventDefault();
+    syncBounds();
     divider.setPointerCapture(event.pointerId);
     drag = {id: event.pointerId, offset: event.clientX - sidebar.offsetWidth, previous: sidebar.style.width};
     divider.classList.add('dragging');
@@ -3103,6 +3104,8 @@ function initSidebarDivider() {
   });
   divider.addEventListener('keydown', event => {
     if (event.key === 'Enter') return reset();
+    // CSS may have changed before the next window resize event.
+    syncBounds();
     const widths = {ArrowLeft: sidebar.offsetWidth - 16, ArrowRight: sidebar.offsetWidth + 16, Home: min, End: max};
     if (!Object.hasOwn(widths, event.key)) return;
     event.preventDefault();
