@@ -156,7 +156,10 @@ async fn handle(
     };
     let parts = suffix.split('/').collect::<Vec<_>>();
     let method = method.as_str();
-    if matches!(parts.first(), Some(&"browser" | &"tasks" | &"files")) {
+    if matches!(
+        parts.first(),
+        Some(&"browser" | &"tasks" | &"files" | &"team")
+    ) {
         return app
             .worker
             .dispatch(app, method, path, &headers, bytes)
@@ -208,6 +211,9 @@ async fn handle(
                 "reconnecting": terms.filter(|t| t.state == "reconnecting").count(),
                 "memory": memory()
             })
+        }
+        ("POST", ["terminals", tid, "codex-history"]) => {
+            app.remote.codex_history(tid, &body).await?
         }
         ("GET", ["terminals", tid, "output"]) => {
             let mut tail = 65536;
@@ -474,22 +480,28 @@ async fn reconnect(app: App, tid: String, generation: u64, delay: u64) {
         app.emit(json!({"type":"terminal","terminal":term.meta()}));
     }
 }
-fn update_activity(app: &App, term: &mut terminal::Term) {
-    if let Some(activity) = app.remote.take_activity(&term.tid)
-        && term.observe_codex(activity)
-    {
+fn update_activity(app: &App, term: &mut terminal::Term, session_changed: bool) {
+    let changed = app
+        .remote
+        .take_activity(&term.tid)
+        .is_some_and(|activity| term.observe_codex(activity));
+    // A new thread may have exactly the same activity as its predecessor.
+    if changed || session_changed {
         app.emit(json!({"type":"terminal","terminal":term.meta()}));
     }
 }
 async fn remote_event(app: &App, event: Value) {
     match s(&event, "type") {
         "session" | "activity" => {
+            if s(&event, "tid").starts_with("team:") {
+                return;
+            }
             let mut book = app.book.lock().await;
             if event["type"] == "session" {
                 book.save(app);
             }
             if let Some(term) = book.terms.get_mut(s(&event, "tid")) {
-                update_activity(app, term);
+                update_activity(app, term, event["type"] == "session");
             }
         }
         _ => app.emit(event),
@@ -537,7 +549,8 @@ async fn maintenance(
                     let mut book = app.book.lock().await;
                     book.save(&app);
                     for term in book.terms.values_mut() {
-                        update_activity(&app, term);
+                        let codex = term.spec["kind"] == "codex";
+                        update_activity(&app, term, codex);
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => return,

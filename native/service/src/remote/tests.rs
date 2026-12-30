@@ -94,6 +94,30 @@ fn reject_unsafe_or_inconsistent_profiles() {
 }
 
 #[test]
+fn remote_codex_accepts_windows_drive_paths_but_ssh_stays_posix() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), 8123);
+    for cwd in [r"D:\Work Trees\app", "c:/projects/app"] {
+        let spec = remote
+            .spec(&json!({"kind":"codex","profile_id":"api","remote_cwd":cwd}))
+            .unwrap();
+        assert_eq!(spec["remote_cwd"], cwd);
+        assert!(
+            remote
+                .spec(&json!({"kind":"ssh","remote_cwd":cwd}))
+                .is_err()
+        );
+    }
+    for cwd in ["D:relative", "1:/app", "app", "C:/path\nnext"] {
+        assert!(
+            remote
+                .spec(&json!({"kind":"codex","profile_id":"api","remote_cwd":cwd}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn binding_session_lifetime_and_persistent_selection() {
     let root = tempfile::tempdir().unwrap();
     let remote = fixture(root.path(), 8123);
@@ -640,4 +664,242 @@ fn jupyter_http_is_opt_in_per_server_and_survives_reload() {
                 .is_none()
         );
     }
+}
+
+#[tokio::test]
+async fn history_is_read_only_scoped_to_the_selected_thread_and_omits_tool_data() {
+    const ID: &str = "019c7714-3b77-74d1-9866-e1f484aae2ab";
+    async fn receive(sock: &mut axum::extract::ws::WebSocket) -> Value {
+        let text = sock.recv().await.unwrap().unwrap().into_text().unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+    let upstream = Router::new().route("/", get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+        assert_eq!(headers[header::HOST], "app.test");
+        assert_eq!(headers[header::AUTHORIZATION], "Bearer test-only");
+        ws.on_upgrade(|mut sock| async move {
+            assert_eq!(receive(&mut sock).await["method"], "initialize");
+            sock.send(Message::Text(json!({"id":1,"result":{}}).to_string().into())).await.unwrap();
+            assert_eq!(receive(&mut sock).await["method"], "initialized");
+            let request = receive(&mut sock).await;
+            assert_eq!(request["method"], "thread/turns/list");
+            assert_eq!(request["params"]["threadId"], ID);
+            if request["params"]["cursor"].is_null() {
+                sock.send(Message::Text(json!({"id":2,"error":{"code":-32601}}).to_string().into())).await.unwrap();
+                let legacy = receive(&mut sock).await;
+                assert_eq!(legacy["method"],"thread/read");
+                assert_eq!(legacy["params"],json!({"threadId":ID,"includeTurns":true}));
+                let reply = json!({"id":3,"result":{"thread":{"id":ID,"turns":[
+                    {"items":[{"type":"agentMessage","text":"first"}]},
+                    {"items":[{"type":"agentMessage","text":"last"}]}
+                ]}}});
+                sock.send(Message::Text(reply.to_string().into())).await.unwrap();
+                return;
+            }
+            assert_eq!(request["params"]["cursor"], "before");
+            assert_eq!(request["params"]["sortDirection"], "desc");
+            let reply = json!({"id":2,"result":{"nextCursor":"older","data":[
+                {"items":[{"type":"agentMessage","text":"第二轮"}]},
+                {"items":[
+                    {"type":"userMessage","content":[{"type":"text","text":"测试内容"},{"type":"image","url":"private-url"}]},
+                    {"type":"commandExecution","aggregatedOutput":"secret"},
+                    {"type":"reasoning","text":"hidden"},
+                    {"type":"agentMessage","text":"第一轮"}
+                ]}
+            ]}});
+            sock.send(Message::Text(reply.to_string().into())).await.unwrap();
+        })
+    }));
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), serve(upstream).await);
+    let spec = remote
+        .spec(&json!({"kind":"codex","profile_id":"api"}))
+        .unwrap();
+    remote.register("t", &spec).unwrap();
+    let request = json!({"thread_id":ID, "cursor":"before"});
+    assert!(remote.codex_history("t", &request).await.is_err());
+    remote
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut("t")
+        .unwrap()
+        .changes["thread_id"] = json!(ID);
+    assert!(
+        remote
+            .codex_history("t", &json!({"thread_id":Uuid::new_v4().to_string()}))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        remote.codex_history("t", &request).await.unwrap(),
+        json!({
+            "messages":[{"role":"user","text":"测试内容"},{"role":"assistant","text":"第一轮"},
+                        {"role":"assistant","text":"第二轮"}],
+            "cursor":"older"
+        })
+    );
+    assert!(
+        !remote
+            .session("t")
+            .unwrap()
+            .to_string()
+            .contains("测试内容")
+    );
+    let legacy = remote
+        .codex_history("t", &json!({"thread_id":ID}))
+        .await
+        .unwrap();
+    assert_eq!(legacy["messages"][0]["text"], "first");
+    assert_eq!(legacy["messages"][1]["text"], "last");
+    assert!(legacy["cursor"].is_null());
+    remote.revoke("t");
+    assert!(remote.codex_history("t", &request).await.is_err());
+}
+
+#[tokio::test]
+async fn codex_preview_requires_confirmation_for_the_exact_target_and_closes_its_stream() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let remote = fixture(root.path(), listener.local_addr().unwrap().port());
+    let mut cfg = remote.config();
+    cfg["profiles"][1]["files_host"] = json!("");
+    let _ = remote.save(&cfg, false).unwrap();
+    let base = format!(
+        "http://127.0.0.1:{}",
+        serve(remote.routes(SharedBook::default())).await
+    );
+    let endpoint = format!("{base}/api/port-forward");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = |body: Value| {
+        http.post(&endpoint)
+            .header(header::ORIGIN, &base)
+            .json(&body)
+    };
+    let mut body = json!({"profile_id":"api","port":8000});
+    assert_eq!(
+        http.post(&endpoint)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let first: Value = request(body.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["confirm_codex"][0], "api");
+    assert_eq!(first["confirm_codex"][2], 8000);
+    assert!(!first.to_string().contains("test-only"));
+    assert_eq!(remote.forward_count(), 0);
+    body["codex"] = json!({"confirm":first["confirm_codex"]});
+    body["port"] = json!(8001);
+    assert_eq!(
+        request(body.clone()).send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let upstream = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        async fn receive(ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>) -> Value {
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap()
+        }
+        assert_eq!(receive(&mut ws).await["method"], "initialize");
+        ws.send(Frame::text(r#"{"id":1,"result":{}}"#))
+            .await
+            .unwrap();
+        assert_eq!(receive(&mut ws).await["method"], "initialized");
+        let exec = receive(&mut ws).await;
+        assert_eq!(exec["method"], "command/exec");
+        let params = &exec["params"];
+        assert!(params.get("sandboxPolicy").is_none());
+        assert_eq!(params["command"][0], "node");
+        assert_eq!(params["command"][1], "-e");
+        assert_eq!(params["command"][3], "8000");
+        assert_eq!(params["command"].as_array().unwrap().len(), 4);
+        assert_eq!(params["tty"], false);
+        assert!(!exec.to_string().contains("test-only"));
+        let delta = |pid: &Value, stream: &str, data: &[u8]| {
+            Frame::text(json!({
+            "method":"command/exec/outputDelta","params":{
+                "processId":pid,"stream":stream,"deltaBase64":STANDARD.encode(data),"capReached":false
+            }
+        }).to_string())
+        };
+        let pid = &params["processId"];
+        ws.send(delta(&json!("other"), "stdout", b"ignore"))
+            .await
+            .unwrap();
+        ws.send(delta(pid, "stderr", b"CMUX_RE")).await.unwrap();
+        ws.send(delta(pid, "stderr", b"ADY\r\n")).await.unwrap();
+        let input = receive(&mut ws).await;
+        assert_eq!(input["method"], "command/exec/write");
+        assert_eq!(input["params"]["processId"], *pid);
+        let data = STANDARD
+            .decode(field(&input["params"], "deltaBase64"))
+            .unwrap();
+        assert_eq!(data, b"\xff\0hi");
+        ws.send(Frame::text(
+            json!({"id":input["id"],"result":{}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        ws.send(delta(pid, "stdout", &data)).await.unwrap();
+        assert!(!matches!(ws.next().await, Some(Ok(Frame::Text(_)))));
+    });
+
+    body["port"] = json!(8000);
+    let ready: Value = request(body.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let port = ready["local_port"].as_u64().unwrap() as u16;
+    assert_eq!(remote.forward_count(), 1);
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tcp.write_all(b"\xff\0hi").await.unwrap();
+    let mut output = [0; 4];
+    timeout(Duration::from_secs(3), tcp.read_exact(&mut output))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output, *b"\xff\0hi");
+    body["codex"] = json!({"lease":ready["lease"]});
+    let reused: Value = request(body.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reused, ready);
+    http.post(format!("{endpoint}/close"))
+        .json(&body["codex"])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    timeout(Duration::from_secs(3), upstream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote.forward_count(), 0);
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    let expired: Value = request(body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(expired, first);
 }

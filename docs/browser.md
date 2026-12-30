@@ -30,6 +30,14 @@ The port selector in **快速预览** and **自动化** follows the focused tab 
 
 **快速预览** keeps the separate iframe preview with its own sign-in state. The panel API accepts a limited set of local same-origin operations and cannot submit JavaScript. Only trusted local CLI processes can use `eval`. SSH forwarding carries the development site's traffic.
 
+## Preview through Codex
+
+For a profile with only Codex configured, select the server in Quick preview or Automation, enter `8000` or `http://127.0.0.1:8000/path`, and confirm the displayed server and port. A configured file service takes priority, followed by SSH. Failure of either does not start a command through Codex.
+
+Each browser connection uses a separate authenticated Codex App Server connection. Its `command/exec` request runs a fixed, temporary Node.js relay to `127.0.0.1` on the selected port. The relay runs in the server's execution environment, which may be a container or WSL. It creates no model turn and requests no change to sandbox permissions. The remote environment needs `node` on PATH, streaming command support and permission to reach the service. If the connection is refused, check where the web service is listening. If permission is denied, use an authorized file service or SSH connection.
+
+Quick preview reuses its listener on refresh and releases it when closed. Closing an automation page releases its listener. Opening a typed address in the system browser creates an independent preview. The temporary Windows loopback port is accessible to local processes. A listener expires after ten minutes without a connection. Each stream is limited to 30 minutes or 128 MiB of output. Reopen the preview if it expires. CLI forwarding still requires a file service or SSH.
+
 ## Check a page
 
 The example assumes a development server on Windows port 5173. Commands print JSON. A failed command returns a nonzero exit code and writes an error to stderr. Use the returned `surface` when multiple agents share the service.

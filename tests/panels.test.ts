@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { chromium, type Page } from 'playwright-core';
 import { start, waitFor } from './harness.ts';
@@ -14,15 +14,16 @@ const options = {
   timeout: 60000,
 };
 
-async function desktop(t: TestContext, agent?: string) {
+async function desktop(t: TestContext, agent?: string, bin?: string) {
   // Spawn only the local fixture when the task panel requests a Codex process.
   const original = { ...process.env };
+  if (bin) process.env.PATH = bin + delimiter + process.env.PATH;
   if (agent) {
     process.env.CMUX_WIN_CODEX_JS = agent;
     process.env.CMUX_WIN_NODE = process.execPath;
   }
   const app = await start(t).finally(() => {
-    for (const key of ['CMUX_WIN_CODEX_JS', 'CMUX_WIN_NODE']) {
+    for (const key of ['CMUX_WIN_CODEX_JS', 'CMUX_WIN_NODE', 'PATH']) {
       if (original[key] === undefined) delete process.env[key];
       else process.env[key] = original[key];
     }
@@ -298,6 +299,18 @@ test('desktop task creation, live feedback, escaped diff and review cancellation
   await page.evaluate('workspaceTasks.open({create:true,repo:"D:/项目 1",prompt:"Edit <b>x</b>"})');
   assert.equal(await page.inputValue('#task-prompt'), 'Edit <b>x</b>');
   assert.equal(await page.evaluate('document.activeElement.id'), 'task-prompt');
+  await page.click('[data-do="team"]');
+  await page.click('[data-do="tasks"]');
+  assert.equal(await page.inputValue('#task-prompt'),'Edit <b>x</b>');
+  if (await page.evaluate('CSS.supports("appearance","base-select")')) {
+    await page.evaluate('CmuxRuntime.saveLanguage("en")');
+    await page.locator('#task-mode selectedcontent').filter({hasText:'Interactive'}).waitFor({state:'attached'});
+    await page.evaluate('CmuxRuntime.saveLanguage("zh-CN")');
+    await page.locator('#task-mode selectedcontent').filter({hasText:'交互式'}).waitFor({state:'attached'});
+    await page.click('.task-job select');
+    await page.keyboard.press('Escape');
+    assert.ok(await page.isVisible('#task-create'));
+  }
   await page.click('[data-do=browse]');
   await waitFor(async () => (await page.inputValue('#task-repo')) === repo);
   await page.click('[data-do=add]');
@@ -790,7 +803,11 @@ test('renderer preference keeps the shell, handles overlays and falls back on co
 
 test('Codex wheel reports use the visible cell of the scaled WT grid', options, async t => {
   const {page, errors} = await desktop(t);
-  const term = {id:'codex', workspace_id:'w', title:'Codex', kind:'codex', alive:true, state:'idle', spec:{}};
+  const term = {id:'codex', workspace_id:'w', title:'Codex', kind:'codex', alive:true,
+    state:'idle', spec:{thread_id:'019c7714-3b77-74d1-9866-e1f484aae2ab'}};
+  await page.route('**/api/terminals/codex/codex-history', route => route.fulfill({json:{
+    messages:[{role:'assistant',text:'older response'}],cursor:null,
+  }}));
   const snap = {active_workspace:'w', terminals:{codex:term}, notifications:[], workspaces:[{
     id:'w', name:'Codex', layout:{type:'leaf', id:'leaf', active:0, tabs:['codex']},
   }]};
@@ -848,6 +865,12 @@ test('Codex wheel reports use the visible cell of the scaled WT grid', options, 
   await nativeWheel(12000);
   await page.waitForFunction('window.offset === 83');
   assert.match(await page.innerText('.xterm-rows'), /^line0\b/);
+  assert.equal(await page.locator('.codex-history').count(),0);
+  await nativeWheel(120);
+  await page.locator('.codex-history-scroll').filter({hasText:'older response'}).waitFor();
+  await page.locator('.term-view[data-renderer=windows]').waitFor({state:'hidden'});
+  await page.keyboard.press('Escape');
+  await page.locator('.term-view[data-renderer=windows]').waitFor();
   await nativeWheel(-12000);
   await page.waitForFunction('window.offset === 0');
   assert.match(await page.innerText('.xterm-rows'), /line109\b/);
@@ -1083,7 +1106,14 @@ test('sidebar lists collapse independently and keep counts and actions available
   await page.locator('#template-count', {hasText:'1'}).waitFor();
   assert.ok(await page.locator('#template-list').isHidden());
   assert.ok(await page.locator('.ws-item.active').isVisible());
-  await workspaces.press('Space');
+  // Saving a template triggers a snapshot refresh. Keep the key target through
+  // the next layout frame so Space still activates the button on keyup.
+  await workspaces.focus();
+  await page.keyboard.down('Space');
+  await page.evaluate('refreshState().then(() => new Promise(resolve => requestAnimationFrame(() => resolve())))');
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-controls')), 'workspace-list');
+  await page.keyboard.up('Space');
+  assert.equal(await workspaces.getAttribute('aria-expanded'), 'false');
   await page.click('#btn-shell');
   await page.locator('#workspace-count', {hasText:'2'}).waitFor();
   assert.ok(await page.locator('#workspace-list').isHidden());
@@ -1145,6 +1175,18 @@ test('sidebar divider resizes the terminal, remembers the preferred width and re
   assert.equal(await width(), initial + 100);
   await divider.press('ArrowRight');
   assert.equal(await width(), initial + 116);
+  // Set up the stale bounds and dispatch the key in one browser task so a
+  // pending native resize notification cannot run between those two actions.
+  const resize = await divider.evaluate(handle => {
+    const sidebar = document.getElementById('sidebar')!;
+    sidebar.style.maxWidth = '245px';
+    window.dispatchEvent(new Event('resize'));
+    const cachedMax = handle.getAttribute('aria-valuemax');
+    sidebar.style.removeProperty('max-width');
+    handle.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true, cancelable:true}));
+    return {cachedMax, width:sidebar.getBoundingClientRect().width};
+  });
+  assert.deepEqual(resize, {cachedMax:'245', width:initial + 132});
   await divider.press('End');
   assert.equal(await width(), Number(await divider.getAttribute('aria-valuemax')));
   assert.ok(await page.locator('#main').evaluate(el => el.clientWidth >= 550));
@@ -1357,7 +1399,8 @@ test('Codex turns follow the theme across reconnects without changing shell colo
   const snap = {active_workspace:'w', notifications:[], terminals:{codex:term('codex'),shell:term('shell')},
     workspaces:[{id:'w', name:'Colors', layout:{type:'split',dir:'col',ratio:.5,a:leaf('codex'),b:leaf('shell')}}]};
   const first = Buffer.from('\x1b[38;2;238;238;238;48;2;68;68;68m› 中文\x1b[0m\r\n\x1b[38;5;147;48;');
-  const all = Buffer.concat([first, Buffer.from('5;238m[Image #1]\x1b[0m')]);
+  const all = Buffer.concat([first, Buffer.from('5;238m[Image #1]\x1b[0m\r\n\x1b[38;5;1;49mError\x1b[0m\r\n' +
+    '\x1b[4m\x1b[38;5;111;49mLink\x1b[0m\r\n\x1b[38;5;223;49mModel\x1b[0m')]);
   await page.route('**/api/state', route => route.fulfill({json:snap}));
   await page.routeWebSocket('**/ws/state', ws => ws.send(JSON.stringify({type:'state', state:snap})));
   const codex: import('playwright-core').WebSocketRoute[] = [];
@@ -1381,8 +1424,13 @@ test('Codex turns follow the theme across reconnects without changing shell colo
   assert.equal(await page.evaluate('shell.buffer.active.getLine(0).getCell(0).getBgColor()'), 0x444444);
   assert.equal(await page.evaluate('chat.options.theme.black'), '#172236');
   await page.click('#btn-theme');
-  await page.waitForFunction('paints.some(r=>r.kind==="layout" && r.layout.palette[3]===0xfff3ed)');
-  assert.equal(await page.evaluate('chat.options.theme.black'), '#edf3ff');
+  await page.waitForFunction('paints.some(r=>r.kind==="layout" && r.layout.palette[0]===0xfcf9f7 && r.layout.palette[3]===0xfcede4)');
+  assert.equal(await page.evaluate('chat.options.theme.black'), '#e4edfc');
+  assert.equal(await page.evaluate('chat.options.theme.background'), '#f7f9fc');
+  assert.equal(await page.evaluate('chat.options.theme.red'), '#a43e4e');
+  assert.equal(await page.evaluate('shell.options.theme.background'), '#ffffff');
+  assert.deepEqual(await page.evaluate('[chat,shell].map(term=>[2,3,4].map(i=>term.buffer.active.getLine(i).getCell(0).getFgColor()))'),
+    [[1,4,3],[1,111,223]]);
   assert.equal(await page.evaluate('shell.options.theme.black'), '#263042');
   assert.equal(await page.evaluate('chat.getSelection()'), '› 中文');
   await page.evaluate('chat.focus()');
@@ -2147,6 +2195,61 @@ test('a service started in a local shell opens inside the workbench from both te
   assert.deepEqual(errors, []);
 });
 
+test('Codex-only quick preview asks before launch, keeps paths and releases its own listener', options, async t => {
+  const {page, api, errors} = await desktop(t);
+  const peer = {id:'peer',name:'Codex peer',remote_host:'example.invalid',remote_port:443,
+    remote_ingress_host:'example.invalid',token_file:'unused-token'};
+  await api('config', {profiles:[peer]});
+  await page.evaluate('refreshStatus()');
+  await page.click('#btn-browser');
+  await page.focus('#wb-host');
+  await page.selectOption('#wb-host','peer');
+  const forwarded: any[] = [], closed: string[] = [];
+  const binding = ['peer',['example.invalid',443,'example.invalid',true],8000];
+  let release!:()=>void;
+  const connecting = new Promise<void>(resolve=>{release=resolve;});
+  await page.route('**/api/port-forward', async route => {
+    const body = route.request().postDataJSON();
+    forwarded.push(body);
+    if (body.codex?.confirm) await connecting;
+    return route.fulfill({json:body.codex ? {local_port:41001,lease:'first',port:8000}
+      : {confirm_codex:binding,name:peer.name}});
+  });
+  await page.route('**/api/port-forward/close', route => {
+    closed.push(route.request().postDataJSON().lease);
+    return route.fulfill({json:{ok:true}});
+  });
+  await page.route('http://127.0.0.1:41001/**', route =>
+    route.fulfill({contentType:'text/html', body:'Peer preview'}));
+  await page.fill('#browser-url','http://127.0.0.1:8000/view?x=1#abc');
+  await page.click('#browser-go');
+  await page.waitForSelector('#dialog-desc:visible');
+  assert.match(await page.innerText('#dialog-desc'), /Codex peer.*Node\.js.*127\.0\.0\.1:8000/);
+  await page.click('#dialog-cancel');
+  assert.deepEqual(forwarded.slice(),[{profile_id:'peer',port:8000}]);
+  assert.equal(await page.getAttribute('#browser-frame','src'),null);
+  await page.click('#browser-go');
+  await page.click('#dialog-confirm');
+  await waitFor(() => forwarded.length === 3);
+  assert.equal(await page.isDisabled('#browser-go'),true);
+  await page.press('#browser-url','Enter');
+  release();
+  await page.frameLocator('#browser-frame').getByText('Peer preview').waitFor();
+  assert.equal(forwarded.length,3);
+  assert.deepEqual(forwarded.at(-1).codex,{confirm:binding});
+  assert.equal(await page.getAttribute('#browser-frame','src'),'http://127.0.0.1:41001/view?x=1#abc');
+  assert.match(await page.innerText('#browser-target'), /Codex 通道/);
+  await page.click('#browser-refresh');
+  await waitFor(() => forwarded.length === 4);
+  assert.deepEqual(forwarded.at(-1).codex,{lease:'first'});
+  assert.deepEqual(closed,[]);
+  await page.click('#browser-close');
+  await waitFor(() => closed.length > 0);
+  assert.deepEqual(closed,['first']);
+  assert.equal(await page.getAttribute('#browser-frame','src'),'about:blank');
+  assert.deepEqual(errors,[]);
+});
+
 test('local and SSH panes distinguish the same port across quick preview, automation and external links', options, async t => {
   const {page, api, errors} = await desktop(t);
   await api('config', {profiles:[{id:'dev',name:'开发机',ssh_target:'devbox'}],active_profile:'dev'});
@@ -2279,6 +2382,70 @@ test('sidebar and tabs distinguish an active program, user action and a finished
     assert.equal(await page.locator('.connection-status, .pending-terminal').count(), 0);
   }
   assert.deepEqual(errors, []);
+});
+
+test('remote Codex can scroll past a replaced screen without typing into the CLI', options, async t => {
+  const {page, errors} = await desktop(t);
+  const term = {id:'codex', workspace_id:'w', title:'Codex', kind:'codex', alive:true,
+    state:'idle', spec:{thread_id:'019c7714-3b77-74d1-9866-e1f484aae2ab'}, pty_backend:'conpty'};
+  const snap = {active_workspace:'w', terminals:{codex:term}, notifications:[], workspaces:[{
+    id:'w', name:'Codex', layout:{type:'leaf', id:'leaf', active:0, tabs:['codex']},
+  }]};
+  await page.route('**/api/state', route => route.fulfill({json:snap}));
+  let stateSocket!: import('playwright-core').WebSocketRoute;
+  await page.routeWebSocket('**/ws/state', ws => {
+    stateSocket = ws;
+    ws.send(JSON.stringify({type:'state',state:snap}));
+  });
+  const inputs: string[] = [];
+  let socket!: import('playwright-core').WebSocketRoute;
+  await page.routeWebSocket('**/ws/terminal/codex', ws => {
+    socket = ws;
+    ws.onMessage(raw => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === 'input') inputs.push(frame.data);
+    });
+    ws.send(JSON.stringify({type:'init',terminal:term}));
+    ws.send(Buffer.from('first response\r\n'.repeat(80)+'\x1b[3J\x1b[2J\x1b[HLIVE'));
+  });
+  const pages: any[] = [];
+  await page.route('**/api/terminals/codex/codex-history', route => {
+    const req = route.request().postDataJSON();
+    pages.push(req);
+    return route.fulfill({json: req.cursor ? {
+      messages:[{role:'assistant',text:'早先回答 <img src=x>\n'.repeat(60)}],cursor:null,
+    } : {
+      messages:[{role:'user',text:'让我验证什么？'}, {role:'assistant',text:'测试清单\n'.repeat(80)}],cursor:'older',
+    }});
+  });
+  await page.reload();
+  await page.locator('.xterm-rows').filter({hasText:'LIVE'}).waitFor();
+  await page.waitForTimeout(150);
+  assert.equal(await page.evaluate('views.get("codex").term.buffer.active.baseY'),0);
+  await page.locator('.xterm-screen').hover();
+  await page.mouse.wheel(0,-180);
+  const history = page.locator('.codex-history-scroll');
+  await history.filter({hasText:'测试清单'}).waitFor({timeout:3000});
+  assert.ok(await history.evaluate(el => el.scrollTop > 0));
+  await history.hover();
+  await history.evaluate(el => { el.scrollTop = 0; });
+  await page.mouse.wheel(0,-180);
+  await history.filter({hasText:'早先回答'}).waitFor();
+  assert.equal(await history.locator('img').count(),0);
+  assert.ok(await history.evaluate(el => el.scrollTop > 0));
+  assert.equal(pages.length,2);
+  assert.equal(pages[0].thread_id,term.spec.thread_id);
+  assert.equal(pages[1].cursor,'older');
+  socket.send(Buffer.from('\r\nLIVE-UPDATE'));
+  await page.keyboard.press('Escape');
+  await history.waitFor({state:'hidden'});
+  await page.locator('.xterm-rows').filter({hasText:'LIVE-UPDATE'}).waitFor();
+  assert.deepEqual(inputs,[]);
+  await page.locator('.codex-history-open').click();
+  await history.filter({hasText:'测试清单'}).waitFor();
+  stateSocket.send(JSON.stringify({type:'terminal', terminal:{...term,spec:{thread_id:'019c7714-3b77-74d1-9866-e1f484aae2ac'}}}));
+  await history.waitFor({state:'hidden'});
+  assert.deepEqual(errors,[]);
 });
 
 test('remote Codex resume keeps a single scrollable Chinese table after preview and tab changes', options, async t => {
@@ -2497,6 +2664,37 @@ test('first task distinguishes local work from a remote session and prevents inv
   assert.ok(!await page.isDisabled('#task-mode'));
   assert.ok(!await page.isChecked('#task-auto'));
   assert.deepEqual(errors, []);
+});
+
+test('task form hides missing CLIs and asks before launching Kimi in batch mode',options,async t=>{
+  const {page,errors}=await desktop(t);
+  const agents = [
+    {name:'claude',label:'Claude Code',available:false},
+    {name:'kimi',label:'Kimi Code',available:true},
+    {name:'manual',label:'本机终端',available:true},
+  ];
+  const posts:unknown[]=[];
+  await page.route('**/api/tasks',route=>{
+    if(route.request().method()==='POST'){
+      posts.push(route.request().postDataJSON());
+      return route.fulfill({status:400,json:{error:'fixture stop'}});
+    }
+    return route.fulfill({json:{tasks:[],agents,git:true,gh:false}});
+  });
+  await page.evaluate('workspaceTasks.open({create:true,repo:"D:/project",prompt:"check"})');
+  const submit=page.locator('#task-create [type=submit]');
+  await submit.waitFor();
+  assert.deepEqual(await page.locator('.task-job option').allTextContents(),['Kimi Code','本机终端']);
+  assert.equal(await page.inputValue('#task-mode'),'batch');
+  assert.ok(await page.isDisabled('#task-mode'));
+  await submit.click();
+  await page.click('#dialog-cancel');
+  assert.deepEqual(posts,[]);
+  await submit.click();
+  await page.click('#dialog-confirm');
+  await waitFor(async()=>posts.length===1);
+  assert.equal((posts[0] as {allowKimiAuto:boolean}).allowKimiAuto,true);
+  assert.deepEqual(errors,[]);
 });
 
 test('task filter and visible actions track the same task, including status changes during polling', options, async t => {
@@ -3186,5 +3384,361 @@ test('Jupyter remote HTTP requires consent for the current destination only', op
   await test.click();
   await page.locator('#profile-error').filter({hasText:'HTTP'}).waitFor();
   assert.equal(probes.length, 1);
+  assert.deepEqual(errors, []);
+});
+
+test('team filters by detected CLI, scopes existing tabs and launches the selected adapters', options, async t => {
+  const folder = await mkdtemp(join(tmpdir(),'cmux-team-cli-'));
+  t.after(()=>rm(folder,{recursive:true,force:true}));
+  const claude = '4fe126c3-69d5-41f0-a77c-98e023123456';
+  const gemini = '239b7122-1968-4874-a32d-abcba0987654';
+  const script = [
+    'const prompt=require("node:fs").readFileSync(0,"utf8");',
+    'const args=process.argv.slice(2);',
+    'if(args.includes("-p")) {',
+    '  if(!args.includes("--resume")||args[args.indexOf("--resume")+1]!=="'+claude+'") process.exit(2);',
+    '  if(!prompt.includes("Gemini CLI")) process.exit(3);',
+    '  const result=prompt.startsWith("Coordinate this team")?{assignments:[{worker:"W1",task:"verify"}]}:',
+    '    {action:"finish",status:"done",summary:prompt.includes("proof from worker")?"verified CLI pair":"wrong result"};',
+    '  console.log(JSON.stringify({type:"result",subtype:"success",is_error:false,session_id:"'+claude+'",result:JSON.stringify(result)}));',
+    '} else {',
+    '  if(args.includes("--resume") || !prompt.includes("verify")) process.exit(4);',
+    '  console.log(JSON.stringify({session_id:"'+gemini+'",response:"proof from worker"}));',
+    '}',
+  ].join('\n');
+  for (const [cmd,pkg,file] of [['claude','@anthropic-ai/claude-code','cli.js'],['gemini','@google/gemini-cli/bundle','gemini.js']]) {
+    if (process.platform==='win32') {
+      const dir=join(folder,'node_modules',pkg);
+      await mkdir(dir,{recursive:true});
+      await writeFile(join(folder,cmd+'.cmd'),'exit /b 1');
+      await writeFile(join(dir,file),script);
+    } else {
+      await writeFile(join(folder,cmd),'#!/usr/bin/env node\n'+script,{mode:0o755});
+    }
+  }
+  const agent=join(folder,'codex.cjs');
+  await writeFile(agent,'process.exit(5)');
+  const {page,api,errors} = await desktop(t,agent,folder);
+  for(const [app,id,title] of [['claude-code',claude,'已有设计'],['gemini-cli',gemini,'已有校验']]) {
+    const {terminal} = await api('workspaces',{kind:'shell',local_cwd:folder});
+    await api('terminals/'+terminal.id+'/rename',{name:title});
+    await api('terminals/'+terminal.id+'/agent-state',{generation:1,app,state:'done',cwd:folder,session_id:id});
+  }
+  await page.click('[data-tool="tasks"]');
+  await page.click('[data-do="team"]');
+  await page.fill('#team-goal','audit');
+  const [lead,worker]=await page.locator('.team-member').all();
+  await lead.locator('.team-target').selectOption('claude');
+  await lead.getByRole('button',{name:'已有会话'}).click();
+  const picker = lead.locator('.team-session');
+  assert.doesNotMatch(await picker.textContent() ?? '',/已有校验/);
+  await picker.selectOption({index:1});
+  assert.match(await picker.textContent() ?? '',/已有设计/);
+  await worker.locator('.team-target').selectOption('gemini');
+  await worker.locator('.team-path input').fill(folder);
+  await worker.getByRole('button',{name:'已有会话'}).click();
+  assert.ok(await page.isDisabled('[data-do=start-team]'));
+  const choices = await worker.locator('.team-session').textContent();
+  assert.match(choices ?? '',/已有校验/);
+  assert.doesNotMatch(choices ?? '',/已有设计/);
+  await worker.getByRole('button',{name:'新会话'}).click();
+  assert.equal(await worker.locator('.team-path input').inputValue(),folder);
+  await page.click('[data-do=start-team]');
+  await page.getByText('verified CLI pair',{exact:true}).waitFor();
+  assert.deepEqual(errors,[]);
+});
+
+test('team starts with location, only offers detected CLIs locally and rejects stale sources', options, async t => {
+  const {page,errors} = await desktop(t);
+  const codex = {agent:'codex',name:'Codex',key:'codex',directory:''};
+  const remote = {...codex,key:'remote:peer',name:'Development',remote:{profile_id:'peer',binding:['server']}};
+  const kimi = {agent:'kimi',name:'Kimi Code',key:'kimi',directory:''};
+  const prior = {...remote,key:'session:r',directory:'/test',existing:{workspace:'Cloud',id:'123',title:'Old project'}};
+  let targets:object[]=[];
+  await page.route('**/api/team',route=>route.fulfill({json:{targets,run:null}}));
+  await page.click('[data-tool="tasks"]');
+  await page.waitForSelector('#task-create');
+  const taskBounds = await page.locator('.task-window').boundingBox();
+  await page.click('[data-do="team"]');
+  await page.getByText(/未检测到可协作/).waitFor();
+  assert.deepEqual(await page.locator('.task-window').boundingBox(),taskBounds);
+  targets=[codex,kimi,remote,prior];
+  await page.click('[data-do=reload-sessions]');
+  await page.fill('#team-goal','audit');
+  const [lead,worker]=await page.locator('.team-member').all();
+  assert.equal(await lead.locator('.team-provider select').first().inputValue(),'local');
+  assert.deepEqual(await lead.locator('.team-location option').allTextContents(),['本机','Development · Codex']);
+  assert.deepEqual(await lead.locator('.team-target option').allTextContents(),['Codex','Kimi Code']);
+  await lead.locator('.team-target').selectOption('kimi');
+  await lead.locator('.team-path input').fill('D:/local');
+  await lead.locator('.team-location').selectOption('remote:peer');
+  assert.equal(await lead.locator('.team-target').count(),0);
+  assert.equal(await lead.locator('.team-path input').inputValue(),'');
+  await lead.locator('.team-directories').selectOption('/test');
+  assert.equal(await lead.locator('.team-path input').inputValue(),'/test');
+  await lead.locator('.team-path input').fill('/srv/new');
+  await lead.getByRole('button',{name:'已有会话'}).click();
+  await lead.locator('.team-session').selectOption('session:r');
+  assert.equal(await lead.locator('.team-path input').inputValue(),'/test');
+  await lead.locator('.team-path input').fill('/srv/existing');
+  await worker.locator('.team-target').selectOption('kimi');
+  await worker.locator('.team-path input').fill('/work');
+  assert.equal(await worker.locator('.team-location').inputValue(),'local');
+  const start=page.locator('[data-do=start-team]');
+  assert.ok(await start.isDisabled());
+  for(const box of await page.locator('.team-confirm input').all()) await box.check();
+  assert.ok(await start.isEnabled());
+  await lead.locator('.team-path input').fill('D:relative');
+  assert.equal(await page.locator('.team-confirm input:checked').count(),0);
+  assert.ok(await lead.locator('.team-path [role=alert]').isVisible());
+  await lead.getByRole('button',{name:'新会话'}).click();
+  assert.equal(await lead.locator('.team-path input').inputValue(),'/srv/new');
+  for(const width of [1050,821,670,465]){
+    await page.setViewportSize({width,height:640});
+    assert.ok(await lead.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'row overflow '+width);
+  }
+  targets=[codex,kimi,{...remote,remote:{profile_id:'peer',binding:['changed']}}];
+  await page.click('[data-do=reload-sessions]');
+  await lead.locator('.team-location option[value=""]').waitFor({state:'attached'});
+  assert.equal(await lead.locator('.team-location').inputValue(),'');
+  assert.equal(await lead.locator('.team-target').count(),0);
+  assert.ok(await start.isDisabled());
+  await lead.locator('.team-location').selectOption('local');
+  assert.equal(await lead.locator('.team-session').count(),0);
+  assert.equal(await lead.locator('.team-target').inputValue(),'codex');
+  assert.equal(await page.locator('.team-confirm input:checked').count(),0);
+  await lead.getByRole('button',{name:'已有会话'}).click();
+  assert.doesNotMatch(await lead.innerText(),/Old project/);
+  assert.equal(await lead.locator('.team-path code').textContent(),'cmux agent-hook-config codex');
+  await lead.getByRole('button',{name:'新会话'}).click();
+  await lead.locator('.team-path input').fill('/work');
+  targets=[kimi];
+  await page.click('[data-do=reload-sessions]');
+  await lead.locator('.team-target option[value=""]').waitFor({state:'attached'});
+  assert.equal(await lead.locator('.team-target').inputValue(),'');
+  assert.ok(await start.isDisabled());
+  assert.deepEqual(errors,[]);
+});
+
+test('team scopes known paths to the server and allows filling a missing directory without losing the session', options, async t => {
+  const {page,errors} = await desktop(t);
+  const server = (id:string,directory:string) => ({agent:'codex',name:id,key:'remote:'+id,directory,
+    remote:{profile_id:id,binding:[id]}});
+  const a=server('a','/project'), b=server('b','');
+  const targets=[a,b,...[a,a,b].map((source,i)=>({...source,key:'session:'+i,directory:['/project','/work',''][i],
+    existing:{id:'thread'+i,workspace:'Project',title:'Review'}}))];
+  await page.route('**/api/team',route=>route.fulfill({json:{targets,run:null}}));
+  await page.evaluate('window.cmuxDesktop={api:{choose_directory:async()=>"D:/local"}}');
+  await page.click('[data-tool="tasks"]');
+  await page.click('[data-do="team"]');
+  await page.fill('#team-goal','audit');
+  const lead=page.locator('.team-member').first();
+  const directory=lead.locator('.team-path input');
+  assert.deepEqual(await lead.locator('.team-directories option').allTextContents(),['已知目录','/project','/work']);
+  await lead.locator('.team-location').selectOption('remote:b');
+  assert.equal(await lead.locator('.team-directories, [data-do=team-browse]').count(),0);
+  assert.equal(await directory.inputValue(),'');
+  await directory.fill('/new');
+  await lead.getByRole('button',{name:'已有会话'}).click();
+  await lead.locator('.team-session').selectOption('session:2');
+  assert.equal(await directory.inputValue(),'');
+  assert.ok(await page.isDisabled('[data-do=start-team]'));
+  await directory.fill('D:\\Work Trees\\app');
+  await page.locator('.team-confirm input').check();
+  const sent=page.waitForRequest(r=>r.url().endsWith('/api/team') && r.postDataJSON()?.op==='start');
+  await page.click('[data-do=start-team]');
+  const {lead:submitted}= (await sent).postDataJSON();
+  assert.equal(submitted.sessionDirectory,'');
+  assert.equal(submitted.key,'session:2');
+  assert.equal(submitted.directory,'D:\\Work Trees\\app');
+  assert.deepEqual(errors,[]);
+});
+
+test('existing workspace team members resume their own IDs from the first turn', options, async t => {
+  const folder = await mkdtemp(join(tmpdir(),'cmux-team-resume-'));
+  t.after(()=>rm(folder,{recursive:true,force:true}));
+  const other = join(folder,'other project');
+  await mkdir(other);
+  const agent = join(folder,'agent.cjs');
+  const lead = '79712469-a6e7-4869-813c-f74d288228ef';
+  const worker = '1365dff2-9a4a-4014-8fef-61624a863d0d';
+  await writeFile(agent,[
+    'const prompt=require("node:fs").readFileSync(0,"utf8");',
+    'const plan=prompt.startsWith("Coordinate this team"), done=prompt.startsWith("Evaluate the worker");',
+    'const id=plan||done ? "'+lead+'" : "'+worker+'";',
+    'if(process.cwd()!==(plan||done ? '+JSON.stringify(other)+' : '+JSON.stringify(folder)+')) process.exit(3);',
+    'const at=process.argv.indexOf("resume");',
+    'if(at<0 || process.argv[at+1]!==id) process.exit(2);',
+    'const text=plan?JSON.stringify({assignments:[{worker:"W1",task:"review"}]}) : done ?',
+    'JSON.stringify({action:"finish",status:"done",summary:prompt.includes("old worker")?"both resumed":"missing worker"}):"old worker";',
+    'console.log(JSON.stringify({type:"thread.started",thread_id:id}));',
+    'console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text}}));',
+    'console.log(JSON.stringify({type:"turn.completed"}));',
+  ].join('\n'));
+  const {page,api,errors} = await desktop(t,agent);
+  const shell = {kind:'shell',shell_profile:'powershell',local_cwd:folder};
+  await page.evaluate('window.cmuxDesktop={api:{choose_directory:async()=>'+JSON.stringify(other)+'}}');
+  const {workspace, terminal:a} = await api('workspaces',shell);
+  const {terminal:b} = await api('workspaces/'+workspace.id+'/terminals',shell);
+  for (const [tid,id,title] of [[a.id,lead,'设计'],[b.id,worker,'校对']]) {
+    await api('terminals/'+tid+'/rename',{name:title});
+    await api('terminals/'+tid+'/agent-state',{generation:1,app:'codex',state:'done',cwd:folder,session_id:id});
+  }
+  await page.click('[data-tool="tasks"]');
+  await page.click('[data-do="team"]');
+  await page.fill('#team-goal','check');
+  const rows=page.locator('.team-member');
+  for(const [index,title] of ['设计','校对'].entries()){
+    const row=rows.nth(index);
+    await row.locator('.team-target').selectOption('codex');
+    await row.getByRole('button',{name:'已有会话'}).click();
+    assert.ok(await page.isDisabled('[data-do=start-team]'));
+    const select=row.locator('.team-session');
+    if(index) assert.ok(await select.locator('option').filter({hasText:'设计'}).isDisabled());
+    const option=select.locator('option').filter({hasText:title});
+    await select.selectOption(await option.getAttribute('value') as string);
+    assert.equal(await row.locator('.team-path input').inputValue(),folder);
+    assert.ok(await row.locator('.team-path input').isEditable());
+    if (!index) {
+      await row.locator('[data-do=team-browse]').click();
+      assert.equal(await row.locator('.team-path input').inputValue(),other);
+    }
+  }
+  await page.click('[data-do=start-team]');
+  await page.getByText('both resumed',{exact:true}).waitFor();
+  assert.deepEqual(errors,[]);
+});
+
+test('session team edits both handoffs, survives closing the panel and resumes the lead', options, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'cmux-team-'));
+  t.after(() => rm(folder,{recursive:true,force:true}));
+  const agent = join(folder,'agent.cjs');
+  await writeFile(agent,`
+    const prompt = require('node:fs').readFileSync(0,'utf8');
+    const planning = prompt.startsWith('Coordinate this team');
+    const summary = prompt.startsWith('Evaluate the worker reports');
+    const resume = process.argv.indexOf('resume');
+    if (summary && (resume < 0 || process.argv[resume+1] !== 'fixture-lead' ||
+        !prompt.includes('public report') || prompt.includes('private report'))) process.exit(1);
+    if (!planning && !summary && !prompt.endsWith('edited assignment')) process.exit(2);
+    const text = planning ? JSON.stringify({assignments:[{worker:'W1',task:'first draft'}]})
+      : summary ? JSON.stringify({action:'finish',status:'done',summary:'summary OK'}) : 'private report';
+    console.log(JSON.stringify({type:'thread.started',thread_id:planning||summary?'fixture-lead':'fixture-worker'}));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+    console.log(JSON.stringify({type:'turn.completed'}));
+  `);
+  const {page,errors,api} = await desktop(t,agent);
+  const open = async () => {
+    await page.click('[data-tool="tasks"]');
+    await page.click('[data-do="team"]');
+  };
+  await open();
+  await page.getByLabel('协作目标',{exact:true}).fill('test goal');
+  await page.locator('.team-settings select').first().selectOption('review');
+  for (const label of ['协调者','W1']) {
+    await page.getByLabel(label,{exact:true}).selectOption('codex');
+    await page.getByLabel(label+' 目录',{exact:true}).fill(folder);
+  }
+  await page.click('[data-do="start-team"]');
+  const approve = page.locator('[data-do="approve-team"]');
+  await approve.filter({hasText:'确认分派'}).waitFor();
+  const edit = page.locator('.team-panel textarea[aria-label="W1"]');
+  assert.equal(await edit.inputValue(),'first draft');
+  await edit.fill('edited assignment');
+  await approve.click();
+  await page.click('.task-window [data-do="close"]');
+  await open();
+  await approve.filter({hasText:'回传给协调者'}).waitFor();
+  assert.equal(await edit.inputValue(),'private report');
+  await edit.fill('public report');
+  await approve.click();
+  await page.locator('.team-report').filter({hasText:'summary OK'}).waitFor();
+  await page.click('[data-do="stop-team"]');
+  await page.waitForSelector('[data-do="start-team"]');
+  assert.deepEqual((await api('tasks')).tasks,[]);
+  assert.deepEqual(errors,[]);
+});
+
+test('autonomous team reviews a second round, resumes the worker and stops early', options, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'cmux-rounds-'));
+  t.after(() => rm(folder,{recursive:true,force:true}));
+  const agent = join(folder,'agent.cjs');
+  await writeFile(agent,`
+    const prompt = require('node:fs').readFileSync(0,'utf8');
+    const planning = prompt.startsWith('Coordinate this team');
+    const decision = prompt.startsWith('Evaluate the worker reports');
+    const resume = process.argv.indexOf('resume');
+    const id = planning || decision ? 'lead-1' : 'worker-1';
+    const resumed = decision || prompt.endsWith('verify again');
+    if (resumed && (resume < 0 || process.argv[resume+1] !== id)) process.exit(1);
+    if (!resumed && resume >= 0) process.exit(2);
+    function assign(task) {
+      return JSON.stringify({action:'dispatch',objective:task,assignments:[{worker:'W1',task}]});
+    }
+    const text = planning ? assign('initial check') : !decision ? (resumed ? 'verified' : 'need details')
+      : prompt.includes('need details') ? assign('verify again')
+      : JSON.stringify({action:'finish',status:'done',summary:'verified in two rounds'});
+    console.log(JSON.stringify({type:'thread.started',thread_id:id}));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+    console.log(JSON.stringify({type:'turn.completed'}));
+  `);
+  const {page,errors} = await desktop(t,agent);
+  await page.click('[data-tool="tasks"]');
+  await page.click('[data-do="team"]');
+  await page.getByLabel('协作目标',{exact:true}).fill('verify');
+  for (const label of ['协调者','W1']) {
+    await page.getByLabel(label,{exact:true}).selectOption('codex');
+    await page.getByLabel(label+' 目录',{exact:true}).fill(folder);
+  }
+  assert.equal(await page.locator('.team-settings select').first().inputValue(),'auto');
+  assert.ok(await page.locator('#team-advanced select').isHidden());
+  assert.equal(await page.locator('#team-advanced select').inputValue(),'3');
+  await page.click('.team-advanced-toggle');
+  await page.locator('#team-advanced select').selectOption('4');
+  assert.match(await page.locator('#team-advanced span').innerText(),/最多调用 CLI 9 次/);
+  await page.click('.team-advanced-toggle');
+  assert.doesNotMatch(await page.locator('.team-setup').innerText(),/最多轮次|最多调用 CLI/);
+  await page.click('[data-do="start-team"]');
+  await page.getByText('verified in two rounds',{exact:true}).waitFor();
+  await page.locator('.team-panel [role=status]').filter({hasText:'第 2 / 4 轮'}).waitFor();
+  await page.click('.team-history summary');
+  await page.locator('.team-history').getByText('need details',{exact:true}).waitFor();
+  assert.deepEqual(errors,[]);
+});
+
+test('xterm keeps a split Kimi reply together when it only erases lines and scrolls', options, async t => {
+  const history = Array.from({length:100}, (_, i) => 'history-' + i + '\r\n').join('');
+  const {page, errors, send} = await xtermOnly(t, Buffer.from(history + 'Working\r\nPROMPT'), undefined, 'conpty');
+  const term = 'views.get("plain").term';
+  const rows = page.locator('.xterm-rows');
+  await rows.filter({hasText:'PROMPT'}).waitFor();
+  // Kimi Code regular mode appends rows in one synchronized update. It
+  // clears individual lines (EL), without clearing the screen or history.
+  const lines = Array.from({length:80}, (_, i) => '\x1b[2Kreply-' + i + ' 中文\r\n').join('');
+  send('\x1b[?2026h\x1b[1A\r' + lines);
+  await page.waitForFunction(term+'.buffer.active.getLine(179)?.translateToString(true) === "reply-79 中文"');
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const partial = await rows.innerText();
+  send('\x1b[2KFinished\r\n\x1b[2KPROMPT\x1b[?2026l');
+  await rows.filter({hasText:'Finished'}).waitFor();
+  assert.match(partial, /Working\s+PROMPT/);
+  assert.doesNotMatch(partial, /reply-/);
+  assert.match(await rows.innerText(), /reply-79 中文\s+Finished\s+PROMPT/);
+  assert.equal(await page.evaluate(term+'.buffer.active.getLine(0).translateToString(true)'), 'history-0');
+  // During an append the scrollback is still valid. A gesture made before
+  // the end marker must survive the final paint as well as a tab switch.
+  await page.evaluate(term+'.scrollToLine(40)');
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.startsWith("history-40")');
+  await page.locator('.xterm-screen').hover();
+  send('\x1b[?2026h\r' + lines);
+  await page.waitForFunction(term+'.modes.synchronizedOutputMode');
+  await page.mouse.wheel(0,-120);
+  await page.waitForFunction(term+'.buffer.active.viewportY < 40');
+  const top = await page.evaluate<number>(term+'.buffer.active.viewportY');
+  assert.equal(await page.evaluate('views.get("plain").readingPosition().line'), top);
+  send('PROMPT\x1b[?2026l');
+  await page.waitForFunction('!'+term+'.modes.synchronizedOutputMode');
+  await page.waitForFunction('document.querySelector(".xterm-rows").innerText.startsWith("history-'+top+'\\n")');
+  assert.equal(await page.evaluate(term+'.buffer.active.viewportY'), top);
   assert.deepEqual(errors, []);
 });

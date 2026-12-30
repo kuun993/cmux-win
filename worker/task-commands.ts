@@ -4,13 +4,17 @@ import { lstat, realpath } from 'node:fs/promises';
 import { once } from 'node:events';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { labels, type Agent, type CliAgent } from './task-agents.ts';
+export { labels, type Agent, type CliAgent };
 
-export const labels = { codex: 'Codex', claude: 'Claude Code', gemini: 'Gemini', manual: '本机终端' };
-export type Agent = keyof typeof labels;
-const batch = { codex: 'exec', claude: '-p', gemini: '-p' };
-const jsEntries: Record<string, string> = {
-  codex: '@openai/codex/bin/codex.js', claude: '@anthropic-ai/claude-code/cli.js',
-  gemini: '@google/gemini-cli/dist/index.js', npm: 'npm/bin/npm-cli.js',
+const batch = { codex: 'exec', kimi: '-p', claude: '-p', gemini: '-p' };
+const codexScript = '@openai/codex/bin/codex.js';
+const npmEntries: Record<string, string[]> = {
+  codex: [codexScript],
+  kimi: ['@moonshot-ai/kimi-code/dist/main.mjs'],
+  claude: ['@anthropic-ai/claude-code/bin/claude.exe', '@anthropic-ai/claude-code/cli.js'],
+  gemini: ['@google/gemini-cli/bundle/gemini.js', '@google/gemini-cli/dist/index.js'],
+  npm: ['npm/bin/npm-cli.js'],
 };
 type Commands = Record<Agent, string[] | undefined>;
 interface Tree {
@@ -48,9 +52,13 @@ function executable(name: string) {
   const file = which(name);
   if (!file) return;
   if (!/\.(bat|cmd|ps1)$/i.test(file)) return [file];
-  if (!Object.hasOwn(jsEntries, name)) return;
-  const script = path.join(path.dirname(file), 'node_modules', jsEntries[name]);
-  if (isFile(script)) return [process.execPath, script];
+  if (!Object.hasOwn(npmEntries, name)) return;
+  for (const entry of npmEntries[name]) {
+    const target = path.join(path.dirname(file), 'node_modules', entry);
+    if (entry.endsWith('.exe')) {
+      if (which(target)) return [target];
+    } else if (isFile(target)) return [process.execPath, target];
+  }
 }
 
 function codex() {
@@ -61,18 +69,24 @@ function codex() {
   const home = homedir();
   const candidates = [
     override,
-    path.join(path.dirname(node), 'node_modules', jsEntries.codex),
+    path.join(path.dirname(node), 'node_modules', codexScript),
     ...['AppData/Local/Programs/Codex', 'AppData/Roaming/npm', '.npm-global/lib']
-      .map(folder => path.join(home, folder, 'node_modules', jsEntries.codex)),
+      .map(folder => path.join(home, folder, 'node_modules', codexScript)),
   ];
   const script = candidates.find(file => file && isFile(file));
   if (script && !/\.(bat|cmd|ps1)$/i.test(node)) return [node, path.resolve(script)];
   return executable('codex');
 }
 
+export function teamCommands(): Record<CliAgent, string[] | undefined> {
+  return {
+    codex: codex(), kimi: executable('kimi'), claude: executable('claude'), gemini: executable('gemini'),
+  };
+}
+
 export function agentCommands(): Commands {
   return {
-    codex: codex(), claude: executable('claude'), gemini: executable('gemini'),
+    ...teamCommands(),
     manual: executable(process.platform === 'win32' ? 'cmd.exe' : 'sh'),
   };
 }

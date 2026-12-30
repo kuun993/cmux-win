@@ -36,7 +36,7 @@ export interface TerminalInfo {
   terminal_scrollback?: number;
   has_restored_output?: boolean;
   preview_urls?: string[];
-  spec: {profile_id?: string; jupyter_terminal?: string; task_id?: string; local_cwd?: string; shell_profile?: string};
+  spec: {profile_id?: string; thread_id?: string; thread_empty?: boolean; jupyter_terminal?: string; task_id?: string; local_cwd?: string; shell_profile?: string};
 }
 interface Notice {
   id: string;
@@ -161,7 +161,14 @@ export interface UpdateStatus {
   available?: string;
 }
 type Responses = {
+  [path: `/api/terminals/${string}/codex-history`]: {
+    messages: {role: 'user' | 'assistant'; text: string}[];
+    cursor: string | null;
+  };
   '/api/state': Snapshot;
+  '/api/port-forward': {local_port: number; port: number; lease?: string} |
+    {confirm_codex: [string, [string, number, string, boolean], number]; name: string};
+  '/api/port-forward/close': {ok: boolean};
   '/api/jupyter/terminals': {terminals: {name: string}[]};
   '/api/workspaces': {workspace: Workspace; terminal: TerminalInfo};
   '/api/doctor': Doctor;

@@ -5,9 +5,10 @@ import { t } from '../runtime/i18n.ts';
 import {
   desktop, labels, listTasks, TaskInputError, type Creation, type OpenOptions, type Snapshot, type Task,
 } from './api';
-import { Button, Pill, cancelConfirmation, trapTab, useLanguage, type Run } from './controls';
+import { Button, Icon, Pill, SelectCaption, cancelConfirmation, trapTab, useLanguage, type Run } from './controls';
 import { TaskDetail } from './TaskDetail';
 import { TaskForm } from './TaskForm';
+import { TeamPanel } from './TeamPanel';
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -27,6 +28,8 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
   const [error, setError] = useState<string | TaskInputError>('');
   const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState(false);
+  // Mount the team panel on first visit, then keep drafts when switching views.
+  const [team, setTeam] = useState<boolean>();
   const pending = useRef(false);
   const reading = useRef<AbortController | null>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -104,7 +107,7 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
   const rows = filter ? tasks.filter(task => task.state === filter) : active;
   const current = tasks.find(task => task.id === selected);
   const outsideFilter = current && !rows.includes(current);
-  const firstTask = snapshot && !tasks.length;
+  const compact = !team && !tasks.length;
 
   function selectFilter(next: string) {
     setFilter(next);
@@ -128,39 +131,47 @@ function TaskPanel({ options, onReady, close }: PanelProps) {
     }}
     onKeyDown={event => {
       event.stopPropagation();
-      if (event.key === 'Escape' && !event.nativeEvent.isComposing) close();
-      else trapTab(event.currentTarget, event.nativeEvent);
+      if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+        // A customizable select bubbles Escape while its picker is still open.
+        if (CSS.supports('selector(select:open)') && event.currentTarget.querySelector('select:open')) return;
+        close();
+      } else trapTab(event.currentTarget, event.nativeEvent);
     }}>
-    <section className="task-window" role="dialog" aria-modal="true" aria-labelledby="task-heading">
+    <section className={compact ? 'task-window task-compact' : 'task-window'} role="dialog" aria-modal="true"
+      aria-labelledby={team ? 'task-team-heading' : 'task-heading'}>
       <header>
-        <strong id="task-heading">{t('开发任务', 'Development tasks')}</strong>
-        <span id="task-counts">{snapshot ? counts || t('本机 Git 工作树', 'Local Git worktrees') : t('正在读取任务…', 'Loading tasks…')}</span>
-        {snapshot && selected !== null && <Button action="new" variant="primary" onClick={() => {
+        <nav className="task-navigation" aria-label={t('任务视图', 'Task views')}>
+          <button type="button" id="task-heading" data-do="tasks" aria-pressed={!team} onClick={() => team && setTeam(false)}>
+            <Icon name="code" />{t('开发任务', 'Development tasks')}
+          </button>
+          <button type="button" id="task-team-heading" data-do="team" aria-pressed={!!team} onClick={() => setTeam(true)}>
+            <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="9" cy="8" r="3.5" /><path d="M2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14a5 5 0 0 1 4 5v1" />
+            </svg>
+            {t('多会话协作', 'Session team')}
+          </button>
+        </nav>
+        {!team && !snapshot && !loadError && <span role="status">{t('正在读取任务…', 'Loading tasks…')}</span>}
+        {!team && snapshot && selected !== null && <Button action="new" variant="primary" onClick={() => {
           setSelected(null);
           setFormVersion(version => version + 1);
           setError('');
-        }}>{t('＋ 新建任务', '＋ New task')}</Button>}
-        <button type="button" className="btn small subtle" data-do="close" aria-label={t('关闭开发任务', 'Close development tasks')}
-          ref={closeButton} autoFocus onClick={close}>{t('关闭', 'Close')}</button>
+        }}><Icon name="plus" />{t('新建任务', 'New task')}</Button>}
+        <button type="button" className="btn small subtle" data-do="close" aria-label={t('关闭任务面板', 'Close task panel')}
+          ref={closeButton} autoFocus onClick={close}><Icon name="close" /></button>
       </header>
-      <div id="task-error" role="alert">{error instanceof TaskInputError ? t(error.zh, error.en) : error || loadError}</div>
-      <div className="task-columns">
-        {firstTask ? <aside className="task-guide">
-          <strong>{t('第一次使用', 'Getting started')}</strong>
-          <ol>
-            <li>{t('选择本机仓库', 'Choose a local repository')}
-              <p>{t('从当前提交创建新分支。原目录中未提交的改动留在原处。', 'Each new branch starts at the current commit. Uncommitted changes stay in the original folder.')}</p></li>
-            <li>{t('先试一个任务', 'Try one task')}
-              <p>{t('选择已在本机登录的 Agent，或用本机终端手动操作。', 'Choose an agent you’ve signed in to locally, or work manually in a local terminal.')}</p></li>
-            <li>{t('检查改动', 'Review changes')}
-              <p>{t('打开工作区跟进执行，在「变更与 Diff」里审阅。提交后可以移除工作树并保留分支。', 'Follow progress in the workspace and review “Changes and diff”. After committing, you can remove the worktree and keep the branch.')}</p></li>
-          </ol>
-        </aside> : <aside>
+      {team !== undefined && <div className="task-team-view" hidden={!team}><TeamPanel /></div>}
+      <div id="task-error" role="alert" hidden={team}>{error instanceof TaskInputError ? t(error.zh, error.en) : error || loadError}</div>
+      <div className="task-columns" hidden={team}>
+        {tasks.length > 0 && <aside>
           <select className="modal-input" id="task-filter" aria-label={t('任务筛选', 'Filter tasks')} value={filter}
+            title={states.find(([key]) => key === filter)?.[1]}
             disabled={busy} onChange={event => selectFilter(event.target.value)}>
+            <SelectCaption />
             <option value="">{t('当前任务', 'Active tasks')}</option>
             {states.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select>
+          {!filter && counts && <div id="task-counts">{counts}</div>}
           <div id="task-list">
             {rows.map(task => <button key={task.id} type="button" data-id={task.id}
               aria-pressed={selected === task.id} onClick={() => {

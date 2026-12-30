@@ -1,4 +1,6 @@
 //! Remote configuration, launch bindings and loopback-only transport endpoints.
+mod codex_history;
+mod codex_preview;
 pub(crate) mod jupyter;
 mod profile;
 mod proxy;
@@ -151,6 +153,7 @@ impl Drop for Forward {
 }
 
 struct Session {
+    team_cwd: Option<String>,
     profile_id: String,
     binding: Value,
     route: String,
@@ -174,7 +177,8 @@ struct StateData {
     profiles: Vec<Profile>,
     jupyter_tokens: jupyter::Tokens,
     sessions: HashMap<String, Session>,
-    forwards: HashMap<(String, u16), Forward>,
+    // File/SSH listeners are shared. Each interactive Codex preview owns its listener.
+    forwards: HashMap<(String, u16, Option<Uuid>), Forward>,
     proxy_error: Option<String>,
     recovered: String,
     history_clear_failed: bool,
@@ -284,7 +288,9 @@ impl Remote {
         json!(self.state.lock().unwrap().profiles)
     }
     pub fn forward_count(&self) -> usize {
-        self.state.lock().unwrap().forwards.len()
+        let mut state = self.state.lock().unwrap();
+        state.forwards.retain(|_, entry| !entry.task.is_finished());
+        state.forwards.len()
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
@@ -309,6 +315,9 @@ impl Remote {
             (String::new(), String::new())
         };
         let session = Session {
+            team_cwd: tid
+                .starts_with("team:")
+                .then(|| field(spec, "remote_cwd").to_owned()),
             profile_id: profile.id.clone(),
             binding,
             route: route.clone(),
@@ -402,7 +411,7 @@ impl Remote {
             )
         })?;
         let old = std::mem::take(&mut state.profiles);
-        state.forwards.retain(|(id, _), _| {
+        state.forwards.retain(|(id, _, _), _| {
             old.iter()
                 .find(|p| &p.id == id)
                 .is_some_and(|p| list.contains(p))
@@ -420,6 +429,30 @@ impl Remote {
         Ok(Json(result))
     }
 
+    fn local_only(cfg: &Value) -> bool {
+        matches!(field(cfg, "remote_host"), "127.0.0.1" | "your.remote.host")
+            && cfg["remote_ingress_host"] == "codex.example.com"
+            && !expand(field(cfg, "token_file")).is_file()
+    }
+
+    // Do not expose the example endpoint as a team destination or probe the
+    // active host on each membership check.
+    pub fn team_profiles(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        let local = Self::local_only(&state.cfg);
+        let routes = state
+            .profiles
+            .iter()
+            .filter(|p| !p.remote_host.is_empty() && !(local && p.id == "default"))
+            .map(|p| {
+                json!({"id":p.id,"name":p.name,"default_remote_cwd":p.default_remote_cwd,
+                "remote_host":p.remote_host,"remote_port":p.remote_port,
+                "remote_ingress_host":p.remote_ingress_host,"tls":p.tls})
+            })
+            .collect();
+        Value::Array(routes)
+    }
+
     pub async fn status(&self) -> Value {
         let (mut list, cfg, active) = {
             let state = self.state.lock().unwrap();
@@ -431,9 +464,7 @@ impl Remote {
                 state.profile(&Value::Null).unwrap().clone(),
             )
         };
-        let local = matches!(field(&cfg, "remote_host"), "127.0.0.1" | "your.remote.host")
-            && cfg["remote_ingress_host"] == "codex.example.com"
-            && !expand(field(&cfg, "token_file")).is_file();
+        let local = Self::local_only(&cfg);
         if local {
             list[0]["name"] = json!("本机");
             for key in ["remote_host", "files_host", "default_remote_cwd"] {
@@ -476,6 +507,7 @@ impl Remote {
             .route("/api/doctor", get(shell::doctor))
             .route("/api/doctor/ssh", post(shell::ssh_check))
             .route("/api/port-forward", post(transport::port_forward))
+            .route("/api/port-forward/close", post(codex_preview::close))
             .route(
                 "/api/upload",
                 post(transport::upload).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),

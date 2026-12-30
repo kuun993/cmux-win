@@ -218,6 +218,7 @@
   }
 
   let rows = [];
+  const previewLeases = new Map();
   function renderSurfaces() {
     const names = rows.map(row => {
       const label = row.profile_id ? (profileById(row.profile_id)?.name || row.profile_id)
@@ -240,6 +241,12 @@
     renderSurfaces();
     const incoming = rows.filter(row => row.source !== 'desktop' && !known.has(row.surface)).pop();
     known = new Set(rows.map(row => row.surface));
+    for (const [surface, lease] of previewLeases) {
+      if (!known.has(surface)) {
+        closeCodexPreview(lease);
+        previewLeases.delete(surface);
+      }
+    }
     const active = rows.find(row => row.surface === current?.surface);
     if (target) {
       const row = rows.find(item => item.surface === target);
@@ -310,8 +317,10 @@
     updateExternal();
     message('');
     try {
-      const url = typed ? await resolveBrowserUrl(browserAddress(typed), host.value) : current.url;
-      await openExternalPage(url);
+      const target = typed ? await resolveBrowserUrl(browserAddress(typed), host.value) : current;
+      if (!target) return;
+      try { await openExternalPage(target.url); }
+      catch (e) { closeCodexPreview(target.lease); throw e; }
     } catch (e) {
       message(['本机打开失败　' + e.message, 'Could not open locally. ' + e.message]);
     } finally {
@@ -330,13 +339,22 @@
     if (loading) throw new Error(tr('请等待新页面打开', 'Please wait for the new page to open.'));
     loading = get('open').disabled = true;
     message(['正在打开页面…', 'Opening page…']);
+    let target;
     try {
+      target = await resolveBrowserUrl(browserAddress(url), profile_id);
+      if (!target) {
+        message('');
+        return null;
+      }
       const result = await request('open', {
-        url: await resolveBrowserUrl(browserAddress(url), profile_id), profile_id, workspace_id, task_id,
+        url: target.url, profile_id, workspace_id, task_id,
       });
+      if (target.lease) previewLeases.set(result.surface, target.lease);
+      target = null;
       await refresh(result.surface);
       return result;
     } catch (e) {
+      closeCodexPreview(target?.lease);
       openingFailed(e);
       throw e;
     } finally {
@@ -349,7 +367,7 @@
     e.preventDefault();
     const url = address.value, profile = host.value;
     try {
-      await open({ url, profile_id: profile || undefined });
+      if (!await open({ url, profile_id: profile || undefined })) return;
       // Follow the current surface after redirects or tab changes. Don't
       // discard an address typed while the previous page was opening.
       if (address.value === url && profile === host.value) address.value = '';

@@ -31,6 +31,14 @@ function isAgent(value: unknown): value is Agent {
   return typeof value === 'string' && Object.hasOwn(labels, value);
 }
 
+// Kimi Code accepts an initial prompt only with -p, which auto-approves tools.
+// Approval belongs to this launch and is never saved in the task record.
+function checkLaunch(agent: Agent, mode: Task['mode'], data: Fields) {
+  if (agent !== 'kimi') return;
+  if (mode !== 'batch') throw new Error('Kimi Code 开发任务仅支持单次执行');
+  if (data.allowKimiAuto !== true) throw new HttpError(403, '请先确认允许 Kimi Code 自动执行工具');
+}
+
 function restore(task: Task) {
   if (!task || !isAgent(task.agent) || !/^[0-9a-f]{12}$/.test(task.id)
       || task.branch !== 'cmux/' + task.agent + '-' + task.id
@@ -187,6 +195,7 @@ export class Tasks {
         throw new Error('Agent 不可用，请检查安装和 PATH');
       }
       if (job.agent === 'manual' && (mode === 'batch' || auto)) throw new Error('本机终端适用于手动执行及验证');
+      checkLaunch(job.agent, mode, data);
       return { agent: job.agent, prompt: text(job.prompt || prompt) };
     });
     const { repo, base } = await repository(data.repo);
@@ -400,6 +409,7 @@ export class Tasks {
       task.detail = '手动标记';
       this.observed.set(task.id, term?.state ?? 'closed');
     } else if (action === 'start' || action === 'review' || action === 'verify') {
+      if (action !== 'verify') checkLaunch(task.agent, task.mode, data);
       await worktree(task);
       if (action === 'verify') await this.check(task, data.start === true);
       else if (action === 'start') await this.attach(task, agentArgv(agentCommands(), task));
@@ -430,7 +440,8 @@ export class Tasks {
       const state = await this.state();
       return {
         tasks: this.tasks.map(task => present(task, state)), git: !!which('git'), gh: !!which('gh'),
-        agents: Object.entries(labels).map(([name, label]) => ({ name, label, available: !!commands[name as Agent] })),
+        agents: Object.entries(labels).filter(([name]) => commands[name as Agent])
+          .map(([name, label]) => ({ name, label, available: true })),
       };
     }
     if (request.method !== 'POST') throw new HttpError(405, '请求方法错误');
